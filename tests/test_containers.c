@@ -12,6 +12,7 @@
 #include <lightdata/ringbuf.h>
 #include <lightdata/list.h>
 #include <lightc/thread.h>
+#include <lightc/time.h>
 #include <stdatomic.h>
 
 /* ========================================================================
@@ -1041,6 +1042,156 @@ static void test_ringbuf_fifo_order(void) {
     ld_ringbuf_destroy(&ring);
 }
 
+/* ===== Observers: a third thread reads the ring while both sides run =====
+ *
+ * A producer thread and a consumer thread keep at least `floor` elements in
+ * a ring of capacity 8, the consumer popping only what its count says lies
+ * above the floor, while the test's own thread, a third one, calls count
+ * and is_empty in a loop. ringbuf.h promises that thread a count no greater
+ * than the capacity and no less than a floor the two sides keep, and so,
+ * with a floor of 1 or more, never empty. That is all it checks there: a
+ * third thread's is_full may be true of a ring that was never full, and its
+ * count may be one the ring never held, as when pushes and pops both land
+ * between its two reads.
+ *
+ * With a floor of 1 the ring passes close to empty, where reading tail
+ * before head can say empty of a ring that never was; with a floor of
+ * capacity - 1 it stays close to full, where a head read long before tail
+ * puts the difference above the capacity, and any reordering of the two
+ * reads gives a count off the two values the ring can hold. On aarch64 a
+ * missing acquire lets the machine make that reordering; on x86_64 only
+ * the compiler can. There each run makes millions of observations, and
+ * when tried, the run by empty failed every time with is_empty reading
+ * tail first, and both runs did with count reading tail first or with no
+ * clamp.
+ *
+ * The two sides check what the header promises them: the producer's count
+ * says how many of its pushes succeed, and its false is_full that the next
+ * one does; the consumer's count says how many of its pops succeed, and its
+ * is_empty is never true, as the floor is at least 1. Each run ends after
+ * RB_OBS_PUSHES pushes or RB_OBS_MS milliseconds, whichever comes first.
+ * The checks run in the test's thread, after the joins, from counts the
+ * three threads keep.
+ */
+#define RB_OBS_CAPACITY 8
+#define RB_OBS_PUSHES   2000000
+#define RB_OBS_MS       3000
+
+typedef struct {
+    ld_ringbuf       ring;
+    size_t           floor;
+    _Atomic(bool)    stop;           /* the observer's deadline passed */
+    _Atomic(bool)    producer_done;
+    _Atomic(bool)    consumer_done;
+    _Atomic(size_t)  push_broken;    /* pushes the producer was promised that failed */
+    _Atomic(size_t)  pop_broken;     /* pops the consumer was promised that failed or came out of order */
+    _Atomic(size_t)  empty_to_consumer;
+    uint64_t         pushed;         /* each written by its thread before it ends */
+    uint64_t         popped;
+} rb_obs;
+
+static int32_t rb_obs_producer(void *arg) {
+    rb_obs *o = arg;
+    uint64_t next = o->floor;   /* 0 .. floor - 1 went in before the threads started */
+    for (uint64_t round = 0;
+         next < RB_OBS_PUSHES && !atomic_load_explicit(&o->stop, memory_order_relaxed); round++) {
+        size_t room;
+        if (round & 1) {
+            room = ld_ringbuf_is_full(&o->ring) ? 0 : 1;               /* false: the next push succeeds */
+        } else {
+            room = o->ring.capacity - ld_ringbuf_count(&o->ring);       /* that many pushes succeed */
+        }
+        for (; room > 0 && next < RB_OBS_PUSHES; room--) {
+            if (lc_is_err(ld_ringbuf_push(&o->ring, &next))) {
+                atomic_fetch_add(&o->push_broken, 1);
+                break;
+            }
+            next++;
+        }
+    }
+    o->pushed = next;
+    atomic_store_explicit(&o->producer_done, true, memory_order_release);
+    return 0;
+}
+
+static int32_t rb_obs_consumer(void *arg) {
+    rb_obs *o = arg;
+    uint64_t expected = 0;
+    for (;;) {
+        /* Done first: once it is seen, no push is still to come, and the
+         * count read after it is the last. */
+        bool done = atomic_load_explicit(&o->producer_done, memory_order_acquire);
+        size_t n = ld_ringbuf_count(&o->ring);                          /* that many pops succeed */
+        if (ld_ringbuf_is_empty(&o->ring)) atomic_fetch_add(&o->empty_to_consumer, 1);
+        if (n <= o->floor) {
+            if (done) break;
+            continue;
+        }
+        for (size_t k = o->floor; k < n; k++) {
+            uint64_t v;
+            if (!ld_ringbuf_pop(&o->ring, &v)) {
+                atomic_fetch_add(&o->pop_broken, 1);
+                break;
+            }
+            if (v != expected) atomic_fetch_add(&o->pop_broken, 1);
+            expected = v + 1;
+        }
+    }
+    o->popped = expected;
+    atomic_store_explicit(&o->consumer_done, true, memory_order_release);
+    return 0;
+}
+
+static void rb_obs_run(size_t floor) {
+    TEST_REQUIRE(floor >= 1 && floor < RB_OBS_CAPACITY);
+    /* Static, so that a TEST_REQUIRE that returns while a thread runs
+     * leaves that thread with memory that is still there. */
+    static rb_obs o;
+    o = (rb_obs){ .ring = ld_ringbuf_create(sizeof(uint64_t), RB_OBS_CAPACITY), .floor = floor };
+    TEST_REQUIRE_NOT_NULL(o.ring.data);
+    TEST_REQUIRE_EQ(o.ring.capacity, (size_t)RB_OBS_CAPACITY);
+    for (uint64_t v = 0; v < floor; v++) TEST_REQUIRE_OK(ld_ringbuf_push(&o.ring, &v));
+
+    lc_thread producer, consumer;
+    TEST_REQUIRE_OK(lc_thread_create(&producer, rb_obs_producer, &o));
+    TEST_REQUIRE_OK(lc_thread_create(&consumer, rb_obs_consumer, &o));
+
+    int64_t deadline = lc_time_monotonic_ms() + RB_OBS_MS;
+    uint64_t looks = 0, below_floor = 0, above_capacity = 0, empty = 0;
+    do {
+        for (int i = 0; i < 256; i++, looks++) {
+            size_t n = ld_ringbuf_count(&o.ring);
+            if (n < floor) below_floor++;
+            if (n > RB_OBS_CAPACITY) above_capacity++;
+            if (ld_ringbuf_is_empty(&o.ring)) empty++;
+        }
+        if (lc_time_monotonic_ms() >= deadline) atomic_store_explicit(&o.stop, true, memory_order_relaxed);
+    } while (!atomic_load_explicit(&o.consumer_done, memory_order_acquire));
+
+    lc_thread_join(&producer);
+    lc_thread_join(&consumer);
+
+    TEST_ASSERT_EQ(above_capacity, (uint64_t)0);
+    TEST_ASSERT_EQ(below_floor, (uint64_t)0);
+    TEST_ASSERT_EQ(empty, (uint64_t)0);
+    TEST_ASSERT_EQ(atomic_load(&o.push_broken), (size_t)0);
+    TEST_ASSERT_EQ(atomic_load(&o.pop_broken), (size_t)0);
+    TEST_ASSERT_EQ(atomic_load(&o.empty_to_consumer), (size_t)0);
+    TEST_ASSERT(o.pushed > floor);
+    TEST_ASSERT_EQ(o.popped, o.pushed - floor);
+    TEST_ASSERT_EQ(ld_ringbuf_count(&o.ring), floor);
+    TEST_ASSERT(looks >= 256);
+    ld_ringbuf_destroy(&o.ring);
+}
+
+static void test_ringbuf_observer_by_empty(void) {
+    rb_obs_run(1);
+}
+
+static void test_ringbuf_observer_by_full(void) {
+    rb_obs_run(RB_OBS_CAPACITY - 1);
+}
+
 /* ========================================================================
  * ld_list tests
  * ======================================================================== */
@@ -1317,6 +1468,8 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_ringbuf_destroy);
     TEST_RUN(test_ringbuf_fifo_order);
     TEST_RUN(test_ringbuf_spsc_concurrent);
+    TEST_RUN(test_ringbuf_observer_by_empty);
+    TEST_RUN(test_ringbuf_observer_by_full);
 
     /* List tests */
     TEST_RUN(test_list_init);

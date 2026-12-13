@@ -504,6 +504,7 @@ bool ld_ringbuf_pop(ld_ringbuf *ring, void *out) {
 }
 
 void *ld_ringbuf_peek(const ld_ringbuf *ring) {
+    /* The consumer's own call, as pop's: head is its own, so relaxed. */
     size_t head = atomic_load_explicit(&ring->head, memory_order_relaxed);
     size_t tail = atomic_load_explicit(&ring->tail, memory_order_acquire);
     if (head == tail) return NULL;
@@ -512,10 +513,37 @@ void *ld_ringbuf_peek(const ld_ringbuf *ring) {
     return ring->data + offset;
 }
 
+/*
+ * The observers, count, is_empty and is_full, read head, then tail, each
+ * with acquire, in two statements, so that neither the compiler nor the
+ * machine reads tail first. What that order gives a third thread:
+ *
+ * - The difference never wraps. The consumer stores head = h only after
+ *   its acquire load of tail, in pop, read at least h. An observer's
+ *   acquire load of head that reads h synchronizes with that release
+ *   store, so its later load of tail reads at least as much, by the
+ *   coherence of tail, which only grows between clears: tail - head >= 0.
+ *   This needs the acquire on head: on aarch64 it is an LDAR, which keeps
+ *   the later load after it; on x86_64 no load passes an earlier one.
+ * - The difference is never less than what the buffer held at any moment
+ *   between the two loads, since head, read first, can only have grown by
+ *   then, and tail, read second, can only have been smaller: a floor that
+ *   the producer and the consumer keep is a floor for every observer.
+ *   Both arches make a store visible to every other thread at once, so
+ *   such a moment is well defined; the floor alone follows from C11's
+ *   orders, as the first point does.
+ * - It can be more than the buffer ever held at once: pushes made between
+ *   the loads count, and pops made between them do not. A head read long
+ *   before tail can put the difference far above the capacity, so count
+ *   clamps it there.
+ *
+ * To the producer and the consumer one of the two indices is their own,
+ * which no other thread moves, so for them the order changes nothing.
+ * is_empty once compared the two loads in one ==, which leaves their order
+ * to the compiler; read tail first, it told a third thread that a buffer
+ * was empty when it never was.
+ */
 size_t ld_ringbuf_count(const ld_ringbuf *ring) {
-    /* head first: tail is read later, so tail >= head and the difference
-     * cannot wrap; a third-thread observer can still see both indices move
-     * between the loads, so clamp to capacity. */
     size_t head = atomic_load_explicit(&ring->head, memory_order_acquire);
     size_t tail = atomic_load_explicit(&ring->tail, memory_order_acquire);
     size_t n = tail - head;
@@ -523,14 +551,17 @@ size_t ld_ringbuf_count(const ld_ringbuf *ring) {
 }
 
 bool ld_ringbuf_is_empty(const ld_ringbuf *ring) {
-    return atomic_load_explicit(&ring->tail, memory_order_acquire) ==
-           atomic_load_explicit(&ring->head, memory_order_acquire);
+    size_t head = atomic_load_explicit(&ring->head, memory_order_acquire);
+    size_t tail = atomic_load_explicit(&ring->tail, memory_order_acquire);
+    return tail == head;
 }
 
 bool ld_ringbuf_is_full(const ld_ringbuf *ring) {
     return ld_ringbuf_count(ring) == ring->capacity;
 }
 
+/* Both sides are quiet, as ringbuf.h requires, and whatever orders them
+ * after this call orders these stores too, so relaxed is enough. */
 void ld_ringbuf_clear(ld_ringbuf *ring) {
     atomic_store_explicit(&ring->head, 0, memory_order_relaxed);
     atomic_store_explicit(&ring->tail, 0, memory_order_relaxed);
