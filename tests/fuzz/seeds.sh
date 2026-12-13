@@ -42,11 +42,12 @@ seed() {
 # Kinds: 0 SET (a key, a value byte, NULL when 0 modulo 8), 1 GET,
 # 2 CONTAINS, 3 REMOVE (a key each), 4 ITERATE (a byte, where to stop),
 # 5 ITERATE_REMOVE (8 bytes, which keys to remove), 6 FILL (a base and a
-# count), 7 CLEAR (a byte, even for a map of ld_hashmap_create, odd for
-# one of ld_hashmap_create_keyed with the 16 bytes after it as its key).
-# A key is a byte, odd for "k" and a byte's number, even for
-# (byte >> 1) % 17 bytes of the input. The first map is of the caller's
-# key 00 01 .. 0f.
+# count), 7 DESTROY (a byte, even for a map of ld_hashmap_create, odd for
+# one of ld_hashmap_create_keyed with the 16 bytes after it as its key),
+# 8 REMOVE_IF (8 bytes, which keys to remove), 9 CLEAR (a byte, odd for a
+# value_free, even for none). A key is a byte, odd for "k" and a byte's
+# number, even for (byte >> 1) % 17 bytes of the input. The first map is
+# of the caller's key 00 01 .. 0f.
 
 seed hashmap basics
 {
@@ -64,8 +65,8 @@ seed hashmap basics
     b 0 0 1            # SET ""
     b 1 0              # GET ""
     b 4 0              # ITERATE
-    b 7 0              # CLEAR, to a map of ld_hashmap_create
-    b 1 1 2            # GET k2 after CLEAR
+    b 7 0              # DESTROY, to a map of ld_hashmap_create
+    b 1 1 2            # GET k2 after DESTROY
 } >> "$file"
 
 seed hashmap growth
@@ -96,21 +97,56 @@ seed hashmap churn
 seed hashmap kinds
 {
     b 6 0 100          # FILL f0 to f99, in the first map, of key 00 01 .. 0f
-    b 7 1              # CLEAR, to a map of the key ff fe .. f0
+    b 7 1              # DESTROY, to a map of the key ff fe .. f0
     i=255
     while [ $i -ge 240 ]; do b $i; i=$((i - 1)); done
     b 6 0 100          # FILL again: the same keys, placed otherwise
     b 3 1 7            # REMOVE k7, not there
     b 3 4; t f0        # REMOVE f0
     b 4 0              # ITERATE
-    b 7 0              # CLEAR, to a map of ld_hashmap_create
+    b 7 0              # DESTROY, to a map of ld_hashmap_create
     b 0 1 1 1          # SET k1: it takes its key
     b 6 50 100         # FILL f50 to f149
-    b 7 2              # CLEAR, to another map of ld_hashmap_create
+    b 7 2              # DESTROY, to another map of ld_hashmap_create
     b 6 0 200          # FILL: its key must not be the one before
     b 5; u64 0x0f0f0f0f 0x0f0f0f0f   # ITERATE_REMOVE some
-    b 7 3              # CLEAR, to a map of the caller's key, which the
+    b 7 3              # DESTROY, to a map of the caller's key, which the
     b 0 1 2 1          # input's end cuts short: 00 01 02 01, then zeros
+} >> "$file"
+
+seed hashmap bulk
+{
+    b 6 0 200          # FILL f0 to f199
+    b 0 1 9 0          # SET k9 to NULL
+    b 8; u64 0x33333333 0x33333333   # REMOVE_IF some
+    b 4 0              # ITERATE
+    b 8; u64 0 0       # REMOVE_IF none
+    b 9 1              # CLEAR, with a value_free: k9's NULL among them
+    b 4 0              # ITERATE the empty table
+    b 6 0 100          # FILL again: the same table, the same key
+    b 8; u64 0xffffffff 0xffffffff   # REMOVE_IF all
+    b 9 1              # CLEAR an empty map
+    b 0 1 1 1          # SET k1
+    b 9 0              # CLEAR, with no value_free
+    b 7 0              # DESTROY, to a map of ld_hashmap_create
+    b 9 1              # CLEAR a map with no table
+    b 8; u64 0xffffffff 0xffffffff   # REMOVE_IF of a map with no table
+} >> "$file"
+
+seed hashmap pass-removals
+{
+    # Many keys of a few home slots, in runs that wrap past the table's
+    # end, each removed inside a pass, by turns.
+    b 6 0 12           # FILL f0 to f11: 12 keys in 16 slots
+    b 5; u64 0x00000001 0   # ITERATE_REMOVE the first given
+    b 5; u64 0x00000002 0   # the second
+    b 5; u64 0x00000aaa 0   # every other one
+    b 6 12 9           # FILL f12 to f20, to 12 keys again
+    b 5; u64 0x00000fff 0   # ITERATE_REMOVE all
+    b 6 0 96           # FILL f0 to f95: 96 keys in 128 slots
+    b 5; u64 0x92492492 0x24924924   # ITERATE_REMOVE every third
+    b 8; u64 0x92492492 0x24924924   # REMOVE_IF every third of the rest
+    b 4 0
 } >> "$file"
 
 

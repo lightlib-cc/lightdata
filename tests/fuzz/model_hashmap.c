@@ -14,11 +14,23 @@
  *   ITERATE         ld_hashmap_iterate, whose function stops it after as
  *                   many entries as the input says, or none: each key it
  *                   is given is in the model with its value, and is given
- *                   once, and a whole pass gives every key
+ *                   once, and a whole pass gives every key; inside the
+ *                   pass, ld_hashmap_get of the key gives its value
  *   ITERATE_REMOVE  ld_hashmap_iterate whose function removes the key it
- *                   is given when the input says so (see below)
+ *                   is given when the input says so, with
+ *                   ld_hashmap_remove, which must give its value, then
+ *                   removes it again, which must give NULL: the pass must
+ *                   still give every key it started with once
  *   FILL            up to 255 keys set in a row, so the table grows
- *   CLEAR           ld_hashmap_destroy, then a new map of either kind
+ *   DESTROY         ld_hashmap_destroy, then a new map of either kind
+ *   REMOVE_IF       ld_hashmap_remove_if, whose predicate says to remove
+ *                   the keys the input says: it is given every key once,
+ *                   each in the model with its value, and the call gives
+ *                   the count of those it removed
+ *   CLEAR           ld_hashmap_clear, with a value_free or none, as the
+ *                   input says: value_free is given each value once,
+ *                   NULL ones too, while the map holds every entry still,
+ *                   and the map keeps its table and its key
  *
  * The map is of one of two kinds, as the input says. One of
  * ld_hashmap_create takes its key from lc_random_bytes at its first set,
@@ -27,8 +39,8 @@
  * of such a map may not repeat when its input runs again. One of
  * ld_hashmap_create_keyed takes the caller's key, and places keys the
  * same way on every run. The first map is of the second kind, with the
- * key 00 01 .. 0f, so an input with no CLEAR runs the same every time;
- * each CLEAR makes a map of the kind its input says.
+ * key 00 01 .. 0f, so an input with no DESTROY runs the same every time;
+ * each DESTROY makes a map of the kind its input says.
  *
  * A key is one of 256 short ones ("k0" to "k255"), which collide often, or
  * up to 16 bytes of the input with no NUL. Each is passed from a block of
@@ -46,29 +58,22 @@
  * too: a map with a table has one; a map of ld_hashmap_create_keyed keeps
  * the caller's; and a map of ld_hashmap_create, once it took one, has a
  * key that no map of that kind before it in the input had. After each
- * CLEAR's ld_hashmap_destroy the map has no table and no key, and the 16
- * bytes of its key are zero: the wipe. At the end of the input every key
- * of the model must be found with its value, and ld_hashmap_destroy must
- * free every block, which LeakSanitizer checks.
+ * DESTROY's ld_hashmap_destroy the map has no table and no key, and the
+ * 16 bytes of its key are zero: the wipe. And no pass is left going on
+ * after any operation. At the end of the input every key of the model
+ * must be found with its value, and ld_hashmap_destroy must free every
+ * block, which LeakSanitizer checks.
  *
  * Known defects of lightdata it allows, by their ids, so the item that
- * fixes one deletes its allowance:
- *
- *   DS-hashmap-iter-remove  removing the current key from inside
- *                   ld_hashmap_iterate moves the next entry back into the
- *                   current slot, which the iteration then passes, so it
- *                   skips that entry; C.4 closes it. Until then a pass of
- *                   ITERATE_REMOVE need not give each key exactly once:
- *                   the target checks only that each key given is in the
- *                   model with its value, that each removal removes it,
- *                   and the count and invariants after.
+ * fixes one deletes its allowance: none.
  *
  * Input, read with tests/fuzz/fuzz.h: operations until the input ends,
  * each a byte whose value modulo MAP_KINDS is its kind, then its
- * arguments, as the functions below read them: CLEAR's a byte, odd for a
- * map of ld_hashmap_create_keyed, then the 16 bytes of its key, zeros
- * past the input's end, and even for one of ld_hashmap_create.
- * tests/fuzz/seeds.sh writes inputs of this form.
+ * arguments, as the functions below read them: DESTROY's a byte, odd for
+ * a map of ld_hashmap_create_keyed, then the 16 bytes of its key, zeros
+ * past the input's end, and even for one of ld_hashmap_create; CLEAR's a
+ * byte, odd for a value_free and even for none. tests/fuzz/seeds.sh
+ * writes inputs of this form.
  */
 #define _GNU_SOURCE
 #include <inttypes.h>
@@ -76,6 +81,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <lightc/assert.h>
 #include <lightdata/hashmap.h>
 
 #include "../../src/internal.h"
@@ -83,19 +89,27 @@
 
 #define TARGET "model_hashmap"
 
-/* The allowances of known defects: the item that fixes one sets it to 0
- * and then deletes it. */
-#define ALLOW_DS_HASHMAP_ITER_REMOVE 1   /* DS-hashmap-iter-remove, closed by C.4 */
+/* The map stops the program with lc_panic when a pass's function changes
+ * the map as the pass forbids, which this target never does. The lane
+ * links no lightc library, whose lc_panic_at ends the process through its
+ * own signal code, so the target gives its own: a failure, which names
+ * where the map panicked and why. */
+void lc_panic_at(const char *file, int line, const char *message) {
+    fuzz_fail(TARGET, "lc_panic at %s:%d: %s", file ? file : "?", line, message ? message : "panic");
+}
 
 #define MAX_OPS 2000
 #define MAX_KEY 16
 #define MAX_FILLS 8
 #define MODEL_MAX 4096
 #define MODEL_BUCKETS 1024
+/* Above the number of every value an input can set: one a SET, 255 a FILL. */
+#define VALUE_MAX (MAX_OPS + MAX_FILLS * 255 + 2)
 
 enum kind {
     MAP_SET, MAP_GET, MAP_CONTAINS, MAP_REMOVE, MAP_ITERATE,
-    MAP_ITERATE_REMOVE, MAP_FILL, MAP_CLEAR, MAP_KINDS
+    MAP_ITERATE_REMOVE, MAP_FILL, MAP_DESTROY, MAP_REMOVE_IF, MAP_CLEAR,
+    MAP_KINDS
 };
 
 /* --- The model: entries in chains of a djb2 hash --- */
@@ -206,7 +220,7 @@ static void check_key(const ld_hashmap *map, const char *after) {
     random_key_seen = true;
 }
 
-/* A new map of the kind the input says, after a CLEAR. */
+/* A new map of the kind the input says, after a DESTROY. */
 static ld_hashmap new_map(fuzz_input *in) {
     keyed_by_caller = fuzz_take_u8(in) & 1;
     random_key_seen = false;
@@ -258,9 +272,12 @@ static void check_table(const ld_hashmap *map, const char *after) {
         fuzz_fail(TARGET, "after %s: %zu slots occupied, count %zu", after, occupied, map->count);
 }
 
+/* The count is the model's, and no pass is left going on. */
 static void check_count(const ld_hashmap *map, const char *after) {
     if (ld_hashmap_count(map) != model_count)
         fuzz_fail(TARGET, "after %s: ld_hashmap_count is %zu, the model holds %zu", after, ld_hashmap_count(map), model_count);
+    if (map->passes != 0 || map->pass_slot != SIZE_MAX)
+        fuzz_fail(TARGET, "after %s: %zu passes left going on, at slot %zu", after, map->passes, map->pass_slot);
 }
 
 /* Every key of the model, found with its value. */
@@ -303,44 +320,70 @@ static void *take_value(fuzz_input *in) {
     return (void *)(next_value++ * 16);
 }
 
-/* --- Iteration --- */
+/* --- Passes --- */
 
 typedef struct {
     ld_hashmap *map;
     size_t given;
-    size_t stop_after;     /* 0: never */
-    uint64_t remove_mask;  /* ITERATE_REMOVE: remove the nth key given when bit n % 64 is set */
-    bool removing;
-    bool removed_any;
+    size_t stop_after;     /* ITERATE: stop after as many keys; 0: never */
+    uint64_t remove_mask;  /* ITERATE_REMOVE, REMOVE_IF: remove the nth key given when bit n % 64 is set */
+    bool removing;         /* ITERATE_REMOVE: by ld_hashmap_remove, inside the pass */
+    size_t chosen;         /* REMOVE_IF: the keys the predicate said to remove */
 } pass;
+
+/* Check a key a pass gave: in the model with its value, and found in the
+ * map with it, as a read inside the pass. Count it, and give its entry. */
+static model_entry *given(pass *p, const char *what, const char *key, void *value) {
+    model_entry *e = model_find(key);
+    if (e == NULL)
+        fuzz_fail(TARGET, "%s gave key \"%s\", which the map should not hold", what, key);
+    if (e->value != value)
+        fuzz_fail(TARGET, "%s gave key \"%s\" with value %p, not %p", what, key, value, e->value);
+    if (ld_hashmap_get(p->map, key) != value || !ld_hashmap_contains(p->map, key))
+        fuzz_fail(TARGET, "inside %s, key \"%s\" is not found with its value", what, key);
+    e->visits++;
+    p->given++;
+    return e;
+}
 
 static bool visit(const char *key, void *value, void *user_data) {
     pass *p = user_data;
-    model_entry *e = model_find(key);
-    if (e == NULL)
-        fuzz_fail(TARGET, "ld_hashmap_iterate gave key \"%s\", which the map should not hold", key);
-    if (e->value != value)
-        fuzz_fail(TARGET, "ld_hashmap_iterate gave key \"%s\" with value %p, not %p", key, value, e->value);
-    e->visits++;
-    size_t n = p->given++;
+    model_entry *e = given(p, "ld_hashmap_iterate", key, value);
+    size_t n = p->given - 1;
     if (p->removing && (p->remove_mask >> (n % 64) & 1)) {
-        /* Remove the key given, by a copy of it, as the map frees its own. */
+        /* Remove the key given, by a copy of it, as the map frees its own;
+         * then again, which finds nothing and changes nothing. */
         char copy[MAX_KEY + 8];
         snprintf(copy, sizeof copy, "%s", key);
         void *removed = ld_hashmap_remove(p->map, copy);
         if (removed != e->value)
             fuzz_fail(TARGET, "ld_hashmap_remove of \"%s\" inside ld_hashmap_iterate gave %p, not %p", copy, removed, e->value);
+        if (ld_hashmap_remove(p->map, copy) != NULL)
+            fuzz_fail(TARGET, "ld_hashmap_remove of \"%s\" again, inside ld_hashmap_iterate, did not give NULL", copy);
         model_remove(copy);
-        p->removed_any = true;
+        if (ld_hashmap_count(p->map) != model_count)
+            fuzz_fail(TARGET, "inside ld_hashmap_iterate, after removing \"%s\", ld_hashmap_count is %zu, the model holds %zu",
+                      copy, ld_hashmap_count(p->map), model_count);
     }
     return p->stop_after == 0 || p->given < p->stop_after;
 }
 
-static void iterate(fuzz_input *in, ld_hashmap *map, bool removing) {
-    pass p = { .map = map, .removing = removing };
-    if (removing) p.remove_mask = fuzz_take_u64(in);
-    else p.stop_after = fuzz_take_u8(in);
-    /* What a whole pass must give: every key live at its start, once. */
+static bool choose(const char *key, void *value, void *context) {
+    pass *p = context;
+    (void)given(p, "ld_hashmap_remove_if", key, value);
+    size_t n = p->given - 1;
+    if (!(p->remove_mask >> (n % 64) & 1)) return false;
+    model_remove(key);     /* the map removes it once this returns */
+    p->chosen++;
+    return true;
+}
+
+/* A pass of ITERATE, ITERATE_REMOVE or REMOVE_IF: what a whole pass must
+ * give is every key live at its start, once. */
+static void run_pass(fuzz_input *in, ld_hashmap *map, enum kind kind) {
+    pass p = { .map = map, .removing = kind == MAP_ITERATE_REMOVE };
+    if (kind == MAP_ITERATE) p.stop_after = fuzz_take_u8(in);
+    else p.remove_mask = fuzz_take_u64(in);
     static bool live_before[MODEL_MAX];
     size_t count_before = model_count;
     int top = model_top;
@@ -349,22 +392,84 @@ static void iterate(fuzz_input *in, ld_hashmap *map, bool removing) {
         live_before[i] = model[i].live;
     }
 
-    ld_hashmap_iterate(map, visit, &p);
+    const char *what = "ld_hashmap_iterate";
+    if (kind == MAP_REMOVE_IF) {
+        what = "ld_hashmap_remove_if";
+        size_t removed = ld_hashmap_remove_if(map, choose, &p);
+        if (removed != p.chosen)
+            fuzz_fail(TARGET, "ld_hashmap_remove_if gave %zu, its predicate chose %zu", removed, p.chosen);
+    } else {
+        ld_hashmap_iterate(map, visit, &p);
+    }
 
-    bool exact = !removing;
-#if !ALLOW_DS_HASHMAP_ITER_REMOVE
-    exact = true;
-#endif
-    /* DS-hashmap-iter-remove: with a removal inside, keys may be skipped. */
-    if (!exact && p.removed_any) return;
     size_t want = p.stop_after != 0 && p.stop_after < count_before ? p.stop_after : count_before;
     if (p.given != want)
-        fuzz_fail(TARGET, "ld_hashmap_iterate gave %zu keys of %zu, stopping after %zu", p.given, count_before, p.stop_after);
+        fuzz_fail(TARGET, "%s gave %zu keys of %zu, stopping after %zu", what, p.given, count_before, p.stop_after);
     for (int i = 0; i < top; i++) {
         if (!live_before[i]) continue;
         if (model[i].visits > 1 || (want == count_before && model[i].visits != 1))
-            fuzz_fail(TARGET, "ld_hashmap_iterate gave key \"%s\" %" PRIu32 " times", model[i].key, model[i].visits);
+            fuzz_fail(TARGET, "%s gave key \"%s\" %" PRIu32 " times", what, model[i].key, model[i].visits);
     }
+}
+
+/* --- CLEAR --- */
+
+/* What CLEAR's value_free was given: each value of a SET or a FILL is
+ * the number of the set times 16, so it marks that number. */
+static ld_hashmap *clearing;
+static size_t freed_count, freed_null, clear_count_before;
+static bool value_freed[VALUE_MAX];
+
+static void record_freed(void *value) {
+    if (ld_hashmap_count(clearing) != clear_count_before)
+        fuzz_fail(TARGET, "inside ld_hashmap_clear, value_free sees %zu entries, not %zu",
+                  ld_hashmap_count(clearing), clear_count_before);
+    freed_count++;
+    if (value == NULL) {
+        freed_null++;
+        return;
+    }
+    uintptr_t n = (uintptr_t)value / 16;
+    if (n == 0 || n >= VALUE_MAX || (uintptr_t)value % 16 != 0)
+        fuzz_fail(TARGET, "ld_hashmap_clear gave value_free %p, which no set gave", value);
+    if (value_freed[n])
+        fuzz_fail(TARGET, "ld_hashmap_clear gave value_free %p twice", value);
+    value_freed[n] = true;
+}
+
+static void clear(fuzz_input *in, ld_hashmap *map) {
+    bool with_value_free = fuzz_take_u8(in) & 1;
+    ld_hashmap_entry *entries = map->entries;
+    size_t capacity = map->capacity;
+    bool keyed = map->keyed;
+    uint8_t key[16];
+    memcpy(key, map->hash_key, 16);
+    clearing = map;
+    freed_count = freed_null = 0;
+    clear_count_before = model_count;
+
+    ld_hashmap_clear(map, with_value_free ? record_freed : NULL);
+
+    if (map->entries != entries || map->capacity != capacity || map->keyed != keyed || memcmp(map->hash_key, key, 16) != 0)
+        fuzz_fail(TARGET, "ld_hashmap_clear did not keep the table and the key");
+    if (with_value_free) {
+        size_t null_values = 0;
+        for (int i = 0; i < model_top; i++) {
+            if (!model[i].live) continue;
+            if (model[i].value == NULL) {
+                null_values++;
+                continue;
+            }
+            uintptr_t n = (uintptr_t)model[i].value / 16;
+            if (!value_freed[n])
+                fuzz_fail(TARGET, "ld_hashmap_clear did not give value_free the value %p of \"%s\"", model[i].value, model[i].key);
+            value_freed[n] = false;
+        }
+        if (freed_count != model_count || freed_null != null_values)
+            fuzz_fail(TARGET, "ld_hashmap_clear called value_free %zu times, %zu with NULL, for %zu entries, %zu of them NULL",
+                      freed_count, freed_null, model_count, null_values);
+    }
+    model_clear();
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
@@ -378,7 +483,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     ld_hashmap map = ld_hashmap_create_keyed(first_key);
     int fills = 0;
     static const char *const names[MAP_KINDS] = {
-        "SET", "GET", "CONTAINS", "REMOVE", "ITERATE", "ITERATE_REMOVE", "FILL", "CLEAR",
+        "SET", "GET", "CONTAINS", "REMOVE", "ITERATE", "ITERATE_REMOVE", "FILL", "DESTROY",
+        "REMOVE_IF", "CLEAR",
     };
 
     for (size_t op = 0; op < MAX_OPS && !fuzz_is_done(&in); op++) {
@@ -421,10 +527,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             break;
         }
         case MAP_ITERATE:
-            iterate(&in, &map, false);
-            break;
         case MAP_ITERATE_REMOVE:
-            iterate(&in, &map, true);
+        case MAP_REMOVE_IF:
+            run_pass(&in, &map, kind);
             break;
         case MAP_FILL: {
             unsigned base = fuzz_take_u8(&in), n = fuzz_take_u8(&in);
@@ -441,7 +546,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             }
             break;
         }
-        case MAP_CLEAR: {
+        case MAP_DESTROY: {
             ld_hashmap_destroy(&map);
             if (map.entries != NULL || map.capacity != 0 || map.count != 0)
                 fuzz_fail(TARGET, "ld_hashmap_destroy left capacity %zu, count %zu", map.capacity, map.count);
@@ -452,13 +557,16 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             model_clear();
             break;
         }
+        case MAP_CLEAR:
+            clear(&in, &map);
+            break;
         case MAP_KINDS:
             break;
         }
         check_count(&map, names[kind]);
         /* The table changes only in these, and a check costs a pass over it. */
         if (kind == MAP_SET || kind == MAP_REMOVE || kind == MAP_ITERATE_REMOVE ||
-            kind == MAP_FILL || kind == MAP_CLEAR)
+            kind == MAP_FILL || kind == MAP_DESTROY || kind == MAP_REMOVE_IF || kind == MAP_CLEAR)
             check_table(&map, names[kind]);
     }
     check_contents(&map, "the last operation");

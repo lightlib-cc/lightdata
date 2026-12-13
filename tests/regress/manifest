@@ -33,4 +33,6 @@ DS-array-self-alias          gating
 DS-ringbuf-overflow          gating
 DS-hashmap-unkeyed           gating
 DS-hashmap-copy-quadratic    gating
+DS-hashmap-iter-remove       gating
+DS-hashmap-iter-mutate       gating
 DS-ringbuf-observer          gating

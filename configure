@@ -281,7 +281,10 @@ ${*:+  libs = $*
     # lc_string_equal, allocates, hashes with SipHash, wipes its key, and
     # takes a key from lc_random_bytes, of lightc's src/random.c, whose
     # getrandom goes through the shim's lc_syscall3; SipHash and the wipe
-    # call nothing.
+    # call nothing. The map also calls lc_panic_at, for a change that a
+    # pass over it forbids, whose source, lightc's src/assert.c, needs
+    # lightc's signal code: so a target that links the map defines
+    # lc_panic_at itself, as a failure, as tests/fuzz/model_hashmap.c does.
     hosted_source containers
     hosted_source siphash
     hosted_source wipe

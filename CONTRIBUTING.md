@@ -48,7 +48,7 @@ ninja hosted-test                                      # every target over its c
 
 The programs here use helpers of the lightc tree that `configure` finds, as `LIGHTC=`, the submodule or a sibling `../lightc/`: the suites and regress programs its `tests/test.h` and its runner, `tests/run.sh`; the example its `examples/checks.h`; the benchmark its `bench/bench.h`; and the fuzz targets its `tests/fuzz/fuzz.h` and `tests/fuzz/shim.c`. `configure` adds their directories to the include path of the programs that use them, and `compile_flags.txt` gives them to an editor. They are lightc's, so a change to one is a change of lightc's.
 
-`tests/test.h` runs each test in a child process of its own, under a limit of 10 s, so no test sees what another changed: its comment says how to give a test another limit and how to write a test that expects its process to die.
+`tests/test.h` runs each test in a child process of its own, under a limit of 10 s, so no test sees what another changed: its comment says how to give a test another limit and how to write a test that expects its process to die. A test of a misuse that lightdata stops with `lc_panic` uses `misuse_expect_panic` of `tests/regress/misuse.h`, lightdata's own, which runs the misuse in a child, with a bounded wait, and checks that it died of SIGABRT and that the panic named the call.
 
 ## Why the freestanding modes build with GCC only
 
