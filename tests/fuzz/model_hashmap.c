@@ -18,7 +18,17 @@
  *   ITERATE_REMOVE  ld_hashmap_iterate whose function removes the key it
  *                   is given when the input says so (see below)
  *   FILL            up to 255 keys set in a row, so the table grows
- *   CLEAR           ld_hashmap_destroy, then ld_hashmap_create
+ *   CLEAR           ld_hashmap_destroy, then a new map of either kind
+ *
+ * The map is of one of two kinds, as the input says. One of
+ * ld_hashmap_create takes its key from lc_random_bytes at its first set,
+ * from lightc's src/random.c, whose getrandom the shim makes with
+ * syscall(2): where it places keys differs from run to run, so a failure
+ * of such a map may not repeat when its input runs again. One of
+ * ld_hashmap_create_keyed takes the caller's key, and places keys the
+ * same way on every run. The first map is of the second kind, with the
+ * key 00 01 .. 0f, so an input with no CLEAR runs the same every time;
+ * each CLEAR makes a map of the kind its input says.
  *
  * A key is one of 256 short ones ("k0" to "k255"), which collide often, or
  * up to 16 bytes of the input with no NUL. Each is passed from a block of
@@ -29,12 +39,17 @@
  * after each that can change the table, the table must keep its
  * invariants (check_table): a capacity of 0 with no entries, or
  * a power of two of at least 16, filled to at most 75%; as many occupied
- * slots as the count; each entry's distance its slot's distance from the
- * slot its cached hash picks; and no entry further from its slot than one
- * more than the entry before it, which ld_hashmap_get's early stop needs.
- * At the end of the input every key of the model must be found with its
- * value, and ld_hashmap_destroy must free every block, which LeakSanitizer
- * checks.
+ * slots as the count; each entry's cached hash SipHash-1-3 of its string
+ * under the map's key, and its distance its slot's distance from the slot
+ * that hash picks; and no entry further from its slot than one more than
+ * the entry before it, which ld_hashmap_get's early stop needs. Its key
+ * too: a map with a table has one; a map of ld_hashmap_create_keyed keeps
+ * the caller's; and a map of ld_hashmap_create, once it took one, has a
+ * key that no map of that kind before it in the input had. After each
+ * CLEAR's ld_hashmap_destroy the map has no table and no key, and the 16
+ * bytes of its key are zero: the wipe. At the end of the input every key
+ * of the model must be found with its value, and ld_hashmap_destroy must
+ * free every block, which LeakSanitizer checks.
  *
  * Known defects of lightdata it allows, by their ids, so the item that
  * fixes one deletes its allowance:
@@ -50,8 +65,10 @@
  *
  * Input, read with tests/fuzz/fuzz.h: operations until the input ends,
  * each a byte whose value modulo MAP_KINDS is its kind, then its
- * arguments, as the functions below read them. tests/fuzz/seeds.sh writes
- * inputs of this form.
+ * arguments, as the functions below read them: CLEAR's a byte, odd for a
+ * map of ld_hashmap_create_keyed, then the 16 bytes of its key, zeros
+ * past the input's end, and even for one of ld_hashmap_create.
+ * tests/fuzz/seeds.sh writes inputs of this form.
  */
 #define _GNU_SOURCE
 #include <inttypes.h>
@@ -61,6 +78,7 @@
 
 #include <lightdata/hashmap.h>
 
+#include "../../src/internal.h"
 #include "fuzz.h"
 
 #define TARGET "model_hashmap"
@@ -158,14 +176,59 @@ static void model_remove(const char *key) {
     }
 }
 
+/* --- The map's key --- */
+
+/* The first map's key, and the caller's key of the map now, when it is of
+ * ld_hashmap_create_keyed. */
+static const uint8_t first_key[16] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+static bool keyed_by_caller;
+static uint8_t caller_key[16];
+
+/* The keys the maps of ld_hashmap_create took in this input: each must
+ * differ from those before it. A key is 128 random bits, so two alike
+ * would be a key that is not random, or one used twice. */
+#define MAX_RANDOM_KEYS (MAX_OPS + 1)
+static uint8_t random_keys[MAX_RANDOM_KEYS][16];
+static size_t random_key_count;
+static bool random_key_seen;   /* the map now, of ld_hashmap_create, took its key and it was checked */
+
+static void check_key(const ld_hashmap *map, const char *after) {
+    if (keyed_by_caller) {
+        if (!map->keyed || memcmp(map->hash_key, caller_key, 16) != 0)
+            fuzz_fail(TARGET, "after %s: a map of ld_hashmap_create_keyed does not hold the caller's key", after);
+        return;
+    }
+    if (!map->keyed || random_key_seen) return;
+    for (size_t i = 0; i < random_key_count; i++)
+        if (memcmp(random_keys[i], map->hash_key, 16) == 0)
+            fuzz_fail(TARGET, "after %s: a map of ld_hashmap_create took the key of map %zu of its kind before it", after, i);
+    if (random_key_count < MAX_RANDOM_KEYS) memcpy(random_keys[random_key_count++], map->hash_key, 16);
+    random_key_seen = true;
+}
+
+/* A new map of the kind the input says, after a CLEAR. */
+static ld_hashmap new_map(fuzz_input *in) {
+    keyed_by_caller = fuzz_take_u8(in) & 1;
+    random_key_seen = false;
+    if (!keyed_by_caller) return ld_hashmap_create();
+    size_t got;
+    const uint8_t *bytes = fuzz_take_bytes(in, 16, &got);
+    memset(caller_key, 0, sizeof caller_key);
+    memcpy(caller_key, bytes, got);
+    return ld_hashmap_create_keyed(caller_key);
+}
+
 /* --- The map's table --- */
 
 static void check_table(const ld_hashmap *map, const char *after) {
+    check_key(map, after);
     if (map->capacity == 0) {
         if (map->entries != NULL || map->count != 0)
             fuzz_fail(TARGET, "after %s: capacity 0 with entries %p and count %zu", after, (void *)map->entries, map->count);
         return;
     }
+    if (!map->keyed)
+        fuzz_fail(TARGET, "after %s: a table of %zu slots, and no key", after, map->capacity);
     size_t capacity = map->capacity, mask = capacity - 1;
     if (capacity < 16 || (capacity & mask) != 0)
         fuzz_fail(TARGET, "after %s: capacity %zu is no power of two of at least 16", after, capacity);
@@ -176,14 +239,18 @@ static void check_table(const ld_hashmap *map, const char *after) {
         const ld_hashmap_entry *e = &map->entries[i];
         if (e->key == NULL) continue;
         occupied++;
-        size_t distance = (i - (e->hash & mask)) & mask;
+        uint64_t hash = ld_siphash13(map->hash_key, e->key, strlen(e->key));
+        if (e->hash != hash)
+            fuzz_fail(TARGET, "after %s: slot %zu, key \"%s\", has hash %016" PRIx64 ", not its SipHash-1-3 %016" PRIx64,
+                      after, i, e->key, e->hash, hash);
+        size_t distance = (i - (size_t)(e->hash & mask)) & mask;
         if (e->distance != distance)
-            fuzz_fail(TARGET, "after %s: slot %zu, key \"%s\", has distance %" PRIu32 ", %zu from its slot",
+            fuzz_fail(TARGET, "after %s: slot %zu, key \"%s\", has distance %zu, %zu from its slot",
                       after, i, e->key, e->distance, distance);
         if (e->distance > 0) {
             const ld_hashmap_entry *before = &map->entries[(i - 1) & mask];
             if (before->key == NULL || before->distance + 1 < e->distance)
-                fuzz_fail(TARGET, "after %s: slot %zu has distance %" PRIu32 " after %s of distance %" PRIu32,
+                fuzz_fail(TARGET, "after %s: slot %zu has distance %zu after %s of distance %zu",
                           after, i, e->distance, before->key ? "an entry" : "an empty slot", before->distance);
         }
     }
@@ -304,7 +371,11 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     fuzz_input in = fuzz_input_of(data, size);
     model_clear();
     next_value = 1;
-    ld_hashmap map = ld_hashmap_create();
+    random_key_count = 0;
+    random_key_seen = false;
+    keyed_by_caller = true;
+    memcpy(caller_key, first_key, sizeof caller_key);
+    ld_hashmap map = ld_hashmap_create_keyed(first_key);
     int fills = 0;
     static const char *const names[MAP_KINDS] = {
         "SET", "GET", "CONTAINS", "REMOVE", "ITERATE", "ITERATE_REMOVE", "FILL", "CLEAR",
@@ -370,13 +441,17 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             }
             break;
         }
-        case MAP_CLEAR:
+        case MAP_CLEAR: {
             ld_hashmap_destroy(&map);
             if (map.entries != NULL || map.capacity != 0 || map.count != 0)
                 fuzz_fail(TARGET, "ld_hashmap_destroy left capacity %zu, count %zu", map.capacity, map.count);
-            map = ld_hashmap_create();
+            static const uint8_t zeros[16];
+            if (map.keyed || memcmp(map.hash_key, zeros, 16) != 0)
+                fuzz_fail(TARGET, "ld_hashmap_destroy left the map's key");
+            map = new_map(&in);
             model_clear();
             break;
+        }
         case MAP_KINDS:
             break;
         }

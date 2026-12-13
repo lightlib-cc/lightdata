@@ -184,9 +184,10 @@ mkdir -p "$BUILDDIR"
 #
 # That part is the sources of the hosted_source lines below, compiled as
 # they are, with the sources of lightc's they call, of the
-# hosted_lightc_source lines: its src/string.c, and its tests/fuzz/shim.c,
-# which maps lc_heap_* to malloc and lc_syscall0 to lc_syscall6 to
-# syscall(2), so ASan sees the bounds of every block the library allocates.
+# hosted_lightc_source lines: its src/string.c and src/random.c, and its
+# tests/fuzz/shim.c, which maps lc_heap_* to malloc and lc_syscall0 to
+# lc_syscall6 to syscall(2), so ASan sees the bounds of every block the
+# library allocates, and the hash map's keys come from getrandom.
 # glibc's start runs the targets; the link defines lightc's ABI tag, as no
 # liblightc.a is linked.
 #
@@ -277,9 +278,14 @@ ${*:+  libs = $*
 
     # The sources the lane compiles, one line each: lightdata's, then the
     # ones of lightc's they call. The hash map calls lc_string_length and
-    # lc_string_equal, and allocates; SipHash calls nothing.
+    # lc_string_equal, allocates, hashes with SipHash, wipes its key, and
+    # takes a key from lc_random_bytes, of lightc's src/random.c, whose
+    # getrandom goes through the shim's lc_syscall3; SipHash and the wipe
+    # call nothing.
     hosted_source containers
     hosted_source siphash
+    hosted_source wipe
+    hosted_lightc_source src/random.c
     hosted_lightc_source src/string.c
     hosted_lightc_source tests/fuzz/shim.c
 
@@ -580,7 +586,8 @@ rule run_benchmarks
 build \$builddir/lib/containers.o: cc src/containers.c
 build \$builddir/lib/sort.o: cc src/sort.c
 build \$builddir/lib/siphash.o: cc src/siphash.c
-build \$builddir/liblightdata.a: ar \$builddir/lib/containers.o \$builddir/lib/sort.o \$builddir/lib/siphash.o
+build \$builddir/lib/wipe.o: cc src/wipe.c
+build \$builddir/liblightdata.a: ar \$builddir/lib/containers.o \$builddir/lib/sort.o \$builddir/lib/siphash.o \$builddir/lib/wipe.o
 ${LIGHTC_EDGES}
 # --- The suites, on lightc's tests/test.h ---
 

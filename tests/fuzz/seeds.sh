@@ -42,8 +42,11 @@ seed() {
 # Kinds: 0 SET (a key, a value byte, NULL when 0 modulo 8), 1 GET,
 # 2 CONTAINS, 3 REMOVE (a key each), 4 ITERATE (a byte, where to stop),
 # 5 ITERATE_REMOVE (8 bytes, which keys to remove), 6 FILL (a base and a
-# count), 7 CLEAR. A key is a byte, odd for "k" and a byte's number, even
-# for (byte >> 1) % 17 bytes of the input.
+# count), 7 CLEAR (a byte, even for a map of ld_hashmap_create, odd for
+# one of ld_hashmap_create_keyed with the 16 bytes after it as its key).
+# A key is a byte, odd for "k" and a byte's number, even for
+# (byte >> 1) % 17 bytes of the input. The first map is of the caller's
+# key 00 01 .. 0f.
 
 seed hashmap basics
 {
@@ -61,7 +64,7 @@ seed hashmap basics
     b 0 0 1            # SET ""
     b 1 0              # GET ""
     b 4 0              # ITERATE
-    b 7                # CLEAR
+    b 7 0              # CLEAR, to a map of ld_hashmap_create
     b 1 1 2            # GET k2 after CLEAR
 } >> "$file"
 
@@ -76,7 +79,7 @@ seed hashmap growth
     b 4 0
     b 5; u64 0xffffffff 0xffffffff   # ITERATE_REMOVE all
     b 4 0
-    b 7
+    b 7 0
 } >> "$file"
 
 seed hashmap churn
@@ -88,6 +91,26 @@ seed hashmap churn
         i=$((i + 1))
     done
     b 4 0
+} >> "$file"
+
+seed hashmap kinds
+{
+    b 6 0 100          # FILL f0 to f99, in the first map, of key 00 01 .. 0f
+    b 7 1              # CLEAR, to a map of the key ff fe .. f0
+    i=255
+    while [ $i -ge 240 ]; do b $i; i=$((i - 1)); done
+    b 6 0 100          # FILL again: the same keys, placed otherwise
+    b 3 1 7            # REMOVE k7, not there
+    b 3 4; t f0        # REMOVE f0
+    b 4 0              # ITERATE
+    b 7 0              # CLEAR, to a map of ld_hashmap_create
+    b 0 1 1 1          # SET k1: it takes its key
+    b 6 50 100         # FILL f50 to f149
+    b 7 2              # CLEAR, to another map of ld_hashmap_create
+    b 6 0 200          # FILL: its key must not be the one before
+    b 5; u64 0x0f0f0f0f 0x0f0f0f0f   # ITERATE_REMOVE some
+    b 7 3              # CLEAR, to a map of the caller's key, which the
+    b 0 1 2 1          # input's end cuts short: 00 01 02 01, then zeros
 } >> "$file"
 
 

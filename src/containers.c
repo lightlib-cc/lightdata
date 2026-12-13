@@ -7,8 +7,11 @@
 #include <lightdata/ringbuf.h>
 #include <lightdata/list.h>
 #include <lightc/heap.h>
+#include <lightc/random.h>
 #include <lightc/string.h>
 #include <stdatomic.h>
+
+#include "internal.h"
 
 /* ========================================================================
  * Helpers
@@ -26,15 +29,6 @@ static size_t next_power_of_2(size_t n) {
     n |= n >> 32;   /* only on a 64-bit size_t; `>> 32` would be UB on 32-bit */
 #endif
     return n + 1;
-}
-
-static uint32_t fnv1a(const char *key) {
-    uint32_t hash = 2166136261u;
-    while (*key) {
-        hash ^= (uint8_t)*key++;
-        hash *= 16777619u;
-    }
-    return hash;
 }
 
 /* ========================================================================
@@ -170,17 +164,55 @@ void *ld_array_data(const ld_array *arr) {
 
 /* ========================================================================
  * ld_hashmap — Hash map with Robin Hood open addressing
+ *
+ * Each map hashes its keys with SipHash-1-3 under a key of its own, for
+ * the reasons <lightdata/hashmap.h> gives: where a key lands looks random
+ * to whoever does not know the map's key, so the cost of an operation
+ * does not depend on the keys chosen, and two maps place the same keys
+ * differently. The hash is 64 bits, and each entry caches it. A key's
+ * home slot is the hash's low bits, as many as the table has slots, a
+ * power of two; slot indexes and distances are size_t.
+ *
+ * Two invariants bound the arithmetic below, beside the checks in
+ * hashmap_grow:
+ *   - A table of capacity slots was allocated, so capacity * sizeof an
+ *     entry fits in a size_t, and capacity is far below SIZE_MAX.
+ *   - count stays at most 3/4 of capacity, as ld_hashmap_set grows the
+ *     table first. So count + 1 does not wrap, every table has an empty
+ *     slot, and each walk along the slots below meets one, or stops
+ *     sooner, within capacity steps: a distance is below capacity.
  * ======================================================================== */
 
 #define HASHMAP_INITIAL_CAPACITY 16
-#define HASHMAP_LOAD_PERCENT     75
 
-static char *hashmap_copy_key(const char *key) {
-    size_t len = lc_string_length(key);
-    lc_result_ptr alloc = lc_heap_allocate(len + 1);
+/* The most entries a table of capacity slots holds: 3/4 of them, exactly,
+ * as capacity is a power of two of at least 16. */
+static size_t hashmap_limit(size_t capacity) {
+    return capacity - capacity / 4;
+}
+
+/* The home slot of hash in a table of capacity slots: its low bits. */
+static size_t hashmap_home(uint64_t hash, size_t capacity) {
+    return (size_t)hash & (capacity - 1);
+}
+
+/* The slot after slot i, the first after the last. i < capacity. */
+static size_t hashmap_next(size_t i, size_t capacity) {
+    return (i + 1) & (capacity - 1);
+}
+
+/* The hash of the length bytes of key, under the map's key. */
+static uint64_t hashmap_hash(const ld_hashmap *map, const char *key, size_t length) {
+    return ld_siphash13(map->hash_key, key, length);
+}
+
+/* A heap copy of key, its length bytes and its NUL, or NULL. Those bytes
+ * are in memory, so length + 1 does not wrap. */
+static char *hashmap_copy_key(const char *key, size_t length) {
+    lc_result_ptr alloc = lc_heap_allocate(length + 1);
     if (lc_ptr_is_err(alloc)) return NULL;
     char *copy = alloc.value;
-    lc_bytes_copy(copy, key, len + 1);
+    lc_bytes_copy(copy, key, length + 1);
     return copy;
 }
 
@@ -191,7 +223,16 @@ ld_hashmap ld_hashmap_create(void) {
         .entries  = NULL,
         .capacity = 0,
         .count    = 0,
+        .hash_key = {0},
+        .keyed    = false,
     };
+    return map;
+}
+
+ld_hashmap ld_hashmap_create_keyed(const uint8_t key[16]) {
+    ld_hashmap map = ld_hashmap_create();
+    lc_bytes_copy(map.hash_key, key, sizeof map.hash_key);
+    map.keyed = true;
     return map;
 }
 
@@ -205,12 +246,14 @@ void ld_hashmap_destroy(ld_hashmap *map) {
     map->entries  = NULL;
     map->capacity = 0;
     map->count    = 0;
+    ld_wipe(map->hash_key, sizeof map->hash_key);
+    map->keyed    = false;
 }
 
 static bool hashmap_insert_entry(ld_hashmap_entry *entries, size_t capacity,
-                                 char *key, void *value, uint32_t hash) {
-    uint32_t idx      = hash & (uint32_t)(capacity - 1);
-    uint32_t distance = 0;
+                                 char *key, void *value, uint64_t hash) {
+    size_t idx      = hashmap_home(hash, capacity);
+    size_t distance = 0;
 
     ld_hashmap_entry incoming = {
         .key      = key,
@@ -248,13 +291,18 @@ static bool hashmap_insert_entry(ld_hashmap_entry *entries, size_t capacity,
         }
 
         distance++;
-        idx = (idx + 1) & (uint32_t)(capacity - 1);
+        idx = hashmap_next(idx, capacity);
     }
 }
 
+/* Double the table, or allocate the first, and move each entry to its slot
+ * there. False when the new table's size does not fit in a size_t, or
+ * cannot be allocated; the map is then as it was. */
 static bool hashmap_grow(ld_hashmap *map) {
-    size_t new_cap = map->capacity ? map->capacity * 2 : HASHMAP_INITIAL_CAPACITY;
-    lc_result_ptr alloc = lc_heap_allocate_zeroed(new_cap * sizeof(ld_hashmap_entry));
+    size_t new_cap = HASHMAP_INITIAL_CAPACITY, bytes;
+    if (map->capacity != 0 && __builtin_mul_overflow(map->capacity, (size_t)2, &new_cap)) return false;
+    if (__builtin_mul_overflow(new_cap, sizeof(ld_hashmap_entry), &bytes)) return false;
+    lc_result_ptr alloc = lc_heap_allocate_zeroed(bytes);
     if (lc_ptr_is_err(alloc)) return false;
     ld_hashmap_entry *new_entries = alloc.value;
 
@@ -277,13 +325,25 @@ static bool hashmap_grow(ld_hashmap *map) {
 }
 
 lc_result ld_hashmap_set(ld_hashmap *map, const char *key, void *value) {
-    /* Grow if needed: check load factor or uninitialized */
-    if (map->capacity == 0 || (map->count + 1) * 100 > map->capacity * HASHMAP_LOAD_PERCENT) {
+    /* A map with no key has no table: one of ld_hashmap_create takes its
+     * key now, before it allocates the first. */
+    if (!map->keyed) {
+        lc_result drawn = lc_random_bytes(map->hash_key, sizeof map->hash_key);
+        if (lc_is_err(drawn)) {
+            ld_wipe(map->hash_key, sizeof map->hash_key);   /* none of it is to be used */
+            return drawn;
+        }
+        map->keyed = true;
+    }
+
+    /* Grow first if one more entry would fill more than 3/4 of the slots. */
+    if (map->capacity == 0 || map->count + 1 > hashmap_limit(map->capacity)) {
         if (!hashmap_grow(map)) return lc_err(LC_ERR_NOMEM);
     }
 
-    uint32_t hash = fnv1a(key);
-    char *key_copy = hashmap_copy_key(key);
+    size_t length = lc_string_length(key);
+    uint64_t hash = hashmap_hash(map, key, length);
+    char *key_copy = hashmap_copy_key(key, length);
     if (!key_copy) return lc_err(LC_ERR_NOMEM);
 
     bool inserted = hashmap_insert_entry(map->entries, map->capacity, key_copy, value, hash);
@@ -293,94 +353,60 @@ lc_result ld_hashmap_set(ld_hashmap *map, const char *key, void *value) {
     return lc_ok(0);
 }
 
-void *ld_hashmap_get(const ld_hashmap *map, const char *key) {
-    if (map->capacity == 0) return NULL;
+/* The slot that holds key, or SIZE_MAX, which is no slot, when the map
+ * does not hold it. The walk from its home slot stops at an empty slot or
+ * at an entry nearer its own home than key would be to its: Robin Hood
+ * would have put key before that entry. */
+static size_t hashmap_find(const ld_hashmap *map, const char *key) {
+    if (map->capacity == 0) return SIZE_MAX;
 
-    uint32_t hash     = fnv1a(key);
-    uint32_t idx      = hash & (uint32_t)(map->capacity - 1);
-    uint32_t distance = 0;
-    size_t key_len    = lc_string_length(key);
+    size_t length = lc_string_length(key);
+    uint64_t hash = hashmap_hash(map, key, length);
+    size_t idx    = hashmap_home(hash, map->capacity);
 
-    while (true) {
-        if (map->entries[idx].key == NULL) return NULL;
-        if (distance > map->entries[idx].distance) return NULL;
-
-        if (map->entries[idx].hash == hash) {
-            size_t entry_len = lc_string_length(map->entries[idx].key);
-            if (lc_string_equal(map->entries[idx].key, entry_len, key, key_len)) {
-                return map->entries[idx].value;
-            }
+    for (size_t distance = 0;; distance++) {
+        const ld_hashmap_entry *entry = &map->entries[idx];
+        if (entry->key == NULL || distance > entry->distance) return SIZE_MAX;
+        if (entry->hash == hash &&
+            lc_string_equal(entry->key, lc_string_length(entry->key), key, length)) {
+            return idx;
         }
-
-        distance++;
-        idx = (idx + 1) & (uint32_t)(map->capacity - 1);
+        idx = hashmap_next(idx, map->capacity);
     }
+}
+
+void *ld_hashmap_get(const ld_hashmap *map, const char *key) {
+    size_t idx = hashmap_find(map, key);
+    return idx == SIZE_MAX ? NULL : map->entries[idx].value;
 }
 
 void *ld_hashmap_remove(ld_hashmap *map, const char *key) {
-    if (map->capacity == 0) return NULL;
+    size_t idx = hashmap_find(map, key);
+    if (idx == SIZE_MAX) return NULL;
 
-    uint32_t hash     = fnv1a(key);
-    uint32_t idx      = hash & (uint32_t)(map->capacity - 1);
-    uint32_t distance = 0;
-    size_t key_len    = lc_string_length(key);
+    void *removed_value = map->entries[idx].value;
+    lc_heap_free(map->entries[idx].key);
 
-    while (true) {
-        if (map->entries[idx].key == NULL) return NULL;
-        if (distance > map->entries[idx].distance) return NULL;
-
-        if (map->entries[idx].hash == hash) {
-            size_t entry_len = lc_string_length(map->entries[idx].key);
-            if (lc_string_equal(map->entries[idx].key, entry_len, key, key_len)) {
-                void *removed_value = map->entries[idx].value;
-                lc_heap_free(map->entries[idx].key);
-
-                /* Backward-shift deletion: move subsequent entries back */
-                uint32_t empty = idx;
-                uint32_t next  = (idx + 1) & (uint32_t)(map->capacity - 1);
-                while (map->entries[next].key != NULL && map->entries[next].distance > 0) {
-                    map->entries[empty] = map->entries[next];
-                    map->entries[empty].distance--;
-                    empty = next;
-                    next = (next + 1) & (uint32_t)(map->capacity - 1);
-                }
-                map->entries[empty].key      = NULL;
-                map->entries[empty].value    = NULL;
-                map->entries[empty].hash     = 0;
-                map->entries[empty].distance = 0;
-
-                map->count--;
-                return removed_value;
-            }
-        }
-
-        distance++;
-        idx = (idx + 1) & (uint32_t)(map->capacity - 1);
+    /* Backward-shift deletion: move subsequent entries back */
+    size_t empty = idx;
+    size_t next  = hashmap_next(idx, map->capacity);
+    while (map->entries[next].key != NULL && map->entries[next].distance > 0) {
+        map->entries[empty] = map->entries[next];
+        map->entries[empty].distance--;
+        empty = next;
+        next = hashmap_next(next, map->capacity);
     }
+    map->entries[empty].key      = NULL;
+    map->entries[empty].value    = NULL;
+    map->entries[empty].hash     = 0;
+    map->entries[empty].distance = 0;
+
+    map->count--;
+    return removed_value;
 }
 
 bool ld_hashmap_contains(const ld_hashmap *map, const char *key) {
-    if (map->capacity == 0) return false;
-
-    uint32_t hash     = fnv1a(key);
-    uint32_t idx      = hash & (uint32_t)(map->capacity - 1);
-    uint32_t distance = 0;
-    size_t key_len    = lc_string_length(key);
-
-    while (true) {
-        if (map->entries[idx].key == NULL) return false;
-        if (distance > map->entries[idx].distance) return false;
-
-        if (map->entries[idx].hash == hash) {
-            size_t entry_len = lc_string_length(map->entries[idx].key);
-            if (lc_string_equal(map->entries[idx].key, entry_len, key, key_len)) {
-                return true;
-            }
-        }
-
-        distance++;
-        idx = (idx + 1) & (uint32_t)(map->capacity - 1);
-    }
+    return hashmap_find(map, key) != SIZE_MAX;
 }
 
 size_t ld_hashmap_count(const ld_hashmap *map) {

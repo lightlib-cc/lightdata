@@ -40,4 +40,19 @@ uint64_t ld_siphash13(const uint8_t key[16], const void *data, size_t length);
  */
 uint64_t ld_siphash24(const uint8_t key[16], const void *data, size_t length);
 
+/* --- The wipe: src/wipe.c --- */
+
+/*
+ * Set the length bytes at buffer to zero, with stores that the compiler
+ * keeps even when nothing reads the bytes again, as before they are freed
+ * or go out of scope: for a key or another secret that must not outlive
+ * its use. src/wipe.c says why the compiler cannot remove them.
+ *
+ * buffer may be NULL when length is 0. It allocates nothing, makes no
+ * system call and keeps no state, so any thread may call it, at any time,
+ * as may a signal handler and the child of a raw clone; and it cannot
+ * fail. Its time depends on length alone.
+ */
+void ld_wipe(void *buffer, size_t length);
+
 #endif /* LIGHTDATA_SRC_INTERNAL_H */
