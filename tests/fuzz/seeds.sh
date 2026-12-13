@@ -1,0 +1,92 @@
+#!/bin/sh
+# tests/fuzz/seeds.sh — write the hand-made seed inputs of the fuzz targets.
+#
+# Usage: sh tests/fuzz/seeds.sh DIR
+#
+# Writes DIR/WHAT/SEED for each target, WHAT being the name of its corpus,
+# as hashmap for model_hashmap: a few inputs of the form the comment at the top of
+# the target gives, that reach each of its operations and the cases that
+# matter. The committed corpus, tests/fuzz/corpus/WHAT/, is these seeds and
+# what fuzzing found, minimized with libFuzzer's -merge=1:
+# `sh ci/fuzz.sh merge NAME DIR...` makes it again from them, itself and
+# the directories given. A target that joins the lane adds a block here,
+# or none when it starts from a corpus of files, as of a format's samples.
+
+set -eu
+[ $# -eq 1 ] || { echo "usage: sh tests/fuzz/seeds.sh DIR" >&2; exit 2; }
+out=$1
+
+# b N...: the bytes of the numbers given, 0 to 255.
+b() {
+    for v in "$@"; do
+        printf "\\$(printf '%03o' "$v")"
+    done
+}
+# u16 N, u32 N: a number, little-endian.
+u16() { b $(($1 & 255)) $(($1 >> 8 & 255)); }
+u32() { b $(($1 & 255)) $(($1 >> 8 & 255)) $(($1 >> 16 & 255)) $(($1 >> 24 & 255)); }
+# u64 LO HI: a 64-bit number from its two 32-bit halves.
+u64() { u32 "$1"; u32 "$2"; }
+# t TEXT: the text's bytes.
+t() { printf '%s' "$1"; }
+
+# seed WHAT NAME: the file of seed NAME of corpus WHAT, made empty.
+seed() {
+    mkdir -p "$out/$1"
+    file="$out/$1/$2"
+    : > "$file"
+}
+
+# --- model_hashmap: operations (see model_hashmap.c) ---
+#
+# Kinds: 0 SET (a key, a value byte, NULL when 0 modulo 8), 1 GET,
+# 2 CONTAINS, 3 REMOVE (a key each), 4 ITERATE (a byte, where to stop),
+# 5 ITERATE_REMOVE (8 bytes, which keys to remove), 6 FILL (a base and a
+# count), 7 CLEAR. A key is a byte, odd for "k" and a byte's number, even
+# for (byte >> 1) % 17 bytes of the input.
+
+seed hashmap basics
+{
+    b 0 1 1 1          # SET k1
+    b 0 1 2 8          # SET k2 to NULL
+    b 0 6; t abc; b 1  # SET "abc"
+    b 1 1 1            # GET k1
+    b 1 1 2            # GET k2: NULL, but there
+    b 2 1 2            # CONTAINS k2
+    b 2 1 3            # CONTAINS k3
+    b 0 1 1 1          # SET k1 again
+    b 3 1 1            # REMOVE k1
+    b 3 1 1            # REMOVE k1 again
+    b 1 6; t abc       # GET "abc"
+    b 0 0 1            # SET ""
+    b 1 0              # GET ""
+    b 4 0              # ITERATE
+    b 7                # CLEAR
+    b 1 1 2            # GET k2 after CLEAR
+} >> "$file"
+
+seed hashmap growth
+{
+    b 6 0 200          # FILL f0 to f199
+    b 4 0              # ITERATE
+    b 4 5              # ITERATE, stopping after 5
+    b 3 1 7            # REMOVE k7, not there
+    b 6 100 200        # FILL f100 to f299, half of them again
+    b 5; u64 0x55555555 0x55555555   # ITERATE_REMOVE every other one
+    b 4 0
+    b 5; u64 0xffffffff 0xffffffff   # ITERATE_REMOVE all
+    b 4 0
+    b 7
+} >> "$file"
+
+seed hashmap churn
+{
+    i=0
+    while [ $i -lt 64 ]; do
+        b 0 1 $i 1
+        b 3 1 $(((i * 7) % 64))
+        i=$((i + 1))
+    done
+    b 4 0
+} >> "$file"
+
