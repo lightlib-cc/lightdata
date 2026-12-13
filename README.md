@@ -2,6 +2,8 @@
 
 Containers for programs built on lightc: a growable array, a hash map, a doubly linked list, a ring buffer and an in-place sort, under the prefix `ld_`.
 
+Only `ld_sort` is ready for use. The array, the hash map, the list and the ring buffer will change before 0.1.0, in their interfaces as well as in their code.
+
 | Header                  | What it gives                                                                                                                                                                             |
 | ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `<lightdata/array.h>`   | `ld_array`: elements of one size in one growable buffer, which doubles as it grows: push, pop, insert, remove, reserve                                                                    |
