@@ -1,15 +1,18 @@
 /*
  * bench_containers.c — data structure benchmarks.
  *
- * Measures: array push/pop, hashmap set/get, ringbuf push/pop, list ops.
+ * Measures: array push/pop, hashmap set/get, ringbuf push/pop, list ops,
+ * and ld_sort of arrays of three sizes in four orders.
  */
 
 #include "bench.h"
 #include <lightc/heap.h>
+#include <lightc/string.h>
 #include <lightdata/array.h>
 #include <lightdata/hashmap.h>
 #include <lightdata/ringbuf.h>
 #include <lightdata/list.h>
+#include <lightdata/sort.h>
 
 /* --- Array --- */
 
@@ -150,6 +153,112 @@ static void bench_list_push_pop(bench_state *b) {
     }
 }
 
+/* --- Sort --- */
+
+/*
+ * ld_sort of arrays of 8-byte unsigned keys, through a comparison function
+ * as a caller's would be, in four orders: random keys; sorted; reversed;
+ * and many equal, random keys of only eight values. Each array is the same
+ * in every run, its random keys from splitmix64 with one seed.
+ *
+ * A case's keys are made once, before it is timed, in sort_input. Each
+ * iteration copies them into sort_array and sorts that, so an op is the
+ * sort of the whole array, of `count` keys, and a copy of count * 8 bytes
+ * before it, which takes a small part of the time. After the case,
+ * sort_array must be in order, or the benchmark fails.
+ */
+
+typedef enum { SORT_RANDOM, SORT_SORTED, SORT_REVERSED, SORT_MANY_EQUAL } sort_order;
+
+#define SORT_MAX 100000
+static uint64_t sort_input[SORT_MAX];
+static uint64_t sort_array[SORT_MAX];
+static size_t sort_count;
+static bool sort_failed = false;
+
+static uint64_t sort_random_state;
+
+static uint64_t sort_random(void) {
+    uint64_t z = (sort_random_state += 0x9e3779b97f4a7c15u);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebu;
+    return z ^ (z >> 31);
+}
+
+/* Make count keys in sort_input, in the order given. */
+static void sort_fill(sort_order order, size_t count) {
+    sort_random_state = 0x50e7;
+    for (size_t i = 0; i < count; i++) {
+        switch (order) {
+        case SORT_RANDOM:     sort_input[i] = sort_random(); break;
+        case SORT_SORTED:     sort_input[i] = i; break;
+        case SORT_REVERSED:   sort_input[i] = count - i; break;
+        case SORT_MANY_EQUAL: sort_input[i] = sort_random() % 8; break;
+        }
+    }
+}
+
+/* The order of two 8-byte keys. */
+static int32_t sort_compare_u64(const void *a, const void *b, void *context) {
+    (void)context;
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
+static void bench_sort(bench_state *b) {
+    for (int64_t i = 0; i < b->iterations; i++) {
+        lc_bytes_copy(sort_array, sort_input, sort_count * sizeof sort_array[0]);
+        ld_sort(sort_array, sort_count, sizeof sort_array[0], sort_compare_u64, NULL);
+    }
+}
+
+/* Say that the case of this label failed, and why. */
+static void sort_fail(const char *label, const char *why) {
+    _bench_print("  FAIL: ");
+    _bench_print(label);
+    _bench_print(": ");
+    _bench_print(why);
+    _bench_print("\n");
+    sort_failed = true;
+}
+
+/* Time the sort of count keys in the order given, then check the last
+ * sort's result. */
+static void run_sort(const char *label, sort_order order, size_t count) {
+    if (count > SORT_MAX) {
+        sort_fail(label, "more keys than SORT_MAX");
+        return;
+    }
+    sort_fill(order, count);
+    sort_count = count;
+    BENCH_RUN(label, bench_sort);
+    for (size_t i = 1; i < count; i++) {
+        if (sort_array[i - 1] > sort_array[i]) {
+            sort_fail(label, "not in order after ld_sort");
+            return;
+        }
+    }
+}
+
+static const struct {
+    const char *label;
+    sort_order  order;
+    size_t      count;
+} sort_cases[] = {
+    { "random 16",           SORT_RANDOM,     16 },
+    { "random 1,000",        SORT_RANDOM,     1000 },
+    { "random 100,000",      SORT_RANDOM,     100000 },
+    { "sorted 16",           SORT_SORTED,     16 },
+    { "sorted 1,000",        SORT_SORTED,     1000 },
+    { "sorted 100,000",      SORT_SORTED,     100000 },
+    { "reversed 16",         SORT_REVERSED,   16 },
+    { "reversed 1,000",      SORT_REVERSED,   1000 },
+    { "reversed 100,000",    SORT_REVERSED,   100000 },
+    { "many equal 16",       SORT_MANY_EQUAL, 16 },
+    { "many equal 1,000",    SORT_MANY_EQUAL, 1000 },
+    { "many equal 100,000",  SORT_MANY_EQUAL, 100000 },
+};
+
 int main(int argc, char **argv, char **envp) {
     (void)argc; (void)argv; (void)envp;
 
@@ -170,5 +279,9 @@ int main(int argc, char **argv, char **envp) {
     BENCH_SUITE("linked list");
     BENCH_RUN("push_back+pop_front", bench_list_push_pop);
 
-    return 0;
+    BENCH_SUITE("sort (an op sorts the whole array)");
+    for (size_t i = 0; i < sizeof sort_cases / sizeof sort_cases[0]; i++)
+        run_sort(sort_cases[i].label, sort_cases[i].order, sort_cases[i].count);
+
+    return sort_failed ? 1 : 0;
 }

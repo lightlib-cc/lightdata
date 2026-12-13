@@ -1,0 +1,72 @@
+# Working on lightdata
+
+lightdata is the container library for programs built on lightc, a freestanding C runtime for Linux on x86_64 and aarch64. This file is for people and agents who change lightdata. `README.md` says what it gives and how a program uses it; this is how to work on it.
+
+## Freestanding
+
+A program on lightc has no C library: lightc starts it, and its system calls are lightc's own. So the library, its suites, its regress programs, the example and the benchmark include no libc header and call no libc function. They use lightc's headers and the compiler's own freestanding ones, such as `<stdint.h>`, `<stddef.h>` and `<stdatomic.h>`. `configure` compiles each with `-ffreestanding` and `-fstack-protector-strong`, whose canary lightc seeds, and links each program statically with `-nostdlib`, lightc's linker script, `liblightdata.a` and then `liblightc.a`.
+
+The one exception is the hosted lane, `./configure hosted`, which builds nothing but the fuzz targets of `tests/fuzz/`, with clang against glibc, under ASan, UBSan and libFuzzer. It compiles the sources of lightdata that its `hosted_source` lines in `configure` name, unchanged, with lightc's `src/string.c` and `tests/fuzz/shim.c`, which makes lightc's heap glibc's malloc and its system calls syscall(2). There a fuzz target may use glibc, for its oracle, as `tests/fuzz/model_hashmap.c` uses malloc and snprintf; a source of the library still may not.
+
+## What belongs in lightc
+
+A system call, a thread primitive or anything else a runtime should give goes into lightc, as a change of lightc's, made and released there, and lightdata uses it once a lightc release has it.
+
+The submodule, `lightc/`, pins a lightc release, v0.2.1, and moves only to another release's tag. `configure` stops on a lightc older than 0.2.1.
+
+## Names, errors and comments
+
+- **Names.** Every public function, type and function-like macro starts with `ld_`, and every constant with `LD_`. A header's guard is `LIGHTDATA_<NAME>_H`. An `lc_` name would clash with lightc 0.2.x, which still has its own copies of these containers and of the sort under `lc_` names: declared in headers of the same names, in its `include/lightdata/`, and defined in `liblightc.a`. For the same reason `configure` puts lightdata's `include/` before lightc's, and a program built on both must do the same. lightc 0.3.0 removes the copies.
+- **Errors.** A function that can fail returns lightc's `lc_result`, or `lc_result_ptr` when it gives a pointer. Its `.error` is 0 on success, and otherwise a positive errno or one of lightc's codes from 4096 up, such as `LC_ERR_FULL`. Each result that must be checked is `[[nodiscard]]`.
+- **Comments.** Each public function and function-like macro has a comment right above its declaration, whose first sentence says what it does.
+
+## Fixing a defect
+
+A fixed defect gets a regress program, `tests/regress/<id>.c`, named by the defect's id, which has only letters, digits and dashes; an id that came from lightc keeps the id it had there. The program is written as a suite is, with lightc's `tests/test.h`, and has no wait without a bound. Its tests assert the defect's symptom, so it fails while the defect is there and passes once it is fixed. The comment at its top says what the code must do, the contract that the defect broke, then what went wrong and what the fix changed: it describes the defect in terms of that contract, not of how to make use of it.
+
+List the id in `tests/regress/manifest` as `gating`, and run `./configure` again, which reads that file and writes the program's build edges: `ninja test` then runs it with the suites, and `ninja regress` alone. Show that it fails without the fix: in a checkout of the commit before the fix, add the program and its line of the manifest, then run `./configure`, `ninja` and `ninja regress`. A program that needs compile or link flags of its own, such as `-fstack-protector-all` or `-Wl,--wrap=NAME`, has them in `tests/regress/<id>.cflags` or `tests/regress/<id>.ldflags`. The manifest says the rest.
+
+## Adding a fuzz target
+
+A target is `tests/fuzz/NAME.c`, NAME being a word, an underscore and what it tests, as `model_hashmap`, which checks the hash map against a model of its own.
+
+1. Write `tests/fuzz/NAME.c`: `LLVMFuzzerTestOneInput`, which reads its input with lightc's `tests/fuzz/fuzz.h`, runs lightdata, compares it with its oracle and calls `fuzz_fail` on a difference. A comment at its top says what it compares and lists each difference it allows, deliberate or a known defect by its id, each marked in the code with its name. It includes the headers it tests, and never `<lightc/syscall.h>`, whose names clash with glibc's.
+2. Make its corpus, `tests/fuzz/corpus/WHAT/`, WHAT being NAME after its first underscore, as `hashmap`: a block of seeds in `tests/fuzz/seeds.sh`, or a few files of the format. Then fuzz it and merge, as below, and commit what the merge leaves.
+3. Add `hosted_target NAME` beside the `hosted_target` lines of `configure`, with the link flags of any library it compares with, such as `-lz` after the name of a target that compares with zlib; a `hosted_source` line for each source of lightdata's it needs that the lane does not compile yet; and a `hosted_lightc_source` line for each source of lightc's that those call.
+4. When its oracle is a library that CI's runner lacks, install its package in the step of `.github/workflows/ci.yml` that installs the hosted cells' toolchain.
+
+```sh
+./configure hosted && ninja
+sh ci/fuzz.sh fuzz NAME 600 build/fuzz-run/NAME        # fuzz it for ten minutes
+sh ci/fuzz.sh merge NAME build/fuzz-run/NAME/merged    # fold what it found into its corpus
+ninja hosted-test                                      # every target over its corpus, as CI does
+```
+
+`ci/fuzz.sh` says what each command does, and `configure`, under "The hosted lane", how the lane is built.
+
+## The programs' helpers come from lightc
+
+The programs here use helpers of the lightc tree that `configure` finds, as `LIGHTC=`, the submodule or a sibling `../lightc/`: the suites and regress programs its `tests/test.h` and its runner, `tests/run.sh`; the example its `examples/checks.h`; the benchmark its `bench/bench.h`; and the fuzz targets its `tests/fuzz/fuzz.h` and `tests/fuzz/shim.c`. `configure` adds their directories to the include path of the programs that use them, and `compile_flags.txt` gives them to an editor. They are lightc's, so a change to one is a change of lightc's.
+
+`tests/test.h` runs each test in a child process of its own, under a limit of 10 s, so no test sees what another changed: its comment says how to give a test another limit and how to write a test that expects its process to die.
+
+## Why the freestanding modes build with GCC only
+
+The four freestanding modes, debug, release, tiny and ubsan, build with GCC: `CC` defaults to gcc, and CI builds them with gcc-14. Every suite and regress program includes lightc's `tests/test.h`, whose `TEST_ASSERT_EQ`, `TEST_ASSERT_NEQ` and their `TEST_REQUIRE_` twins declare their operands with `__auto_type`. clang's `-Wpedantic`, one of the warnings every mode builds with, reports that as a GNU extension, and the `CFLAGS=-Werror` that CI builds with makes it an error.
+
+clang builds the hosted lane, whose fuzz targets do not use `tests/test.h`, and is one of the compilers that `ci/headers.sh` compiles each public header with.
+
+## Building and testing
+
+```sh
+git submodule update --init
+./configure debug          # or release (the default), tiny, ubsan; ./configure clean removes build/
+ninja                      # build/liblightdata.a, the suites, the regress programs, the example and the benchmark
+ninja test                 # the suites, the regress programs of fixed defects and the example
+ninja regress              # the regress programs of fixed defects alone
+ninja bench                # the benchmark
+./configure hosted && ninja hosted-test   # the fuzz targets over their corpora
+sh ci/headers.sh gcc clang # each public header alone, as C23 and as C17
+```
+
+When lightc is the submodule, `configure` configures it in the same mode, with the same compiler and none of `CFLAGS` or `LDFLAGS`, and `ninja` builds its library as a step of lightdata's build. CI runs `ninja test` in the four modes on both arches and `ninja hosted-test` on both, each built with `CFLAGS=-Werror`, and `ci/headers.sh`, which compiles with `-Werror` itself, with each compiler it has. Build with `CFLAGS=-Werror` to see what CI will.
