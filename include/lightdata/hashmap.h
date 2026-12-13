@@ -47,6 +47,41 @@
  *
  * The fields of both structs are the map's own: a program reads and
  * writes none of them but through these functions.
+ *
+ * Misuse, and the answer each function gives it, the same in every build;
+ * README.md's "Misuse" gives the rule. An error is an lc_result's .error;
+ * a trap is lc_panic, which names the call and ends the process.
+ *
+ *   A NULL map, key, func or     Undefined: each is declared nonnull.
+ *   predicate, or a NULL key     value, user_data, context and
+ *   for create_keyed             value_free may be NULL.
+ *   A size that does not fit     set: LC_ERR_NOMEM, when a larger table's
+ *                                size in bytes would not fit in a size_t;
+ *                                the map is as it was.
+ *   No memory                    set: LC_ERR_NOMEM; the map holds the keys
+ *                                and values it held.
+ *   No key from the kernel       set, on a map of ld_hashmap_create with no
+ *                                table yet: lc_random_bytes's error; the
+ *                                map is as it was.
+ *   A full map                   None: it grows, or fails as above.
+ *   A key the map does not hold  get and remove: NULL. contains: false.
+ *   A change during a pass       A trap, before the call changes anything,
+ *                                naming it: set, remove of any key but the
+ *                                one iterate's function was given,
+ *                                remove_if, clear and destroy (Passes,
+ *                                above).
+ *   A broken count found         A generation that moved during a pass: a
+ *                                trap, naming the pass's function. The
+ *                                rest is not looked for: undefined.
+ *   Threads                      One thread at a time, or any number that
+ *                                only read, with get, contains and count;
+ *                                iterate is no read, as it records its
+ *                                pass in the map. Calls that overlap
+ *                                otherwise are a data race: undefined, and
+ *                                not detected.
+ *   After destroy                Empty, as ld_hashmap_create makes it: it
+ *                                may be used, and destroyed, again.
+ *   Never made                   Undefined.
  */
 
 typedef struct {
@@ -80,7 +115,7 @@ ld_hashmap ld_hashmap_create(void);
  * for tests that must place keys the same way on every run, and for
  * programs that cannot make the getrandom system call, as under a seccomp
  * filter. It allocates nothing and makes no system call, and it cannot
- * fail.
+ * fail. A NULL key is undefined.
  *
  * Give each map a key of its own, as secret and as random as one of
  * lc_random_bytes. The cost of the map's operations stays near its
@@ -91,6 +126,7 @@ ld_hashmap ld_hashmap_create(void);
  * end, and its inserts cost many times what inserting the keys in random
  * order does, at a load of the table near 0.6.
  */
+[[gnu::nonnull(1)]]
 ld_hashmap ld_hashmap_create_keyed(const uint8_t key[16]);
 
 /*
@@ -100,7 +136,9 @@ ld_hashmap ld_hashmap_create_keyed(const uint8_t key[16]);
  * the kernel's random pool, even when ld_hashmap_create_keyed made it.
  * It makes no system call but the heap's. Inside a pass over the map it
  * stops the program with lc_panic, and frees nothing (see Passes above).
+ * A NULL map is undefined.
  */
+[[gnu::nonnull(1)]]
 void ld_hashmap_destroy(ld_hashmap *map);
 
 /*
@@ -118,11 +156,15 @@ void ld_hashmap_destroy(ld_hashmap *map);
  *
  * On an error the map holds the keys and values it held before. Inside a
  * pass over the map it stops the program with lc_panic, whether key is new
- * or not, and changes nothing (see Passes above).
+ * or not, and changes nothing (see Passes above). A NULL map or key is
+ * undefined; value may be NULL.
  */
-[[nodiscard]] lc_result ld_hashmap_set(ld_hashmap *map, const char *key, void *value);
+[[nodiscard, gnu::nonnull(1, 2)]]
+lc_result ld_hashmap_set(ld_hashmap *map, const char *key, void *value);
 
-/* Get value by key. Returns NULL if not found. */
+/* Get value by key. Returns NULL if not found. A NULL map or key is
+ * undefined. */
+[[gnu::nonnull(1, 2)]]
 void *ld_hashmap_get(const ld_hashmap *map, const char *key);
 
 /*
@@ -134,14 +176,18 @@ void *ld_hashmap_get(const ld_hashmap *map, const char *key);
  * over the map; the pass then goes on as ld_hashmap_iterate says. Removing
  * any other key the map holds inside a pass stops the program with
  * lc_panic, and removes nothing (see Passes above). It allocates nothing,
- * and makes no system call but the heap's and lc_panic's.
+ * and makes no system call but the heap's and lc_panic's. A NULL map or
+ * key is undefined.
  */
+[[gnu::nonnull(1, 2)]]
 void *ld_hashmap_remove(ld_hashmap *map, const char *key);
 
-/* Check if key exists. */
+/* Check if key exists. A NULL map or key is undefined. */
+[[gnu::nonnull(1, 2)]]
 bool ld_hashmap_contains(const ld_hashmap *map, const char *key);
 
-/* Get number of entries. */
+/* Get number of entries. A NULL map is undefined. */
+[[gnu::nonnull(1)]]
 size_t ld_hashmap_count(const ld_hashmap *map);
 
 /*
@@ -160,8 +206,10 @@ size_t ld_hashmap_count(const ld_hashmap *map);
  * entries in the same way, and its own function may change nothing. An
  * empty map has no entry to give, and the pass returns at once. It
  * allocates nothing and makes no system call but lc_panic's, and takes
- * time in proportion to the table's capacity.
+ * time in proportion to the table's capacity. A NULL map or func is
+ * undefined; user_data may be NULL.
  */
+[[gnu::nonnull(1, 2)]]
 void ld_hashmap_iterate(ld_hashmap *map,
                         bool (*func)(const char *key, void *value, void *user_data),
                         void *user_data);
@@ -185,8 +233,10 @@ void ld_hashmap_iterate(ld_hashmap *map,
  * the keys' copies, and lc_panic's. It takes time in proportion to the
  * table's capacity. It returns the count, and not an error, because it
  * cannot fail: the count tells the caller how many values it gave up,
- * without counting them in predicate.
+ * without counting them in predicate. A NULL map or predicate is
+ * undefined; context may be NULL.
  */
+[[gnu::nonnull(1, 2)]]
 size_t ld_hashmap_remove_if(ld_hashmap *map,
                             bool (*predicate)(const char *key, void *value, void *context),
                             void *context);
@@ -208,8 +258,11 @@ size_t ld_hashmap_remove_if(ld_hashmap *map,
  * It allocates nothing, and makes no system call but the heap's, as it
  * frees the keys' copies, and lc_panic's. It takes time in proportion to
  * the table's capacity. It returns nothing, as it cannot fail and
- * ld_hashmap_count before it tells how many entries it removed.
+ * ld_hashmap_count before it tells how many entries it removed. A NULL map
+ * is undefined. value_free may be NULL, which it checks, so it is not
+ * declared nonnull: that would let the compiler drop the check.
  */
+[[gnu::nonnull(1)]]
 void ld_hashmap_clear(ld_hashmap *map, void (*value_free)(void *value));
 
 #endif

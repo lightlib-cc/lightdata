@@ -37,9 +37,18 @@
  * Indexes and offsets: count * size is checked once, so no offset i * size
  * of an element, i < count, can wrap; the children of a node are computed
  * only below end / 2, where 2i + 2 <= end.
+ *
+ * Misuse: a count and a size whose product does not fit in a size_t, and
+ * a NULL base with elements to order, describe no array in memory, so only
+ * a bug can bring them about, and the sort stops the program, before it
+ * reads or writes anything, with ld_trap_no_syscall: ld_sort promises to
+ * make no system call, so it cannot print why. A NULL compare is
+ * undefined, as compare is declared nonnull.
  */
 
 #include <lightdata/sort.h>
+
+#include "internal.h"
 
 typedef struct {
     unsigned char  *base;
@@ -118,9 +127,12 @@ static void sift(const heap *h, size_t root, size_t end) {
 }
 
 void ld_sort(void *base, size_t count, size_t size, ld_sort_compare compare, void *context) {
+    if (count < 2 || size == 0) return;
     size_t bytes;
-    if (count < 2 || size == 0 || __builtin_mul_overflow(count, size, &bytes)) return;
+    if (__builtin_mul_overflow(count, size, &bytes))
+        ld_trap_no_syscall("ld_sort", "count * size does not fit in a size_t: no array is that large");
     (void)bytes;
+    if (base == NULL) ld_trap_no_syscall("ld_sort", "base is NULL, with elements to order");
     heap h = { (unsigned char *)base, size, compare, context };
     for (size_t i = count / 2; i-- > 0;)
         sift(&h, i, count);

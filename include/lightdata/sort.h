@@ -14,6 +14,32 @@
  * signal handler and the child of a raw clone may call it, as may two
  * threads at once on two arrays, whenever the comparison may be called
  * there; and it cannot fail, so it returns nothing.
+ *
+ * Misuse, and the answer ld_sort gives it, the same in every build;
+ * README.md's "Misuse" gives the rule. As ld_sort makes no system call,
+ * its trap is __builtin_trap(): it ends the process at once, by SIGILL on
+ * x86_64 and SIGTRAP on aarch64, before ld_sort reads or writes anything,
+ * and prints nothing.
+ *
+ *   A NULL compare             Undefined: compare is declared nonnull.
+ *   A NULL base                Allowed when there is nothing to order:
+ *                              count 0 or 1, or size 0. Else a trap.
+ *   A count and a size whose   A trap: they describe no array in memory.
+ *   product does not fit in a
+ *   size_t
+ *   A compare of no one order  The bound on its calls holds, and the
+ *                              array holds the same elements, in an order
+ *                              that is not defined.
+ *   A change during the sort   Undefined: compare writing to the array,
+ *                              or another thread changing it.
+ *   Threads                    Any, on an array of its own: ld_sort keeps
+ *                              no state. Two calls that overlap on one
+ *                              array are a data race: undefined, and not
+ *                              detected.
+ *
+ * It allocates nothing, keeps nothing and takes no index, so no memory, a
+ * full container, an index out of range, a broken link and a container
+ * used after destroy do not arise.
  */
 
 /*
@@ -59,15 +85,16 @@ typedef int32_t (*ld_sort_compare)(const void *a, const void *b, void *context);
  * and writes nothing and does not call compare, and base may then be
  * NULL. Otherwise base points to count * size bytes that it reads and
  * writes. That product is the size of the array, which must fit in a
- * size_t, as it does for any array in memory: when it does not, the call
- * is the caller's error, and ld_sort returns at once, reading and writing
- * nothing and calling compare never. It computes no product that could
+ * size_t, as it does for any array in memory: when it does not, or when
+ * base is NULL, the call is the caller's error, and ld_sort stops the
+ * program with __builtin_trap(), reading and writing nothing and calling
+ * compare never (Misuse, above). It computes no product that could
  * overflow.
  *
  * With a compare whose answers are of no one order, ld_sort still makes
  * no more calls than the bound above, reads and writes only the array,
  * and leaves it holding the same elements, in an order that is not
- * defined. compare must not be NULL.
+ * defined. compare must not be NULL: a NULL compare is undefined.
  */
 [[gnu::nonnull(4)]]
 void ld_sort(void *base, size_t count, size_t size, ld_sort_compare compare, void *context);

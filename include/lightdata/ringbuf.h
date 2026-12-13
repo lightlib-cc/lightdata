@@ -25,6 +25,40 @@
  * says, and destroy needs every other thread out of the buffer. Push, pop,
  * peek, count, is_empty, is_full and clear take no lock, allocate nothing
  * and make no system call.
+ *
+ * Misuse, and the answer each function gives it, the same in every build;
+ * README.md's "Misuse" gives the rule. An error is an lc_result's .error.
+ * An answer after "From 0.1.0" is one that a change before that release
+ * makes, in place of the answer before it, which the code gives until
+ * then.
+ *
+ *   A NULL ring, element or    Undefined: each is declared nonnull.
+ *   out
+ *   No memory, or a capacity   create: a ring with no buffer, as destroy
+ *   that cannot be sized       leaves one, and no error. min_capacity
+ *                              cannot be sized when it is above
+ *                              SIZE_MAX / 2 + 1, or when the power of 2
+ *                              it rounds up to, times element_size, does
+ *                              not fit in a size_t. From 0.1.0,
+ *                              ld_ringbuf_init returns LC_ERR_NOMEM or
+ *                              LC_ERR_INVAL, and create is gone.
+ *   A full ring                push: LC_ERR_FULL. A ring with no buffer is
+ *                              full.
+ *   An empty ring              pop: false. peek: NULL.
+ *   A broken count found       Not looked for: undefined.
+ *   A change during a pass     The ring has no pass of its own. What peek
+ *                              gives stays until the consumer's next pop.
+ *   Threads                    As Threads above says. A push from a thread
+ *                              that is not the producer, a pop or a peek
+ *                              from one that is not the consumer, a clear
+ *                              while either is in a call, and a destroy
+ *                              while any other thread is in the buffer
+ *                              are a data race: undefined, and not
+ *                              detected.
+ *   After destroy              A ring with no buffer: push says
+ *                              LC_ERR_FULL, pop false and peek NULL, and
+ *                              count is 0. It may be destroyed again.
+ *   Never made                 Undefined.
  */
 
 typedef struct {
@@ -40,23 +74,31 @@ typedef struct {
     _Atomic(size_t) tail;    /* write position (owned by the producer) */
 } ld_ringbuf;
 
-/* Create ring buffer. Capacity is rounded up to next power of 2. */
+/* Create ring buffer. Capacity is rounded up to next power of 2. When the
+ * buffer cannot be allocated, or its size does not fit in a size_t, the
+ * ring has no buffer, and its push says LC_ERR_FULL. */
 ld_ringbuf ld_ringbuf_create(size_t element_size, size_t min_capacity);
 
-/* Free the buffer. */
+/* Free the buffer. The ring then has none, as Misuse above says. A NULL
+ * ring is undefined. */
+[[gnu::nonnull(1)]]
 void ld_ringbuf_destroy(ld_ringbuf *ring);
 
-/* Push element to tail. error = LC_ERR_FULL if full. Only the producer
- * may call it. */
-[[nodiscard]] lc_result ld_ringbuf_push(ld_ringbuf *ring, const void *element);
+/* Push element to tail. error = LC_ERR_FULL if full, or if the ring has no
+ * buffer. Only the producer may call it. A NULL ring or element is
+ * undefined. */
+[[nodiscard, gnu::nonnull(1, 2)]]
+lc_result ld_ringbuf_push(ld_ringbuf *ring, const void *element);
 
 /* Pop element from head. Returns false if empty. Only the consumer may
- * call it. */
+ * call it. A NULL ring or out is undefined. */
+[[gnu::nonnull(1, 2)]]
 bool ld_ringbuf_pop(ld_ringbuf *ring, void *out);
 
 /* Peek at head without removing. Returns NULL if empty. Only the consumer
  * may call it, and the element stays where it points until the consumer's
- * next pop. */
+ * next pop. A NULL ring is undefined. */
+[[gnu::nonnull(1)]]
 void *ld_ringbuf_peek(const ld_ringbuf *ring);
 
 /*
@@ -75,7 +117,10 @@ void *ld_ringbuf_peek(const ld_ringbuf *ring);
  * k. It can be more than the buffer ever held at once, as pushes made
  * between the reads count and pops made between them do not, up to the
  * capacity, which it never exceeds.
+ *
+ * A NULL ring is undefined.
  */
+[[gnu::nonnull(1)]]
 size_t ld_ringbuf_count(const ld_ringbuf *ring);
 
 /*
@@ -92,7 +137,10 @@ size_t ld_ringbuf_count(const ld_ringbuf *ring);
  * consumer never let go empty never gives true. False means it held an
  * element at some moment of the call; it may be empty by the time the
  * call returns.
+ *
+ * A NULL ring is undefined.
  */
+[[gnu::nonnull(1)]]
 bool ld_ringbuf_is_empty(const ld_ringbuf *ring);
 
 /*
@@ -107,7 +155,10 @@ bool ld_ringbuf_is_empty(const ld_ringbuf *ring);
  * To any other thread it is count == capacity, with count's excess: false
  * means the buffer was not full at any moment between the two reads, but
  * true may be said of a buffer that was never full.
+ *
+ * A NULL ring is undefined.
  */
+[[gnu::nonnull(1)]]
 bool ld_ringbuf_is_full(const ld_ringbuf *ring);
 
 /*
@@ -118,7 +169,10 @@ bool ld_ringbuf_is_full(const ld_ringbuf *ring);
  * lock, a join or the start of its thread, before its next call. Another
  * thread that calls count meanwhile still gets no more than the capacity,
  * but none of the rest that count, is_empty and is_full promise it.
+ *
+ * A NULL ring is undefined.
  */
+[[gnu::nonnull(1)]]
 void ld_ringbuf_clear(ld_ringbuf *ring);
 
 #endif

@@ -23,6 +23,7 @@
  */
 
 #include "test.h"
+#include "regress/misuse.h"   /* misuse_expect_trap, for the misuse ld_sort stops */
 #include <lightdata/sort.h>
 #include <lightc/time.h>
 
@@ -467,10 +468,36 @@ static void test_nothing_to_order_reads_nothing(void) {
     TEST_ASSERT(guards_intact(sorted_area, 0, 16));
 }
 
-/* count * size past SIZE_MAX is no array: ld_sort returns at once, with
- * no call and nothing read or written. Had it gone on, it would have
- * reached far past the 64 bytes given, and died. */
-static void test_a_count_and_size_that_overflow_do_nothing(void) {
+/* --- Misuse, which ld_sort stops with __builtin_trap() ---
+ *
+ * Each runs in a child, through tests/regress/misuse.h, which checks that
+ * the child died of the trap's signal, SIGILL on x86_64 and SIGTRAP on
+ * aarch64, and wrote nothing: ld_sort makes no system call, not even to
+ * say why. Its comparison here writes to fd 2 whenever it is called, so a
+ * sort that went on to compare anything before it stopped writes, and
+ * fails the check.
+ */
+
+static int32_t compare_and_say_so(const void *a, const void *b, void *context) {
+    (void)context;
+    lc_print_string(2, "compare called\n", 15);
+    return lc_bytes_compare(a, b, 1);
+}
+
+/* The count and the size of the misuse a scenario makes. */
+static size_t misuse_count, misuse_size;
+
+/* count * size past SIZE_MAX is no array: ld_sort stops the program
+ * before it reads, writes or compares anything. Had it gone on, it would
+ * have reached far past the 64 bytes given. */
+static int32_t sort_a_count_and_size_that_overflow(void) {
+    unsigned char *a = place(sorted_area, 0, 64);
+    for (size_t i = 0; i < 64; i++) a[i] = (unsigned char)(64 - i);
+    ld_sort(a, misuse_count, misuse_size, compare_and_say_so, NULL);
+    return MISUSE_WENT_ON;
+}
+
+static void test_a_count_and_size_that_overflow_trap(void) {
     static const struct { size_t count, size; } cases[] = {
         { SIZE_MAX / 2 + 1, 2 },
         { 2, SIZE_MAX / 2 + 1 },
@@ -478,14 +505,32 @@ static void test_a_count_and_size_that_overflow_do_nothing(void) {
         { SIZE_MAX / 24 + 1, 24 },
         { (size_t)1 << 32, (size_t)1 << 32 },
     };
-    unsigned char *a = place(sorted_area, 0, 64);
-    for (size_t i = 0; i < 64; i++) a[i] = (unsigned char)(64 - i);
-    by_bytes by = { 1, false, 0 };
-    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++)
-        ld_sort(a, cases[i].count, cases[i].size, compare_bytes, &by);
-    TEST_ASSERT_EQ(by.calls, (uint64_t)0);
-    for (size_t i = 0; i < 64; i++) TEST_ASSERT_EQ(a[i], (unsigned char)(64 - i));
-    TEST_ASSERT(guards_intact(sorted_area, 0, 64));
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        misuse_count = cases[i].count;
+        misuse_size = cases[i].size;
+        misuse_expect_trap(sort_a_count_and_size_that_overflow, "ld_sort");
+    }
+}
+
+/* A NULL base with elements to order is no array either: ld_sort stops
+ * the program before it reads, writes or compares anything, whatever the
+ * count and the size of the elements. */
+static int32_t sort_a_null_base(void) {
+    ld_sort(NULL, misuse_count, misuse_size, compare_and_say_so, NULL);
+    return MISUSE_WENT_ON;
+}
+
+static void test_a_null_base_with_elements_to_order_traps(void) {
+    static const struct { size_t count, size; } cases[] = {
+        { 2, 1 },
+        { 1000, 8 },
+        { 100, (size_t)1 << 20 },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        misuse_count = cases[i].count;
+        misuse_size = cases[i].size;
+        misuse_expect_trap(sort_a_null_base, "ld_sort");
+    }
 }
 
 /* --- The comparisons it makes --- */
@@ -648,7 +693,8 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_ties_fall_as_in_a_top_down_heapsort);
     TEST_RUN(test_sorts_offsets_of_names_in_one_text);
     TEST_RUN(test_nothing_to_order_reads_nothing);
-    TEST_RUN(test_a_count_and_size_that_overflow_do_nothing);
+    TEST_RUN(test_a_count_and_size_that_overflow_trap);
+    TEST_RUN(test_a_null_base_with_elements_to_order_traps);
     TEST_RUN(test_comparisons_within_the_bound);
     TEST_RUN(test_comparisons_within_the_bound_for_100000_reversed);
     TEST_RUN(test_comparisons_within_the_bound_for_100000_of_each_other_order);

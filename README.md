@@ -14,6 +14,22 @@ Only `ld_sort` is ready for use. The array, the hash map, the list and the ring 
 
 A function that can fail returns lightc's `lc_result` or `lc_result_ptr`, whose `.error` is 0 on success, and each result that must be checked is `[[nodiscard]]`.
 
+## Misuse
+
+Each kind of misuse has one answer, the same in every build. What input can bring about is an error. What only a bug or a corruption can bring about, where a container finds it, stops the program, so that it does not go on with a broken structure. Each header's top comment lists the answer of each of its functions.
+
+| Misuse | Answer |
+| --- | --- |
+| No memory, no key from the kernel's random pool, a full ring, an index out of range, a size that does not fit in a `size_t` | An error: `.error` of an `lc_result`, such as `LC_ERR_NOMEM`, `LC_ERR_FULL` or `LC_ERR_INVAL`. A lookup or a pop says NULL or false |
+| A change to a hash map during a pass over it that forbids it, or a generation that moved during one | A trap: `lc_panic`, which prints the call's name and ends the process by SIGABRT |
+| In `ld_sort`, which makes no system call: a count and size that describe no array, or a NULL base with elements to order | A trap: `__builtin_trap()`, which ends the process by SIGILL on x86_64 and SIGTRAP on aarch64, and prints nothing |
+| A NULL where a pointer is required | Undefined. Each such parameter is declared `nonnull`, so the compiler warns where it sees one, and a program built with `-fsanitize=undefined` traps on it at the call |
+| A call from a thread the function does not allow | Undefined: a data race, which nothing detects |
+| A container used before it is made | Undefined |
+| A container used after destroy | The array and the hash map are empty, as when made, and may be used again. The ring buffer has no buffer, so its push says `LC_ERR_FULL` |
+
+Some answers of the array, the list and the ring buffer change before 0.1.0, as the headers mark: `ld_array_remove` out of range and an element size of 0 become errors, the list traps on a link that does not point back and on a node pushed while it is linked, and the ring buffer is made by an `ld_ringbuf_init` that returns an error.
+
 ## Building
 
 lightdata builds on lightc 0.2.1 or newer. `configure` finds it as `LIGHTC=/path`, then the submodule `lightc/`, which pins v0.2.1, then a sibling checkout `../lightc/`. It configures and builds only the submodule, in lightdata's mode; another tree must already have its `build/liblightc.a`.

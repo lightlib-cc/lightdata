@@ -140,11 +140,11 @@ static void test_array_reserve_overflow(void) {
     TEST_ASSERT_PTR_OK(ld_array_push(&arr, &v));
 
     /* new_cap * 8 overflows size_t → must report NOMEM, not under-allocate. */
-    TEST_ASSERT_ERR(ld_array_reserve(&arr, SIZE_MAX / 4));
+    TEST_ASSERT_EQ(ld_array_reserve(&arr, SIZE_MAX / 4).error, (int32_t)LC_ERR_NOMEM);
 
     /* min_capacity beyond SIZE_MAX/2: unchecked doubling wraps to 0 and loops
      * forever. With the clamp this must terminate and fail (alloc rejects). */
-    TEST_ASSERT_ERR(ld_array_reserve(&arr, SIZE_MAX - 1));
+    TEST_ASSERT_EQ(ld_array_reserve(&arr, SIZE_MAX - 1).error, (int32_t)LC_ERR_NOMEM);
 
     /* Array is intact and still functional after the failed reserves. */
     TEST_ASSERT_EQ(ld_array_count(&arr), 1);
@@ -162,6 +162,92 @@ static void test_array_destroy(void) {
     (void)ld_array_push(&arr, &val);
     ld_array_destroy(&arr);
     TEST_ASSERT_EQ(ld_array_count(&arr), 0);
+    TEST_ASSERT_NULL(ld_array_data(&arr));
+}
+
+/* ===== The answers of <lightdata/array.h>'s Misuse =====
+ *
+ * Each error the header documents, and the NULL and false of a lookup or
+ * a pop, with the array as it was after each error.
+ */
+
+/* An array whose buffer's size in bytes would not fit in a size_t: push,
+ * insert and reserve say LC_ERR_NOMEM, and allocate nothing. With 8
+ * elements of 2^61 bytes, the first growth is 2^64 bytes. */
+static void test_array_size_that_does_not_fit_is_nomem(void) {
+    ld_array arr = ld_array_create((size_t)1 << 61);
+    uint8_t element = 7;
+    TEST_ASSERT_EQ(ld_array_push(&arr, &element).error, (int32_t)LC_ERR_NOMEM);
+    TEST_ASSERT_EQ(ld_array_insert(&arr, 0, &element).error, (int32_t)LC_ERR_NOMEM);
+    TEST_ASSERT_EQ(ld_array_reserve(&arr, 1).error, (int32_t)LC_ERR_NOMEM);
+    TEST_ASSERT_EQ(ld_array_count(&arr), (size_t)0);
+    TEST_ASSERT_EQ(arr.capacity, (size_t)0);
+    TEST_ASSERT_NULL(ld_array_data(&arr));
+    ld_array_destroy(&arr);
+}
+
+/* A buffer the heap cannot give, of 2^62 bytes, which fits in a size_t:
+ * LC_ERR_NOMEM again, and the array keeps its elements and its buffer. */
+static void test_array_no_memory_is_nomem(void) {
+    ld_array arr = ld_array_create(1);
+    uint8_t element = 7;
+    TEST_REQUIRE_PTR_OK(ld_array_push(&arr, &element));
+    uint8_t *data = ld_array_data(&arr);
+    size_t capacity = arr.capacity;
+    TEST_ASSERT_EQ(ld_array_reserve(&arr, (size_t)1 << 62).error, (int32_t)LC_ERR_NOMEM);
+    TEST_ASSERT(ld_array_data(&arr) == data);
+    TEST_ASSERT_EQ(arr.capacity, capacity);
+    TEST_ASSERT_EQ(ld_array_count(&arr), (size_t)1);
+    TEST_ASSERT_EQ(*(uint8_t *)ld_array_get(&arr, 0), (uint8_t)7);
+    ld_array_destroy(&arr);
+}
+
+/* insert past the count says LC_ERR_INVAL and changes nothing; at the
+ * count it appends. */
+static void test_array_insert_past_the_count_is_inval(void) {
+    ld_array arr = ld_array_create(sizeof(int32_t));
+    int32_t vals[] = { 10, 20, 30 };
+    TEST_ASSERT_EQ(ld_array_insert(&arr, 1, &vals[0]).error, (int32_t)LC_ERR_INVAL);
+    TEST_REQUIRE_PTR_OK(ld_array_push(&arr, &vals[0]));
+    TEST_REQUIRE_PTR_OK(ld_array_push(&arr, &vals[1]));
+    TEST_ASSERT_EQ(ld_array_insert(&arr, 3, &vals[2]).error, (int32_t)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(ld_array_insert(&arr, SIZE_MAX, &vals[2]).error, (int32_t)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(ld_array_count(&arr), (size_t)2);
+    TEST_ASSERT_PTR_OK(ld_array_insert(&arr, 2, &vals[2]));
+    TEST_ASSERT_EQ(*(int32_t *)ld_array_get(&arr, 2), 30);
+    ld_array_destroy(&arr);
+}
+
+/* get out of range says NULL, on an empty array too; pop of an empty
+ * array says false and leaves out as it was. */
+static void test_array_get_out_of_range_and_pop_of_empty(void) {
+    ld_array arr = ld_array_create(sizeof(int32_t));
+    TEST_ASSERT_NULL(ld_array_get(&arr, 0));
+    int32_t val = 5, out = 9;
+    TEST_REQUIRE_PTR_OK(ld_array_push(&arr, &val));
+    TEST_ASSERT_NOT_NULL(ld_array_get(&arr, 0));
+    TEST_ASSERT_NULL(ld_array_get(&arr, 1));
+    TEST_ASSERT_NULL(ld_array_get(&arr, SIZE_MAX));
+    TEST_ASSERT(ld_array_pop(&arr, &out));
+    TEST_ASSERT(!ld_array_pop(&arr, &out));
+    TEST_ASSERT_EQ(out, 5);
+    ld_array_destroy(&arr);
+}
+
+/* After destroy the array is empty, with no buffer, as create made it,
+ * and its element size: it may be used, and destroyed, again. */
+static void test_array_after_destroy_is_as_made(void) {
+    ld_array arr = ld_array_create(sizeof(int32_t));
+    int32_t val = 1;
+    TEST_REQUIRE_PTR_OK(ld_array_push(&arr, &val));
+    ld_array_destroy(&arr);
+    ld_array_destroy(&arr);
+    TEST_ASSERT_EQ(arr.element_size, sizeof(int32_t));
+    TEST_ASSERT_EQ(arr.capacity, (size_t)0);
+    for (int32_t i = 0; i < 20; i++) TEST_REQUIRE_PTR_OK(ld_array_push(&arr, &i));
+    TEST_ASSERT_EQ(ld_array_count(&arr), (size_t)20);
+    TEST_ASSERT_EQ(*(int32_t *)ld_array_get(&arr, 19), 19);
+    ld_array_destroy(&arr);
     TEST_ASSERT_NULL(ld_array_data(&arr));
 }
 
@@ -1449,7 +1535,7 @@ static void test_ringbuf_full(void) {
 
     /* Push should fail when full */
     int32_t extra = 99;
-    TEST_ASSERT_ERR(ld_ringbuf_push(&ring, &extra));
+    TEST_ASSERT_EQ(ld_ringbuf_push(&ring, &extra).error, (int32_t)LC_ERR_FULL);
     ld_ringbuf_destroy(&ring);
 }
 
@@ -1509,6 +1595,31 @@ static void test_ringbuf_destroy(void) {
     (void)ld_ringbuf_push(&ring, &val);
     ld_ringbuf_destroy(&ring);
     TEST_ASSERT_NULL(ring.data);
+}
+
+/* A ring with no buffer, as destroy leaves one, and as create makes one
+ * of a capacity that cannot be sized, is full: push says LC_ERR_FULL, pop
+ * false, peek NULL, and count 0; destroy again does nothing. */
+static void test_ringbuf_without_a_buffer_is_full(void) {
+    ld_ringbuf rings[3];
+    rings[0] = ld_ringbuf_create(sizeof(int32_t), 8);
+    TEST_REQUIRE_NOT_NULL(rings[0].data);
+    int32_t val = 5, out = 9;
+    TEST_REQUIRE_OK(ld_ringbuf_push(&rings[0], &val));
+    ld_ringbuf_destroy(&rings[0]);
+    rings[1] = ld_ringbuf_create(sizeof(int32_t), SIZE_MAX);          /* above SIZE_MAX / 2 + 1 */
+    rings[2] = ld_ringbuf_create(SIZE_MAX / 4, 8);                    /* 8 * element_size wraps */
+    for (size_t i = 0; i < 3; i++) {
+        TEST_ASSERT_NULL(rings[i].data);
+        TEST_ASSERT_EQ(ld_ringbuf_push(&rings[i], &val).error, (int32_t)LC_ERR_FULL);
+        TEST_ASSERT(!ld_ringbuf_pop(&rings[i], &out));
+        TEST_ASSERT_NULL(ld_ringbuf_peek(&rings[i]));
+        TEST_ASSERT_EQ(ld_ringbuf_count(&rings[i]), (size_t)0);
+        ld_ringbuf_destroy(&rings[i]);
+        ld_ringbuf_destroy(&rings[i]);
+        TEST_ASSERT_NULL(rings[i].data);
+    }
+    TEST_ASSERT_EQ(out, 9);
 }
 
 /* ===== M5: single-producer / single-consumer across threads =====
@@ -1959,6 +2070,11 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_array_reserve);
     TEST_RUN(test_array_reserve_overflow);
     TEST_RUN(test_array_destroy);
+    TEST_RUN(test_array_size_that_does_not_fit_is_nomem);
+    TEST_RUN(test_array_no_memory_is_nomem);
+    TEST_RUN(test_array_insert_past_the_count_is_inval);
+    TEST_RUN(test_array_get_out_of_range_and_pop_of_empty);
+    TEST_RUN(test_array_after_destroy_is_as_made);
 
     /* HashMap tests */
     TEST_RUN(test_hashmap_create);
@@ -2005,6 +2121,7 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_ringbuf_wraparound);
     TEST_RUN(test_ringbuf_clear);
     TEST_RUN(test_ringbuf_destroy);
+    TEST_RUN(test_ringbuf_without_a_buffer_is_full);
     TEST_RUN(test_ringbuf_fifo_order);
     TEST_RUN(test_ringbuf_spsc_concurrent);
     TEST_RUN(test_ringbuf_observer_by_empty);

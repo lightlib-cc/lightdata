@@ -9,8 +9,50 @@
 #ifndef LIGHTDATA_SRC_INTERNAL_H
 #define LIGHTDATA_SRC_INTERNAL_H
 
+#include <lightc/assert.h>
 #include <stddef.h>
 #include <stdint.h>
+
+/* --- Traps: the misuse that only a bug or a corruption can bring about --- */
+
+/*
+ * README.md's "Misuse" draws the line: what input can bring about is an
+ * error, an lc_result's, or the NULL or false of a lookup; what only a bug
+ * or a corruption can bring about stops the program, in every build. Each
+ * such stop in lightdata's sources is one of these two, and nothing calls
+ * lc_panic or __builtin_trap but through them. Which of the two a function
+ * uses is its promise, not the misuse's: one that may make system calls
+ * uses ld_trap, and one that promises to make none, as ld_sort does,
+ * ld_trap_no_syscall, so its source never names lc_panic, and a program
+ * that calls only it links none of lightc's code for one.
+ *
+ * Each takes the name of the public call the program made, call, and what
+ * went wrong, why, both string literals: a trap in a static helper still
+ * names the call the program made, where __func__ would name the helper.
+ * Being literals, they are joined at compile time into one constant
+ * message, "CALL: WHY", so nothing is formatted at the moment of failure,
+ * when the state the trap found may be broken; a call or a why that is
+ * not a literal does not compile. tests/regress/misuse.h checks that a
+ * trap's process died as each says, and that the panic named the call.
+ */
+
+/*
+ * Stop the program through lc_panic: print "FILE:LINE: CALL: WHY", FILE
+ * and LINE those of the trap, to fd 2, and end the process by SIGABRT,
+ * through the crash handler of lc_on_crash when one is installed. It
+ * makes system calls, and does not return.
+ */
+#define ld_trap(call, why) lc_panic_at(__FILE__, __LINE__, call ": " why)
+
+/*
+ * Stop the program through __builtin_trap(): an instruction that ends the
+ * process at once, by SIGILL on x86_64 and SIGTRAP on aarch64, with no
+ * system call, no lock and no write, so a signal handler and the child of
+ * a raw clone may meet it. It prints nothing: call and why are only
+ * checked to be literals, and the trap's address, which a core or a
+ * debugger gives, leads to the line that says what went wrong.
+ */
+#define ld_trap_no_syscall(call, why) ((void)sizeof(call ": " why), __builtin_trap())
 
 /* --- SipHash: src/siphash.c --- */
 
