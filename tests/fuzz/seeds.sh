@@ -90,3 +90,28 @@ seed hashmap churn
     b 4 0
 } >> "$file"
 
+
+# --- diff_siphash: a key, an offset and a message (see diff_siphash.c) ---
+#
+# 16 bytes of key, a byte whose low 3 bits are the offset of the key and
+# the message in their blocks, then the message, of any length: each of
+# its prefixes of 0 to 256 bytes is hashed, and the whole of it.
+
+# bytes FIRST COUNT: COUNT bytes, FIRST, FIRST + 1, .. modulo 256.
+bytes() {
+    i=0
+    while [ $i -lt "$2" ]; do
+        b $((($1 + i) & 255))
+        i=$((i + 1))
+    done
+}
+
+seed siphash empty
+seed siphash key-only
+bytes 0 16 >> "$file"
+seed siphash short
+{ bytes 0 16; b 3; bytes 0 7; } >> "$file"
+seed siphash words
+{ bytes 16 16; b 5; bytes 100 64; } >> "$file"
+seed siphash long
+{ bytes 200 16; b 7; bytes 1 300; } >> "$file"

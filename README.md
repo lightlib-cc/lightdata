@@ -22,13 +22,13 @@ git submodule update --init
 ninja                      # build/liblightdata.a, the suites, the regress programs, the example and the benchmark
 ninja test                 # the suites, the regress programs of fixed defects and the example
 ninja bench                # the benchmark
-./configure hosted && ninja hosted-test   # the fuzz target, with clang against glibc, over its corpus
+./configure hosted && ninja hosted-test   # the fuzz targets, with clang against glibc, over their corpora
 sh ci/headers.sh gcc clang # each public header alone, as C23 and as C17
 ```
 
 A program links `liblightdata.a` before `liblightc.a`, with lightc's flags, and puts lightdata's `include/` before lightc's: lightc 0.2.x still has headers of the same names, with the old names in them, which 0.3.0 removes.
 
-The programs here use helpers of the lightc tree that `configure` finds: the suites and regress programs its `tests/test.h` and its runner, `tests/run.sh`; the example its `examples/checks.h`; the benchmark its `bench/bench.h`; and the fuzz target its `tests/fuzz/fuzz.h` and `tests/fuzz/shim.c`. `tests/regress/manifest` says how a fixed defect gets its regress program, and `ci/fuzz.sh` how to fuzz a target and how to add one.
+The programs here use helpers of the lightc tree that `configure` finds: the suites and regress programs its `tests/test.h` and its runner, `tests/run.sh`; the example its `examples/checks.h`; the benchmark its `bench/bench.h`; and the fuzz targets its `tests/fuzz/fuzz.h` and `tests/fuzz/shim.c`. `tests/regress/manifest` says how a fixed defect gets its regress program, and `ci/fuzz.sh` how to fuzz a target and how to add one.
 
 ## License
 
