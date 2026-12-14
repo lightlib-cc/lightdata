@@ -96,7 +96,9 @@ static bool count_and_remove(const char *key, void *value, void *user_data) {
         if (value != (void *)(uintptr_t)(k + 1)) p->wrong++;
         if (++p->given[k] == 1 && p->remove[k]) {
             /* By the program's copy of the key: the map frees its own. */
-            if (ld_hashmap_remove(p->map, p->keys[k]) != (void *)(uintptr_t)(k + 1)) p->wrong++;
+            void *removed = NULL;
+            if (!ld_hashmap_remove(p->map, p->keys[k], &removed) || removed != (void *)(uintptr_t)(k + 1))
+                p->wrong++;
         }
         return true;
     }

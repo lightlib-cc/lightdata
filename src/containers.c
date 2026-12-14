@@ -228,39 +228,73 @@ void *ld_array_data(const ld_array *arr) {
  * the reasons <lightdata/hashmap.h> gives: where a key lands looks random
  * to whoever does not know the map's key, so the cost of an operation
  * does not depend on the keys chosen, and two maps place the same keys
- * differently. The hash is 64 bits, and each entry caches it. A key's
- * home slot is the hash's low bits, as many as the table has slots, a
- * power of two; slot indexes and distances are size_t.
+ * differently. The hash is 64 bits, and each entry caches it, with its
+ * key's length. A key's home slot is the hash's low bits, as many as the
+ * table has slots, a power of two; slot indexes and distances are size_t.
+ * An entry's distance, how many slots past its home slot it lies, is not
+ * stored: it is its slot's index less its hash, modulo the capacity
+ * (hashmap_distance), so an entry moved back a slot is one nearer home
+ * with no field to change.
+ *
+ * A probe compares an entry's hash with the key's, then its length, then
+ * its bytes: so no probe scans a key for its end, and only an entry of
+ * the same 64-bit hash and length has its bytes read.
  *
  * Two invariants bound the arithmetic below, beside the checks in
- * hashmap_grow:
+ * ld_hashmap_grown_size:
  *   - A table of capacity slots was allocated, so capacity * sizeof an
  *     entry fits in a size_t, and capacity is far below SIZE_MAX.
- *   - count stays at most 3/4 of capacity, as ld_hashmap_set grows the
- *     table first. So count + 1 does not wrap, every table has an empty
- *     slot, and each walk along the slots below meets one, or stops
- *     sooner, within capacity steps: a distance is below capacity.
+ *   - count stays at most 3/4 of capacity, as only a set of a key the map
+ *     does not hold adds an entry, and it grows the table first when it
+ *     must. So count + 1 does not wrap, every table has an empty slot, and
+ *     each walk along the slots below meets one, or stops sooner, within
+ *     capacity steps: a distance is below capacity.
+ *
+ * A set of a key the map holds looks for it before anything else, and
+ * replaces its value in its slot: it copies, allocates and moves nothing,
+ * so it cannot fail, and leaves the generation where it was. A set of a
+ * key the map does not hold makes each allocation it needs, and takes the
+ * map's key when it has none, before it changes the map, so a failure of
+ * any of them leaves the map as it was.
  *
  * A pass, <lightdata/hashmap.h> says, is ld_hashmap_iterate,
  * ld_hashmap_remove_if or ld_hashmap_clear while it calls the caller's
  * function. passes counts those going on, one inside another, and each
- * call that changes the map refuses, by ld_trap, while it is not 0, but
- * one: ld_hashmap_remove of the slot in pass_slot, which the one pass of
- * ld_hashmap_iterate sets before each call of its function, and the
- * removal then sets to SIZE_MAX, so the pass knows to look at that slot
- * again. generation moves on with each other change, so a pass that finds
- * it moved after its function returned knows the map changed by a path
- * that did not check passes, and stops the program too.
+ * call that would add or remove an entry refuses, by ld_trap, while it is
+ * not 0, but one: ld_hashmap_remove of the slot in pass_slot, which the
+ * one pass of ld_hashmap_iterate sets before each call of its function,
+ * and the removal then sets to SIZE_MAX, so the pass knows to look at that
+ * slot again. A new value for a key the map holds moves no entry, so the
+ * passes of ld_hashmap_iterate and ld_hashmap_remove_if allow it. That of
+ * ld_hashmap_clear allows no change at all, a new value among them, while
+ * clearing is set, which is from its first call of value_free to its last,
+ * and so through any pass value_free makes inside it: value_free would
+ * never be given a value set for an entry it was given, nor the value
+ * replaced for one it was not given yet. clearing is a flag, not a count,
+ * as ld_hashmap_clear is refused inside any other pass, its own among
+ * them. generation moves on with each entry added or removed but that one
+ * removal, so a pass that finds it moved after its function returned
+ * knows the map changed by a path that did not check passes, and stops
+ * the program too.
  * ======================================================================== */
 
 #define HASHMAP_INITIAL_CAPACITY 16
 
 /* What a call that changes the map says, after its name, when it is made
  * inside a pass over the map, which it refuses with ld_trap. */
-#define HASHMAP_IN_A_PASS                                                       \
-    "called inside a pass over the same map, of ld_hashmap_iterate, "           \
-    "ld_hashmap_remove_if or ld_hashmap_clear, which allows no change but the " \
+#define HASHMAP_IN_A_PASS                                                          \
+    "called inside a pass over the same map, of ld_hashmap_iterate, "              \
+    "ld_hashmap_remove_if or ld_hashmap_clear, which allows no change but a new "  \
+    "value for a key the map holds, outside ld_hashmap_clear's pass, and the "     \
     "removal of the key ld_hashmap_iterate gave its function"
+
+/* What ld_hashmap_set says, after its name, inside ld_hashmap_clear's pass,
+ * which allows no change at all, a new value for a key the map holds
+ * among them. */
+#define HASHMAP_IN_CLEAR                                                           \
+    "called inside ld_hashmap_clear's pass over the same map, which allows no "    \
+    "change at all: value_free would never be given a new value set for an "       \
+    "entry it was given, nor the value replaced for one it was not given yet"
 
 /* The most entries a table of capacity slots holds: 3/4 of them, exactly,
  * as capacity is a power of two of at least 16. */
@@ -278,6 +312,12 @@ static size_t hashmap_next(size_t i, size_t capacity) {
     return (i + 1) & (capacity - 1);
 }
 
+/* How many slots past its home slot the entry in slot i lies, counting on
+ * from the home slot and round the end of the table: below capacity. */
+static size_t hashmap_distance(const ld_hashmap_entry *entries, size_t i, size_t capacity) {
+    return (i - (size_t)entries[i].hash) & (capacity - 1);
+}
+
 /* The hash of the length bytes of key, under the map's key. */
 static uint64_t hashmap_hash(const ld_hashmap *map, const char *key, size_t length) {
     return ld_siphash13(map->hash_key, key, length);
@@ -293,7 +333,103 @@ static char *hashmap_copy_key(const char *key, size_t length) {
     return copy;
 }
 
-static bool hashmap_grow(ld_hashmap *map);
+/* Where a probe for a key stopped: at the key's slot, when found, or else
+ * at the slot a new key of its hash goes to, an empty slot or an entry
+ * nearer its home than the key would be, with the key's distance there. */
+typedef struct {
+    size_t slot;
+    size_t distance;
+    bool   found;
+} hashmap_probe;
+
+/* Look for key, of length bytes and hash hash, in the map's table, which
+ * it has. The walk from its home slot stops at an empty slot or at an
+ * entry nearer its own home than key would be to its: Robin Hood would
+ * have put key before that entry.
+ *
+ * This, hashmap_slot_of and hashmap_remove_slot are always inlined: called,
+ * with the probe returned through memory, they cost a set and a removal
+ * about 8 ns more than the code before them did (bench_containers'
+ * set+remove), where inlined they cost about what it did. */
+[[gnu::always_inline]]
+static inline hashmap_probe hashmap_look(const ld_hashmap *map, const char *key, size_t length,
+                                         uint64_t hash) {
+    size_t capacity = map->capacity;
+    size_t i = hashmap_home(hash, capacity);
+    for (size_t distance = 0;; distance++) {
+        const ld_hashmap_entry *entry = &map->entries[i];
+        if (entry->key == NULL || distance > hashmap_distance(map->entries, i, capacity))
+            return (hashmap_probe){ .slot = i, .distance = distance, .found = false };
+        if (entry->hash == hash && entry->length == length &&
+            lc_bytes_compare(entry->key, key, length) == 0)
+            return (hashmap_probe){ .slot = i, .distance = distance, .found = true };
+        i = hashmap_next(i, capacity);
+    }
+}
+
+/* The slot that holds key, or SIZE_MAX, which is no slot, when the map
+ * does not hold it. */
+[[gnu::always_inline]]
+static inline size_t hashmap_slot_of(const ld_hashmap *map, const char *key) {
+    if (map->count == 0) return SIZE_MAX;
+    size_t length = lc_string_length(key);
+    hashmap_probe at = hashmap_look(map, key, length, hashmap_hash(map, key, length));
+    return at.found ? at.slot : SIZE_MAX;
+}
+
+/* Put incoming, which no entry of the table has the key of, in slot i,
+ * where its distance is distance: its home slot with 0, or where a probe
+ * for its key stopped. Each entry from there on that lies nearer its home
+ * than the one carried does gives its slot up to it and is carried on, as
+ * Robin Hood places them, up to the first empty slot. */
+static void hashmap_place(ld_hashmap_entry *entries, size_t capacity, size_t i,
+                          size_t distance, ld_hashmap_entry incoming) {
+    while (entries[i].key != NULL) {
+        size_t resident = hashmap_distance(entries, i, capacity);
+        if (distance > resident) {
+            ld_hashmap_entry carried = entries[i];
+            entries[i] = incoming;
+            incoming = carried;
+            distance = resident;
+        }
+        distance++;
+        i = hashmap_next(i, capacity);
+    }
+    entries[i] = incoming;
+}
+
+bool ld_hashmap_grown_size(size_t capacity, size_t *slots, size_t *bytes) {
+    size_t grown = HASHMAP_INITIAL_CAPACITY, size;
+    if (capacity != 0 && __builtin_mul_overflow(capacity, (size_t)2, &grown)) return false;
+    if (__builtin_mul_overflow(grown, sizeof(ld_hashmap_entry), &size)) return false;
+    *slots = grown;
+    *bytes = size;
+    return true;
+}
+
+/* The table a map of capacity slots grows to, all its slots empty, and
+ * its count of slots in *slots; NULL when its size does not fit in a
+ * size_t, or the heap cannot give it. */
+static ld_hashmap_entry *hashmap_new_table(size_t capacity, size_t *slots) {
+    size_t bytes;
+    if (!ld_hashmap_grown_size(capacity, slots, &bytes)) return NULL;
+    lc_result_ptr alloc = lc_heap_allocate_zeroed(bytes);
+    return lc_ptr_is_err(alloc) ? NULL : alloc.value;
+}
+
+/* Move each entry of the map to its place in table, of slots slots, which
+ * hashmap_new_table made for it, then free the old table. It cannot fail. */
+static void hashmap_move_to(ld_hashmap *map, ld_hashmap_entry *table, size_t slots) {
+    if (map->entries) {
+        for (size_t i = 0; i < map->capacity; i++) {
+            const ld_hashmap_entry *entry = &map->entries[i];
+            if (entry->key != NULL) hashmap_place(table, slots, hashmap_home(entry->hash, slots), 0, *entry);
+        }
+        lc_heap_free(map->entries);
+    }
+    map->entries  = table;
+    map->capacity = slots;
+}
 
 ld_hashmap ld_hashmap_create(void) {
     ld_hashmap map = {
@@ -305,6 +441,7 @@ ld_hashmap ld_hashmap_create(void) {
         .pass_slot  = SIZE_MAX,
         .hash_key   = {0},
         .keyed      = false,
+        .clearing   = false,
     };
     return map;
 }
@@ -335,185 +472,133 @@ void ld_hashmap_destroy(ld_hashmap *map) {
     map->keyed    = false;
 }
 
-static bool hashmap_insert_entry(ld_hashmap_entry *entries, size_t capacity,
-                                 char *key, void *value, uint64_t hash) {
-    size_t idx      = hashmap_home(hash, capacity);
-    size_t distance = 0;
-
-    ld_hashmap_entry incoming = {
-        .key      = key,
-        .value    = value,
-        .hash     = hash,
-        .distance = 0,
-    };
-
-    while (true) {
-        if (entries[idx].key == NULL) {
-            incoming.distance = distance;
-            entries[idx] = incoming;
-            return true;
-        }
-
-        /* Key already exists — update value */
-        if (entries[idx].hash == hash) {
-            size_t key_len = lc_string_length(key);
-            size_t entry_len = lc_string_length(entries[idx].key);
-            if (lc_string_equal(entries[idx].key, entry_len, key, key_len)) {
-                entries[idx].value = value;
-                /* Free the incoming key copy since we keep the existing one */
-                lc_heap_free(key);
-                return false; /* false = replaced existing, count stays same */
-            }
-        }
-
-        /* Robin Hood: steal from the rich */
-        if (distance > entries[idx].distance) {
-            incoming.distance = distance;
-            ld_hashmap_entry tmp = entries[idx];
-            entries[idx] = incoming;
-            incoming = tmp;
-            distance = incoming.distance;
-        }
-
-        distance++;
-        idx = hashmap_next(idx, capacity);
-    }
-}
-
-/* Double the table, or allocate the first, and move each entry to its slot
- * there. False when the new table's size does not fit in a size_t, or
- * cannot be allocated; the map is then as it was. */
-static bool hashmap_grow(ld_hashmap *map) {
-    size_t new_cap = HASHMAP_INITIAL_CAPACITY, bytes;
-    if (map->capacity != 0 && __builtin_mul_overflow(map->capacity, (size_t)2, &new_cap)) return false;
-    if (__builtin_mul_overflow(new_cap, sizeof(ld_hashmap_entry), &bytes)) return false;
-    lc_result_ptr alloc = lc_heap_allocate_zeroed(bytes);
-    if (lc_ptr_is_err(alloc)) return false;
-    ld_hashmap_entry *new_entries = alloc.value;
-
-    /* Re-insert all existing entries */
-    if (map->entries) {
-        for (size_t i = 0; i < map->capacity; i++) {
-            if (map->entries[i].key != NULL) {
-                hashmap_insert_entry(new_entries, new_cap,
-                                     map->entries[i].key,
-                                     map->entries[i].value,
-                                     map->entries[i].hash);
-            }
-        }
-        lc_heap_free(map->entries);
-    }
-
-    map->entries  = new_entries;
-    map->capacity = new_cap;
-    map->generation++;
-    return true;
-}
-
 lc_result ld_hashmap_set(ld_hashmap *map, const char *key, void *value) {
-    if (map->passes != 0) ld_trap("ld_hashmap_set", HASHMAP_IN_A_PASS);
+    size_t length = lc_string_length(key);
 
-    /* A map with no key has no table: one of ld_hashmap_create takes its
-     * key now, before it allocates the first. */
+    /* A key the map holds: its value is replaced in its slot, and nothing
+     * else changes, so this is no change the passes of ld_hashmap_iterate
+     * and ld_hashmap_remove_if forbid; ld_hashmap_clear's allows none. A
+     * map with a table has its key. Each check of clearing is on a path of
+     * its own, so a set outside a pass pays for one test of it at most. */
+    bool hashed = map->capacity != 0;
+    uint64_t hash = 0;
+    hashmap_probe at = { .slot = 0, .distance = 0, .found = false };
+    if (hashed) {
+        hash = hashmap_hash(map, key, length);
+        at = hashmap_look(map, key, length, hash);
+        if (at.found) {
+            if (map->clearing) ld_trap("ld_hashmap_set", HASHMAP_IN_CLEAR);
+            map->entries[at.slot].value = value;
+            return lc_ok(0);
+        }
+    }
+
+    /* A new key, which every pass forbids. */
+    if (map->passes != 0) {
+        if (map->clearing) ld_trap("ld_hashmap_set", HASHMAP_IN_CLEAR);
+        ld_trap("ld_hashmap_set", HASHMAP_IN_A_PASS);
+    }
+
+    /* What can fail comes first, before the map changes: the key's copy,
+     * a larger table when one more entry would fill more than 3/4 of the
+     * slots, and, for a map of ld_hashmap_create with no table yet, its
+     * key. Each failure gives back what came before it. */
+    char *copy = hashmap_copy_key(key, length);
+    if (copy == NULL) return lc_err(LC_ERR_NOMEM);
+    ld_hashmap_entry *table = NULL;
+    size_t slots = 0;
+    if (map->capacity == 0 || map->count + 1 > hashmap_limit(map->capacity)) {
+        table = hashmap_new_table(map->capacity, &slots);
+        if (table == NULL) {
+            lc_heap_free(copy);
+            return lc_err(LC_ERR_NOMEM);
+        }
+    }
     if (!map->keyed) {
         lc_result drawn = lc_random_bytes(map->hash_key, sizeof map->hash_key);
         if (lc_is_err(drawn)) {
             ld_wipe(map->hash_key, sizeof map->hash_key);   /* none of it is to be used */
+            lc_heap_free(table);
+            lc_heap_free(copy);
             return drawn;
         }
         map->keyed = true;
     }
 
-    /* Grow first if one more entry would fill more than 3/4 of the slots. */
-    if (map->capacity == 0 || map->count + 1 > hashmap_limit(map->capacity)) {
-        if (!hashmap_grow(map)) return lc_err(LC_ERR_NOMEM);
+    /* Nothing fails from here. */
+    if (!hashed) hash = hashmap_hash(map, key, length);
+    ld_hashmap_entry incoming = { .key = copy, .value = value, .hash = hash, .length = length };
+    if (table != NULL) {
+        hashmap_move_to(map, table, slots);
+        hashmap_place(map->entries, map->capacity, hashmap_home(hash, map->capacity), 0, incoming);
+    } else {
+        hashmap_place(map->entries, map->capacity, at.slot, at.distance, incoming);
     }
-
-    size_t length = lc_string_length(key);
-    uint64_t hash = hashmap_hash(map, key, length);
-    char *key_copy = hashmap_copy_key(key, length);
-    if (!key_copy) return lc_err(LC_ERR_NOMEM);
-
-    bool inserted = hashmap_insert_entry(map->entries, map->capacity, key_copy, value, hash);
-    if (inserted) {
-        map->count++;
-    }
+    map->count++;
     map->generation++;
     return lc_ok(0);
 }
 
-/* The slot that holds key, or SIZE_MAX, which is no slot, when the map
- * does not hold it. The walk from its home slot stops at an empty slot or
- * at an entry nearer its own home than key would be to its: Robin Hood
- * would have put key before that entry. */
-static size_t hashmap_find(const ld_hashmap *map, const char *key) {
-    if (map->capacity == 0) return SIZE_MAX;
-
-    size_t length = lc_string_length(key);
-    uint64_t hash = hashmap_hash(map, key, length);
-    size_t idx    = hashmap_home(hash, map->capacity);
-
-    for (size_t distance = 0;; distance++) {
-        const ld_hashmap_entry *entry = &map->entries[idx];
-        if (entry->key == NULL || distance > entry->distance) return SIZE_MAX;
-        if (entry->hash == hash &&
-            lc_string_equal(entry->key, lc_string_length(entry->key), key, length)) {
-            return idx;
-        }
-        idx = hashmap_next(idx, map->capacity);
-    }
+void *ld_hashmap_get(const ld_hashmap *map, const char *key) {
+    size_t slot = hashmap_slot_of(map, key);
+    return slot == SIZE_MAX ? NULL : map->entries[slot].value;
 }
 
-void *ld_hashmap_get(const ld_hashmap *map, const char *key) {
-    size_t idx = hashmap_find(map, key);
-    return idx == SIZE_MAX ? NULL : map->entries[idx].value;
+bool ld_hashmap_find(const ld_hashmap *map, const char *key, void **value) {
+    size_t slot = hashmap_slot_of(map, key);
+    *value = slot == SIZE_MAX ? NULL : map->entries[slot].value;
+    return slot != SIZE_MAX;
 }
 
 /* Remove the entry in slot idx, free its key's copy, and give its value.
  * The entries after it, up to an empty slot or one in its home slot, move
- * back a slot each, as Robin Hood keeps them: so none moves past an empty
- * slot, and no empty slot is filled. */
-static void *hashmap_remove_slot(ld_hashmap *map, size_t idx) {
+ * back a slot each, as Robin Hood keeps them, each one slot nearer its
+ * home: so none moves past an empty slot, and no empty slot is filled. */
+[[gnu::always_inline]]
+static inline void *hashmap_remove_slot(ld_hashmap *map, size_t idx) {
     void *removed_value = map->entries[idx].value;
     lc_heap_free(map->entries[idx].key);
 
-    /* Backward-shift deletion: move subsequent entries back */
     size_t empty = idx;
     size_t next  = hashmap_next(idx, map->capacity);
-    while (map->entries[next].key != NULL && map->entries[next].distance > 0) {
+    while (map->entries[next].key != NULL && hashmap_distance(map->entries, next, map->capacity) > 0) {
         map->entries[empty] = map->entries[next];
-        map->entries[empty].distance--;
         empty = next;
         next = hashmap_next(next, map->capacity);
     }
-    map->entries[empty].key      = NULL;
-    map->entries[empty].value    = NULL;
-    map->entries[empty].hash     = 0;
-    map->entries[empty].distance = 0;
+    map->entries[empty].key    = NULL;
+    map->entries[empty].value  = NULL;
+    map->entries[empty].hash   = 0;
+    map->entries[empty].length = 0;
 
     map->count--;
     return removed_value;
 }
 
-void *ld_hashmap_remove(ld_hashmap *map, const char *key) {
-    size_t idx = hashmap_find(map, key);
-    if (idx == SIZE_MAX) return NULL;
+bool ld_hashmap_remove(ld_hashmap *map, const char *key, void **value) {
+    size_t idx = hashmap_slot_of(map, key);
+    if (idx == SIZE_MAX) {
+        if (value != NULL) *value = NULL;
+        return false;
+    }
 
     if (map->passes == 0) {
         map->generation++;
     } else {
-        /* The one change a pass allows: the function of the one pass of
+        /* The one removal a pass allows: the function of the one pass of
          * ld_hashmap_iterate removes the key it was given. The removal
          * does not move the generation, and tells the pass it was made. */
         if (map->passes != 1 || idx != map->pass_slot)
             ld_trap("ld_hashmap_remove", HASHMAP_IN_A_PASS);
         map->pass_slot = SIZE_MAX;
     }
-    return hashmap_remove_slot(map, idx);
+    void *removed = hashmap_remove_slot(map, idx);
+    if (value != NULL) *value = removed;
+    return true;
 }
 
 bool ld_hashmap_contains(const ld_hashmap *map, const char *key) {
-    return hashmap_find(map, key) != SIZE_MAX;
+    return hashmap_slot_of(map, key) != SIZE_MAX;
 }
 
 size_t ld_hashmap_count(const ld_hashmap *map) {
@@ -531,13 +616,15 @@ static size_t hashmap_first_empty(const ld_hashmap *map) {
 /*
  * The pass starts after an empty slot, start, and ends when it comes back
  * to it. No run of entries crosses start: a run ends at an empty slot.
- * Nor does a removal, the one change the pass allows, fill start, or move
- * an entry the pass gave: it moves back only the entries of the run after
- * the slot removed, which the pass has not reached, and stops at an empty
- * slot, start at the latest. One of those moves into the slot removed,
- * which the pass then looks at again. So it gives each entry it started
- * with once. A pass inside another leaves pass_slot to the outer one, and
- * ld_hashmap_remove refuses every removal while two are going on.
+ * Nor does a removal, the one change of the table the pass allows, fill
+ * start, or move an entry the pass gave: it moves back only the entries
+ * of the run after the slot removed, which the pass has not reached, and
+ * stops at an empty slot, start at the latest. One of those moves into the
+ * slot removed, which the pass then looks at again. So it gives each entry
+ * it started with once. A new value for a key the map holds, the other
+ * change the pass allows, moves no entry at all. A pass inside another
+ * leaves pass_slot to the outer one, and ld_hashmap_remove refuses every
+ * removal while two are going on.
  */
 void ld_hashmap_iterate(ld_hashmap *map,
                         bool (*func)(const char *key, void *value, void *user_data),
@@ -558,8 +645,9 @@ void ld_hashmap_iterate(ld_hashmap *map,
         if (!inner) map->pass_slot = i;
         bool go_on = func(entry->key, entry->value, user_data);
         if (map->generation != generation)
-            ld_trap("ld_hashmap_iterate", "the map changed inside the pass, other than by "
-                                          "the removal of the key it gave its function");
+            ld_trap("ld_hashmap_iterate", "the map changed inside the pass, other than by a new "
+                                          "value for a key it holds or the removal of the key "
+                                          "it gave its function");
         bool removed = !inner && map->pass_slot == SIZE_MAX;
         if (!go_on) break;
         if (!removed) i = hashmap_next(i, map->capacity);
@@ -570,7 +658,8 @@ void ld_hashmap_iterate(ld_hashmap *map,
 }
 
 /* Like ld_hashmap_iterate's pass, from an empty slot, but the removals are
- * its own, and none of predicate's. */
+ * its own, and none of predicate's. A new value that predicate gives the
+ * key of slot i stays in slot i, so the removal of slot i takes it. */
 size_t ld_hashmap_remove_if(ld_hashmap *map,
                             bool (*predicate)(const char *key, void *value, void *context),
                             void *context) {
@@ -605,7 +694,10 @@ size_t ld_hashmap_remove_if(ld_hashmap *map,
 }
 
 /* value_free sees every entry before any is removed; then every slot is
- * emptied, with no entry to move. */
+ * emptied, with no entry to move. While it runs, clearing makes
+ * ld_hashmap_set refuse even a new value, so each value value_free is
+ * given is one the map held when the call began, and each of those is
+ * given. */
 void ld_hashmap_clear(ld_hashmap *map, void (*value_free)(void *value)) {
     if (map->passes != 0) ld_trap("ld_hashmap_clear", HASHMAP_IN_A_PASS);
     if (map->count == 0) return;
@@ -614,21 +706,23 @@ void ld_hashmap_clear(ld_hashmap *map, void (*value_free)(void *value)) {
         uint64_t generation = map->generation;
         map->passes = 1;
         map->pass_slot = SIZE_MAX;
+        map->clearing = true;
         for (size_t i = 0; i < map->capacity; i++) {
             if (map->entries[i].key == NULL) continue;
             value_free(map->entries[i].value);
             if (map->generation != generation)
                 ld_trap("ld_hashmap_clear", "the map changed inside the pass");
         }
+        map->clearing = false;
         map->passes = 0;
     }
 
     for (size_t i = 0; i < map->capacity; i++) {
         lc_heap_free(map->entries[i].key);
-        map->entries[i].key      = NULL;
-        map->entries[i].value    = NULL;
-        map->entries[i].hash     = 0;
-        map->entries[i].distance = 0;
+        map->entries[i].key    = NULL;
+        map->entries[i].value  = NULL;
+        map->entries[i].hash   = 0;
+        map->entries[i].length = 0;
     }
     map->count = 0;
     map->generation++;

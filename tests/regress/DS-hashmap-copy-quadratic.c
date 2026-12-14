@@ -31,11 +31,13 @@
 
 /* --- The probes of a map's inserts, from its entries' distances --- */
 
-/* The sum of the distances of the map's entries from their home slots. */
+/* The sum of the distances of the map's entries from their home slots:
+ * from the low bits of an entry's hash on to its slot, round the end of
+ * the table. */
 static size_t distance_sum(const ld_hashmap *map) {
     size_t sum = 0;
     for (size_t i = 0; i < map->capacity; i++)
-        if (map->entries[i].key != NULL) sum += map->entries[i].distance;
+        if (map->entries[i].key != NULL) sum += (i - (size_t)map->entries[i].hash) & (map->capacity - 1);
     return sum;
 }
 

@@ -104,7 +104,7 @@ static void bench_hashmap_set_remove(bench_state *b) {
     for (int64_t i = 0; i < b->iterations; i++) {
         int idx = (int)(i % HMAP_KEYS);
         (void)ld_hashmap_set(&map, hmap_keys[idx], (void *)i);
-        ld_hashmap_remove(&map, hmap_keys[idx]);
+        (void)ld_hashmap_remove(&map, hmap_keys[idx], NULL);
     }
     ld_hashmap_destroy(&map);
 }

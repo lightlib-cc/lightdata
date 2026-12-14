@@ -10,6 +10,7 @@
 #define LIGHTDATA_SRC_INTERNAL_H
 
 #include <lightc/assert.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -81,6 +82,23 @@ uint64_t ld_siphash13(const uint8_t key[16], const void *data, size_t length);
  * so checks the code that ld_siphash13 is built from.
  */
 uint64_t ld_siphash24(const uint8_t key[16], const void *data, size_t length);
+
+/* --- The hash map: src/containers.c --- */
+
+/*
+ * The size of the table that a map's table of capacity slots grows to:
+ * twice as many slots, or 16 when it has none, in *slots, and their size
+ * in bytes, of sizeof (ld_hashmap_entry) each, in *bytes. False, with
+ * neither written, when either does not fit in a size_t. ld_hashmap_set
+ * sizes each table it allocates with it. It is here, and not static, so
+ * that tests/test_containers.c can check it at capacities that no table
+ * in memory can have: a set reads its map's table before it would grow
+ * it, so a map with such a capacity cannot be made for it to check.
+ *
+ * It allocates nothing, makes no system call and keeps no state, and it
+ * cannot fail but as it says.
+ */
+bool ld_hashmap_grown_size(size_t capacity, size_t *slots, size_t *bytes);
 
 /* --- The wipe: src/wipe.c --- */
 

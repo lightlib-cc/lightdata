@@ -41,11 +41,12 @@ seed() {
 #
 # Kinds: 0 SET (a key, a value byte, NULL when 0 modulo 8), 1 GET,
 # 2 CONTAINS, 3 REMOVE (a key each), 4 ITERATE (a byte, where to stop),
-# 5 ITERATE_REMOVE (8 bytes, which keys to remove), 6 FILL (a base and a
-# count), 7 DESTROY (a byte, even for a map of ld_hashmap_create, odd for
-# one of ld_hashmap_create_keyed with the 16 bytes after it as its key),
-# 8 REMOVE_IF (8 bytes, which keys to remove), 9 CLEAR (a byte, odd for a
-# value_free, even for none). A key is a byte, odd for "k" and a byte's
+# 5 ITERATE_REMOVE (8 bytes, which keys to remove; the others get new
+# values), 6 FILL (a base and a count), 7 DESTROY (a byte, even for a map
+# of ld_hashmap_create, odd for one of ld_hashmap_create_keyed with the 16
+# bytes after it as its key), 8 REMOVE_IF (8 bytes, which keys to remove;
+# the others get new values), 9 CLEAR (a byte, odd for a value_free, even
+# for none). A key is a byte, odd for "k" and a byte's
 # number, even for (byte >> 1) % 17 bytes of the input. The first map is
 # of the caller's key 00 01 .. 0f.
 
@@ -149,6 +150,24 @@ seed hashmap pass-removals
     b 4 0
 } >> "$file"
 
+seed hashmap overwrites
+{
+    # Sets of keys the map holds at the growth threshold, 12 keys in 16
+    # slots, where a set of a new key grows the table and theirs must not;
+    # then new values inside passes.
+    b 6 0 11           # FILL f0 to f10
+    b 0 1 5 0          # SET k5 to NULL: 12 keys
+    b 0 1 5 1          # SET k5 again: an overwrite
+    b 1 1 5            # GET k5
+    b 6 0 11           # FILL f0 to f10 again: each an overwrite
+    b 0 1 5 0          # SET k5 to NULL again
+    b 1 1 5            # GET k5: NULL, but there
+    b 5; u64 0 0       # ITERATE_REMOVE none: every key gets new values
+    b 8; u64 0x00000001 0   # REMOVE_IF the first given; the others get new values
+    b 3 1 5            # REMOVE k5
+    b 3 1 5            # REMOVE k5 again
+    b 4 0              # ITERATE
+} >> "$file"
 
 # --- diff_siphash: a key, an offset and a message (see diff_siphash.c) ---
 #

@@ -200,13 +200,14 @@ static void test_hashmap(void) {
 
     /* remove */
     lc_print_string(STDOUT, S("hashmap_remove"));
-    void *removed = ld_hashmap_remove(&map, "beta");
-    say_pass_fail(removed == &v3 && ld_hashmap_count(&map) == 3 &&
+    void *removed = NULL;
+    bool was_there = ld_hashmap_remove(&map, "beta", &removed);
+    say_pass_fail(was_there && removed == &v3 && ld_hashmap_count(&map) == 3 &&
                   !ld_hashmap_contains(&map, "beta"));
 
     /* remove nonexistent */
     lc_print_string(STDOUT, S("hashmap_remove_nonexistent"));
-    say_pass_fail(ld_hashmap_remove(&map, "nonexistent") == NULL);
+    say_pass_fail(!ld_hashmap_remove(&map, "nonexistent", &removed) && removed == NULL);
 
     /* iterate count all */
     lc_print_string(STDOUT, S("hashmap_iterate"));
@@ -253,7 +254,7 @@ static void test_hashmap(void) {
     lc_print_string(STDOUT, S("hashmap_remove_half"));
     ok = true;
     for (int32_t i = 0; i < 200; i += 2) {
-        if (ld_hashmap_remove(&map, keys[i]) == NULL) { ok = false; break; }
+        if (!ld_hashmap_remove(&map, keys[i], NULL)) { ok = false; break; }
     }
     say_pass_fail(ok && ld_hashmap_count(&map) == 100);
 
