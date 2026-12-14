@@ -10,8 +10,9 @@
  *
  *   ld_array arr = ld_array_create(sizeof(int32_t));
  *   int32_t val = 42;
- *   ld_array_push(&arr, &val);
- *   int32_t *p = ld_array_get(&arr, 0);  // → 42
+ *   lc_result_ptr pushed = ld_array_push(&arr, &val);
+ *   if (lc_ptr_is_err(pushed)) { ... }  // LC_ERR_NOMEM: arr is as it was
+ *   int32_t *p = ld_array_get(&arr, 0);  // → 42, the element at pushed.value
  *   ld_array_destroy(&arr);
  *
  * The element that push and insert copy may be in the array's own buffer:
@@ -19,6 +20,47 @@
  * element just popped or removed, or one that clear left there. They copy
  * the bytes it holds when they are called. pop's out may be in the buffer
  * too, as an element to overwrite with the last one.
+ *
+ * The fields of the struct are the array's own: a program reads and writes
+ * none of them but through these functions, and ld_array_check finds what
+ * a stray write into them breaks, as far as it can tell.
+ *
+ * Hostile input. The array has no key and compares no elements: no
+ * function reads an element's bytes but to copy them whole, so none takes
+ * time that depends on what the elements hold, and none has a worst case
+ * that their contents bring about. Each takes the time below, for n
+ * elements of s bytes and an index i, whatever they hold. An insert or a
+ * remove at an index that input chooses may so cost the whole array, each
+ * time: n inserts at the front cost O(n^2 s) together.
+ *
+ *   get, count, is_empty,  O(1)
+ *   data, clear, check
+ *   pop                    O(s)
+ *   push                   O(s), and when the array is full, a growth
+ *                          first, in which the heap may copy the n
+ *                          elements to a buffer of twice the capacity:
+ *                          O(n s), and O(s) a push over a run of pushes
+ *   insert at i            O((n - i) s), as the n - i elements from i on
+ *                          move up a slot, about three times as many
+ *                          bytes when the element copied lies in the
+ *                          buffer across the slots that move; and push's
+ *                          growth, when full. At i = 0, the whole array
+ *   remove at i            O((n - i) s), as the elements after i move
+ *                          down a slot. At i = 0, the whole array
+ *   reserve                O(n s) when it grows, as push's growth; O(1)
+ *                          when the capacity holds what it asks
+ *   create, destroy        O(1), and destroy's free
+ *
+ * The buffer holds the capacity: 8 elements at the first growth, then
+ * twice as many at each, and reserve doubles it, from 8 when there is
+ * none, until it holds what it asks; so it is at most twice the most
+ * elements the array has held or been asked to hold, or 8. While a
+ * growth moves the buffer, the heap holds the old one and the new at
+ * once. The buffer never shrinks: pop, remove and clear keep it, and only
+ * destroy frees it. The array has no limit yet, in elements or in bytes:
+ * nothing stops its growth but the heap, and a size in bytes that does
+ * not fit in a size_t, so a program whose input adds elements bounds
+ * their number itself.
  *
  * Misuse, and the answer each function gives it, the same in every build
  * but for what LD_PARANOID adds; README.md's "Misuse" gives the rule. An
@@ -53,6 +95,46 @@
  *   After destroy            Empty, with no buffer, as create made it: it
  *                            may be used, and destroyed, again.
  *   Never made               Undefined.
+ *
+ * Promises, for each function: whether it calls lightc's heap, which
+ * system calls it may make, whether a signal handler and the child of a
+ * raw clone may call it, and which threads may.
+ *
+ *               Heap    System calls   Handler, clone   Threads
+ *   create      no      none           yes              any
+ *   destroy     frees   heap, P        no               one
+ *   push        grows   heap, P        no               one
+ *   pop         no      P              yes              one
+ *   get         no      none           yes              readers
+ *   count       no      none           yes              readers
+ *   is_empty    no      none           yes              readers
+ *   clear       no      P              yes              one
+ *   reserve     grows   heap, P        no               one
+ *   insert      grows   heap, P        no               one
+ *   remove      no      P              yes              one
+ *   data        no      none           yes              readers
+ *   check       no      trap           yes              readers
+ *
+ *   frees    lc_heap_free of the buffer.
+ *   grows    when the array is full, or when reserve asks for more than
+ *            the capacity: lc_heap_reallocate of the buffer, which may
+ *            allocate a new one and free the old. Else no heap call.
+ *   heap     the heap's, as it maps and unmaps memory, when the function
+ *            calls it. Neither a signal handler nor the child of a raw
+ *            clone may make a heap call (<lightc/heap.h>), so neither may
+ *            call a function that may make one.
+ *   trap     lc_panic's, to stop the program when the array is broken: a
+ *            write to fd 2 and SIGABRT, which a signal handler and the
+ *            child of a raw clone may make.
+ *   P        a trap, in a build with LD_PARANOID only, where the function
+ *            checks the array as it returns. Else none.
+ *   one      the one thread that uses the array, while no other call on
+ *            it goes on.
+ *   readers  any number of threads at once, while no function of one
+ *            runs on the array.
+ *
+ * A signal handler is one more caller, as a thread is: one that
+ * interrupts a call on the same array makes a call that overlaps it.
  */
 
 typedef struct {
@@ -114,13 +196,18 @@ lc_result ld_array_reserve(ld_array *arr, size_t min_capacity);
  * LC_ERR_INVAL when index is past the count or the element size is 0, or
  * LC_ERR_NOMEM when the buffer cannot grow; the array is then as it was.
  * element may be in the array's own buffer, as the comment at the top
- * says. A NULL arr or element is undefined. */
+ * says. It takes time in proportion to the bytes of the elements from
+ * index on, which it moves, the whole array at index 0, and a growth's
+ * when the array is full (Hostile input, above). A NULL arr or element is
+ * undefined. */
 [[nodiscard, gnu::nonnull(1, 3)]]
 lc_result_ptr ld_array_insert(ld_array *arr, size_t index, const void *element);
 
 /* Remove the element at index, shifting those after it left. error =
  * LC_ERR_INVAL when index is out of range, not below the count; the array
- * is then as it was. A NULL arr is undefined. */
+ * is then as it was. It takes time in proportion to the bytes of the
+ * elements after index, which it moves, the whole array at index 0. A
+ * NULL arr is undefined. */
 [[nodiscard, gnu::nonnull(1)]]
 lc_result ld_array_remove(ld_array *arr, size_t index);
 

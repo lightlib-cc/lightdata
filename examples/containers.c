@@ -313,7 +313,7 @@ static void test_ringbuf(void) {
     lc_print_string(STDOUT, S("ringbuf_init_errors"));
     ld_ringbuf ring4;
     bool size_0 = ld_ringbuf_init(&ring4, 0, 8).error == LC_ERR_INVAL;
-    bool too_big = ld_ringbuf_init(&ring4, sizeof(int32_t), SIZE_MAX).error == LC_ERR_INVAL;
+    bool too_big = ld_ringbuf_init(&ring4, sizeof(int32_t), SIZE_MAX).error == LC_ERR_NOMEM;
     say_pass_fail(size_0 && too_big && ring4.data == NULL);
     ld_ringbuf_destroy(&ring4);
 

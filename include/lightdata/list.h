@@ -57,11 +57,25 @@
  * through these functions and macros. ld_list_check finds what a stray
  * write into them breaks, as far as a walk of the list can tell.
  *
+ * Hostile input. The list allocates nothing, has no key and compares no
+ * nodes: each function takes O(1) time, whatever the nodes hold, but
+ * check, which takes O(count) and walks no further, whatever the links
+ * say; a pass of ld_list_for_each or ld_list_for_each_safe takes O(count)
+ * steps and its body's. Nothing in the list is a limit: it holds every
+ * node the program links, in memory the program owns, so a program that
+ * links a node for each thing input brings bounds their number itself.
+ * Input reaches the links only through a mistake of the program, such as
+ * a write past the end of a buffer beside a node: each push, remove and
+ * pop checks the links it writes through (Checks, above), and stops the
+ * program at one that does not point back, rather than write where it
+ * leads. The two macros of a pass check nothing: they follow the links as
+ * they are, and ld_list_check is the walk that checks them.
+ *
  * Misuse, and the answer each function gives it, the same in every build
  * but for what LD_PARANOID adds; README.md's "Misuse" gives the rule. No
- * function allocates, so none fails, and none makes a system call but to trap: a trap is lc_panic's,
- * which names the call and ends the process, before the call writes
- * anything.
+ * function allocates, so none fails, and none makes a system call but to
+ * trap: a trap is lc_panic's, which names the call and ends the process,
+ * before the call writes anything.
  *
  *   A NULL list or node        Undefined: each is declared nonnull.
  *   An empty list              pop_front, pop_back, front and back: NULL.
@@ -106,6 +120,51 @@
  *   Never made                 Undefined: ld_list_init makes a list,
  *                              before its first use. A list owns no
  *                              memory, so it has no destroy.
+ *
+ * Promises, for each function and macro: whether it calls lightc's heap,
+ * which system calls it may make, whether a signal handler and the child
+ * of a raw clone may call it, and which threads may.
+ *
+ *                         Heap  System calls  Handler, clone  Threads
+ *   init                  no    P             yes             one
+ *   node_init             no    none          yes             any, on a
+ *                                                             node of its
+ *                                                             own
+ *   push_front            no    trap          yes             one
+ *   push_back             no    trap          yes             one
+ *   remove                no    trap          yes             one
+ *   pop_front             no    trap          yes             one
+ *   pop_back              no    trap          yes             one
+ *   front                 no    none          yes             readers
+ *   back                  no    none          yes             readers
+ *   is_empty              no    none          yes             readers
+ *   count                 no    none          yes             readers
+ *   check                 no    trap          yes             readers
+ *   ld_list_entry         no    none          yes             any
+ *   ld_list_for_each      no    none          yes             readers
+ *   ld_list_for_each_safe no    none          yes             readers, or
+ *                                                             one when
+ *                                                             its body
+ *                                                             removes
+ *
+ *   trap     lc_panic's, to stop the program, on a misuse the table above
+ *            answers with a trap, and on a broken list: a write to fd 2
+ *            and SIGABRT, which a signal handler and the child of a raw
+ *            clone may make. In a build with LD_PARANOID each function
+ *            that may change the list checks it as it returns, and may
+ *            trap so too.
+ *   P        a trap, in a build with LD_PARANOID only. Else none.
+ *   one      the one thread that uses the list, while no other call on it
+ *            goes on.
+ *   readers  any number of threads at once, while no function of one
+ *            runs on the list.
+ *   any      any thread: node_init on a node that no list holds and no
+ *            other thread uses, ld_list_entry on any pointer, as it is
+ *            only arithmetic.
+ *
+ * A signal handler is one more caller, as a thread is: one that
+ * interrupts a call on the same list makes a call that overlaps it. The
+ * body of a pass is the caller's, and makes the calls it makes.
  */
 
 typedef struct ld_list_node {

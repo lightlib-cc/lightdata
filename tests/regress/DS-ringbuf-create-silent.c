@@ -1,9 +1,9 @@
 /*
  * DS-ringbuf-create-silent — making a ring buffer must say when it fails:
- * LC_ERR_NOMEM when its buffer cannot be had, and LC_ERR_INVAL when its
- * size cannot be sized. The ring it leaves then holds nothing, a destroy
- * accepts it, and a push on it, which only a program that went on past
- * the error makes, stops the program.
+ * LC_ERR_NOMEM when its buffer cannot be had, whether the heap refuses it
+ * or its size in bytes does not fit in a size_t. The ring it leaves then
+ * holds nothing, a destroy accepts it, and a push on it, which only a
+ * program that went on past the error makes, stops the program.
  *
  * ld_ringbuf_create returned the ring alone, so it had no way to say that
  * it failed. A ring whose buffer could not be had came back with no buffer
@@ -62,15 +62,15 @@ static void test_a_buffer_that_cannot_be_had_says_no_memory(void) {
     ld_ringbuf_destroy(&ring);
 }
 
-/* A ring whose size cannot be sized says LC_ERR_INVAL: a capacity whose
- * product with the element size wraps, and one with no power of 2 to round
- * up to in a size_t. */
-static void test_a_size_that_cannot_be_sized_says_inval(void) {
+/* A ring whose size cannot be sized says LC_ERR_NOMEM too, as no memory
+ * holds it: a capacity whose product with the element size wraps, and one
+ * with no power of 2 to round up to in a size_t. */
+static void test_a_size_that_cannot_be_sized_says_no_memory(void) {
     ld_ringbuf ring;
-    TEST_ASSERT_EQ(make_ring(&ring, 16, (size_t)1 << 60).error, (int32_t)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(make_ring(&ring, 16, (size_t)1 << 60).error, (int32_t)LC_ERR_NOMEM);
     TEST_ASSERT_NULL(ring.data);
     ld_ringbuf_destroy(&ring);
-    TEST_ASSERT_EQ(make_ring(&ring, 1, SIZE_MAX).error, (int32_t)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(make_ring(&ring, 1, SIZE_MAX).error, (int32_t)LC_ERR_NOMEM);
     TEST_ASSERT_NULL(ring.data);
     ld_ringbuf_destroy(&ring);
 }
@@ -107,7 +107,7 @@ int main(int argc, char **argv, char **envp) {
     (void)envp;
     test_init(argc, argv);
     TEST_RUN(test_a_buffer_that_cannot_be_had_says_no_memory);
-    TEST_RUN(test_a_size_that_cannot_be_sized_says_inval);
+    TEST_RUN(test_a_size_that_cannot_be_sized_says_no_memory);
     TEST_RUN(test_a_push_on_a_ring_not_made_traps);
     TEST_RUN(test_a_buffer_that_can_be_had_is_made);
     return test_main();

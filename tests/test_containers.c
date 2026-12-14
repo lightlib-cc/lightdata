@@ -2093,11 +2093,12 @@ static void test_ringbuf_init_refuses_an_element_size_of_0(void) {
     }
 }
 
-/* A capacity that cannot be sized is refused: above SIZE_MAX / 2 + 1,
- * with no power of 2 in a size_t to round up to, or rounded up to one
- * whose product with the element size does not fit in a size_t. Each
- * leaves a ring with no buffer. */
-static void test_ringbuf_init_refuses_a_capacity_that_cannot_be_sized(void) {
+/* A capacity that cannot be sized is no memory, LC_ERR_NOMEM, as a
+ * buffer the heap cannot give is: above SIZE_MAX / 2 + 1, with no power
+ * of 2 in a size_t to round up to, or rounded up to one whose product with
+ * the element size does not fit in a size_t. Each leaves a ring with no
+ * buffer. */
+static void test_ringbuf_init_says_no_memory_for_a_capacity_that_cannot_be_sized(void) {
     static const struct { size_t element_size, min; } cases[] = {
         { 1, SIZE_MAX / 2 + 2 },            /* the round-up would wrap to 0 */
         { 1, SIZE_MAX },
@@ -2113,9 +2114,47 @@ static void test_ringbuf_init_refuses_a_capacity_that_cannot_be_sized(void) {
         ld_ringbuf ring;
         ring_scribble(&ring, 0x5a);
         TEST_ASSERT_EQ(ld_ringbuf_init(&ring, cases[i].element_size, cases[i].min).error,
-                       (int32_t)LC_ERR_INVAL);
+                       (int32_t)LC_ERR_NOMEM);
         ring_check_none(&ring);
     }
+}
+
+/* A buffer too large to have gets one answer, LC_ERR_NOMEM, from the ring
+ * and the array alike, whether its size in bytes fits in a size_t, and
+ * the heap refuses it, or does not: on both sides of SIZE_MAX, the same
+ * sizes asked of both. An element size of 0, which no memory would make
+ * right, stays LC_ERR_INVAL in both. */
+static void test_ringbuf_and_array_say_no_memory_alike(void) {
+    static const struct { size_t element_size, count; } cases[] = {
+        { 1, SIZE_MAX / 2 + 1 },            /* 2^63 bytes: fits, the heap refuses */
+        { 1, SIZE_MAX / 2 + 2 },            /* the ring's round-up would wrap */
+        { 1, SIZE_MAX },
+        { 2, SIZE_MAX / 2 + 1 },            /* 2^64 bytes: does not fit */
+        { 3, (size_t)1 << 62 },             /* 3 * 2^62 bytes: fits */
+        { 5, (size_t)1 << 62 },             /* 5 * 2^62 bytes: does not fit */
+        { 16, ((size_t)1 << 60) - 1 },      /* 2^64 - 16 bytes, rounded up: does not fit */
+        { (size_t)1 << 20, (size_t)1 << 40 },   /* 2^60 bytes: fits */
+        { (size_t)1 << 20, (size_t)1 << 44 },   /* 2^64 bytes: does not fit */
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        ld_ringbuf ring;
+        ring_scribble(&ring, 0xa5);
+        TEST_ASSERT_EQ(ld_ringbuf_init(&ring, cases[i].element_size, cases[i].count).error,
+                       (int32_t)LC_ERR_NOMEM);
+        ring_check_none(&ring);
+
+        ld_array arr = ld_array_create(cases[i].element_size);
+        TEST_ASSERT_EQ(ld_array_reserve(&arr, cases[i].count).error, (int32_t)LC_ERR_NOMEM);
+        TEST_ASSERT_NULL(ld_array_data(&arr));
+        TEST_ASSERT_EQ(ld_array_count(&arr), (size_t)0);
+        ld_array_destroy(&arr);
+    }
+
+    ld_ringbuf ring;
+    TEST_ASSERT_EQ(ld_ringbuf_init(&ring, 0, SIZE_MAX).error, (int32_t)LC_ERR_INVAL);
+    ld_array arr = ld_array_create(0);
+    TEST_ASSERT_EQ(ld_array_reserve(&arr, SIZE_MAX).error, (int32_t)LC_ERR_INVAL);
+    ld_array_destroy(&arr);
 }
 
 /* A buffer whose size fits in a size_t, but that no address space of
@@ -2326,7 +2365,7 @@ static int32_t push_after_init_failed_for_memory(void) {
 
 static int32_t push_after_init_failed_for_size(void) {
     ld_ringbuf ring;
-    if (ld_ringbuf_init(&ring, 16, (size_t)1 << 60).error != LC_ERR_INVAL) return MISUSE_STEP_SETUP;
+    if (ld_ringbuf_init(&ring, 16, (size_t)1 << 60).error != LC_ERR_NOMEM) return MISUSE_STEP_SETUP;
     uint8_t element[16] = { 0 };
     (void)ld_ringbuf_push(&ring, element);
     return MISUSE_WENT_ON;
@@ -3011,8 +3050,9 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_ringbuf_init);
     TEST_RUN(test_ringbuf_init_rounds_up_to_a_power_of_2);
     TEST_RUN(test_ringbuf_init_refuses_an_element_size_of_0);
-    TEST_RUN(test_ringbuf_init_refuses_a_capacity_that_cannot_be_sized);
+    TEST_RUN(test_ringbuf_init_says_no_memory_for_a_capacity_that_cannot_be_sized);
     TEST_RUN(test_ringbuf_init_says_no_memory);
+    TEST_RUN(test_ringbuf_and_array_say_no_memory_alike);
     TEST_RUN(test_ringbuf_init_again);
     TEST_RUN(test_ringbuf_push_pop);
     TEST_RUN(test_ringbuf_peek);

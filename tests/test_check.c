@@ -621,7 +621,7 @@ static void test_ringbuf_check_returns_through_its_life(void) {
     ld_ringbuf_check(&ring);
     TEST_ASSERT_EQ(ld_ringbuf_init(&ring, 0, 8).error, (int32_t)LC_ERR_INVAL);
     ld_ringbuf_check(&ring);
-    TEST_ASSERT_EQ(ld_ringbuf_init(&ring, 16, (size_t)1 << 60).error, (int32_t)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(ld_ringbuf_init(&ring, 16, (size_t)1 << 60).error, (int32_t)LC_ERR_NOMEM);
     ld_ringbuf_check(&ring);
     TEST_REQUIRE_OK(ld_ringbuf_init(&ring, 3, 1));
     ld_ringbuf_check(&ring);

@@ -1174,11 +1174,15 @@ lc_result ld_ringbuf_init(ld_ringbuf *ring, size_t element_size, size_t min_capa
 
     /* next_power_of_2 wraps to 0 above SIZE_MAX / 2 + 1, and capacity *
      * element_size can wrap, which would put a small buffer behind a ring
-     * that claims a large capacity: no buffer has either size. */
-    if (min_capacity > SIZE_MAX / 2 + 1) return lc_err(LC_ERR_INVAL);
+     * that claims a large capacity: no buffer has either size. No memory
+     * holds such a buffer, as none holds one the heap refuses, so the
+     * answer is LC_ERR_NOMEM, the heap's, as in the array and the map: a
+     * caller has one answer for a buffer too large to have, whichever side
+     * of SIZE_MAX its size is. */
+    if (min_capacity > SIZE_MAX / 2 + 1) return lc_err(LC_ERR_NOMEM);
     size_t capacity = next_power_of_2(min_capacity);
     size_t bytes;
-    if (__builtin_mul_overflow(capacity, element_size, &bytes)) return lc_err(LC_ERR_INVAL);
+    if (__builtin_mul_overflow(capacity, element_size, &bytes)) return lc_err(LC_ERR_NOMEM);
 
     lc_result_ptr alloc = lc_heap_allocate(bytes);
     if (lc_ptr_is_err(alloc)) return lc_err(LC_ERR_NOMEM);

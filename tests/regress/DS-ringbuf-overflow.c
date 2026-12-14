@@ -9,7 +9,8 @@
  * claimed a capacity of 2^60, and each push wrote past it into the next
  * allocation. A capacity above 2^63 made the round-up wrap to 0 too. Both
  * were checked, and gave a ring with no buffer; init now refuses both with
- * LC_ERR_INVAL, and leaves a ring with no buffer, which holds nothing.
+ * LC_ERR_NOMEM, as no memory holds such a buffer, and leaves a ring with
+ * no buffer, which holds nothing.
  */
 
 #include "test.h"
@@ -27,7 +28,7 @@ static void test_byte_size_that_wraps_fails(void) {
     TEST_REQUIRE(!lc_ptr_is_err(a) && !lc_ptr_is_err(b));
     lc_bytes_fill(b.value, 0x11, 8);
 
-    TEST_ASSERT_EQ(made.error, (int32_t)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(made.error, (int32_t)LC_ERR_NOMEM);
     TEST_ASSERT_NULL(ring.data);
     TEST_ASSERT_EQ(ring.capacity, (size_t)0);
 
@@ -40,7 +41,7 @@ static void test_byte_size_that_wraps_fails(void) {
 /* A capacity whose round-up to a power of two wraps fails too. */
 static void test_capacity_that_wraps_fails(void) {
     ld_ringbuf ring;
-    TEST_ASSERT_EQ(ld_ringbuf_init(&ring, 1, ((size_t)1 << 63) + 1).error, (int32_t)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(ld_ringbuf_init(&ring, 1, ((size_t)1 << 63) + 1).error, (int32_t)LC_ERR_NOMEM);
     TEST_ASSERT_NULL(ring.data);
     TEST_ASSERT_EQ(ring.capacity, (size_t)0);
     ld_ringbuf_destroy(&ring);

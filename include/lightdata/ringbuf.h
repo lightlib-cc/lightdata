@@ -13,7 +13,7 @@
  *   ld_ringbuf ring;
  *   lc_result made = ld_ringbuf_init(&ring, sizeof(int32_t), 1000);
  *   if (lc_is_err(made)) return made;   // LC_ERR_NOMEM, or LC_ERR_INVAL
- *                                       // ring.capacity is now 1024
+ *                                       // its capacity is now 1024
  *   int32_t val = 42;
  *   if (lc_is_err(ld_ringbuf_push(&ring, &val))) { ... }   // full
  *   ld_ringbuf_pop(&ring, &val);        // val == 42
@@ -29,6 +29,11 @@
  * capacity 0, would have its producer wait for room that never comes.
  * ld_ringbuf_init makes it a ring again.
  *
+ * The fields of the struct are the ring's own: a program writes them only
+ * by zeroing the ring, which makes one with no buffer, and reads and
+ * writes them otherwise only through these functions. ld_ringbuf_check
+ * finds what a stray write into them breaks, as far as it can tell.
+ *
  * Threads. One thread is the producer, the only one that pushes, and one
  * is the consumer, the only one that pops or peeks; they may be the same
  * thread, and a role passes to another thread only through something that
@@ -40,11 +45,20 @@
  * so something such as the start of a thread, a lock or a join must order
  * init before another thread's first call. Check may be called by the
  * producer and the consumer as they run, and by another thread while they
- * are quiet, as its comment says. Push, pop, peek, count, is_empty,
- * is_full and clear take no lock, allocate nothing and make no system
- * call, and check makes none but to stop the program. Init allocates the
- * buffer from lightc's heap, and destroy frees it, and both may make
- * system calls.
+ * are quiet, as its comment says.
+ *
+ * Hostile input. The ring never grows: init fixes its capacity, the
+ * smallest power of 2 no less than min_capacity, so below twice it, or 1,
+ * and its buffer, that many elements of element_size bytes, which is all
+ * the memory it ever holds. That capacity is its limit: a producer that
+ * input makes push faster than the consumer pops meets LC_ERR_FULL, at
+ * once, and never makes the ring take more memory; it drops the element,
+ * or tries again later, as the program decides. Each call takes a bounded
+ * number of steps, whatever the other side does, and none waits, spins or
+ * takes a lock: push and pop O(1) and a copy of one element; peek, count,
+ * is_empty, is_full, clear and check O(1); init and destroy O(1) and one
+ * heap call. The ring has no key and compares no elements, so no call
+ * takes time that depends on what an element holds.
  *
  * Misuse, and the answer each function gives it, the same in every build
  * but for what LD_PARANOID adds; README.md's "Misuse" gives the rule. An
@@ -58,11 +72,12 @@
  *   out
  *   An element size of 0       init: LC_ERR_INVAL, and a ring with no
  *                              buffer.
- *   A capacity that cannot     init: LC_ERR_INVAL, and a ring with no
- *   be sized                   buffer. min_capacity cannot be sized when
- *                              it is above SIZE_MAX / 2 + 1, or when the
- *                              power of 2 it rounds up to, times
- *                              element_size, does not fit in a size_t.
+ *   A capacity that cannot     init: LC_ERR_NOMEM, as for no memory, and
+ *   be sized                   a ring with no buffer. min_capacity cannot
+ *                              be sized when it is above SIZE_MAX / 2 + 1,
+ *                              or when the power of 2 it rounds up to,
+ *                              times element_size, does not fit in a
+ *                              size_t: no memory holds such a buffer.
  *   No memory                  init: LC_ERR_NOMEM, and a ring with no
  *                              buffer.
  *   A full ring                push: LC_ERR_FULL; the ring is as it was.
@@ -96,6 +111,51 @@
  *                              init.
  *   Never made                 Undefined, but for a ring that is all
  *                              zero, which is one with no buffer.
+ *
+ * Promises, for each function: whether it calls lightc's heap, which
+ * system calls it may make, whether a signal handler and the child of a
+ * raw clone may call it, and which threads may.
+ *
+ *               Heap        System calls   Handler, clone   Threads
+ *   init        allocates   heap, P        no               alone
+ *   destroy     frees       heap, P        no               alone
+ *   push        no          none           yes              producer
+ *   pop         no          none           yes              consumer
+ *   peek        no          none           yes              consumer
+ *   count       no          none           yes              any
+ *   is_empty    no          none           yes              any
+ *   is_full     no          none           yes              any
+ *   clear       no          none           yes              quiet
+ *   check       no          trap           yes              a side, or
+ *                                                           any when quiet
+ *
+ *   allocates  lc_heap_allocate of the buffer, when init can size it.
+ *   frees      lc_heap_free of the buffer.
+ *   heap       the heap's, as it maps and unmaps memory. Neither a signal
+ *              handler nor the child of a raw clone may make a heap call
+ *              (<lightc/heap.h>), so neither may call init or destroy.
+ *   none       none in any build: push, pop and clear stop the program,
+ *              where they do, with __builtin_trap(), which makes none
+ *              (Misuse, above).
+ *   trap       lc_panic's, to stop the program when the ring is broken: a
+ *              write to fd 2 and SIGABRT, which a signal handler and the
+ *              child of a raw clone may make.
+ *   P          a trap, in a build with LD_PARANOID only, where the
+ *              function checks the ring as it returns. Else none.
+ *   alone      no other thread in the ring while it runs (Threads, above).
+ *   producer,  the one thread of that role (Threads, above).
+ *   consumer
+ *   any        any thread, at any time, with what its comment says the
+ *              answer means to it.
+ *   quiet      the producer and the consumer quiet, as clear's comment
+ *              says.
+ *   a side     the producer or the consumer, between its own calls, as
+ *              check's comment says.
+ *
+ * A signal handler is one more caller, as a thread is, and may hold a
+ * role as a thread may: a handler that pushes is the producer, so no
+ * other push may run while it does, the one it may have interrupted among
+ * them.
  */
 
 typedef struct {
@@ -117,11 +177,13 @@ typedef struct {
  * min_capacity, so 1 for a min_capacity of 0, and its buffer, which holds
  * that many elements, comes from lightc's heap.
  *
- * error = LC_ERR_INVAL for an element_size of 0, or for a min_capacity
- * that cannot be sized: above SIZE_MAX / 2 + 1, or rounded up to a power
- * of 2 whose product with element_size does not fit in a size_t. These
- * depend on the arguments alone, so the same call fails again. error =
- * LC_ERR_NOMEM when the heap cannot give the buffer.
+ * error = LC_ERR_INVAL for an element_size of 0. error = LC_ERR_NOMEM
+ * when the heap cannot give the buffer, and when min_capacity cannot be
+ * sized: above SIZE_MAX / 2 + 1, or rounded up to a power of 2 whose
+ * product with element_size does not fit in a size_t. No memory holds a
+ * buffer of that size either, so it gets the answer of one too large for
+ * the heap, as in the array and the hash map: a caller has one answer for
+ * a buffer too large to have, whichever side of SIZE_MAX its size is.
  *
  * It writes the whole of *ring and reads none of it. When it fails, the
  * ring is one with no buffer, as the top comment says: destroy accepts

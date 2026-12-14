@@ -15,6 +15,19 @@
  * threads at once on two arrays, whenever the comparison may be called
  * there; and it cannot fail, so it returns nothing.
  *
+ * Hostile input. The bound holds for every input: no order of the
+ * elements, and no compare, however it answers, makes ld_sort call compare
+ * more than 2 n log2 n + 2 n times, or swap more than n log2 n + 2 n
+ * pairs of elements, so an order chosen to defeat a quicksort costs it no
+ * more than any other. It uses a fixed amount of stack, whatever n is,
+ * and no heap. It has no key, and needs none, and no limit, as it takes
+ * no memory but the array's. It is not constant-time: which elements it
+ * compares and swaps depends on compare's answers, so its time, and the
+ * addresses it touches, tell something of the elements' order, as
+ * compare's own time may tell of their bytes, lc_bytes_compare's among
+ * them, which stops at the first byte that differs. A program that sorts
+ * secrets where an attacker can time it gives the attacker their order.
+ *
  * Misuse, and the answer ld_sort gives it, the same in every build;
  * README.md's "Misuse" gives the rule. As ld_sort makes no system call,
  * its trap is __builtin_trap(): it ends the process at once, by SIGILL on
@@ -40,6 +53,18 @@
  * It allocates nothing, keeps nothing and takes no index, so no memory, a
  * full container, an index out of range, a broken link and a container
  * used after destroy do not arise.
+ *
+ * Promises: whether it calls lightc's heap, which system calls it may
+ * make, whether a signal handler and the child of a raw clone may call
+ * it, and which threads may.
+ *
+ *              Heap   System calls   Handler, clone    Threads
+ *   ld_sort    no     none           yes, as compare   any, on an array
+ *                                                      of its own
+ *
+ *   none       none in any build: its trap is __builtin_trap(), which
+ *              makes none (Misuse, above).
+ *   as compare when compare may be called there too.
  */
 
 /*
