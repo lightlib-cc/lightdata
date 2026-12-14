@@ -1106,7 +1106,17 @@ static void test_hashmap_a_probe_compares_the_entry_length(void) {
 
 /* --- What a key per map buys, in probes --- */
 
+/* A build with LD_PARANOID checks a map as each set returns, in time in
+ * proportion to its table, so that 2^16 keys would take minutes there:
+ * it sets 2^11 keys, which end in a table of 4,096 slots, where 2^16 end
+ * in one of 131,072. */
+#ifdef LD_PARANOID
+#define FNV_KEYS     2048
+#define FNV_SLOTS    4096
+#else
 #define FNV_KEYS     65536
+#define FNV_SLOTS    131072
+#endif
 #define FNV_LOW_BITS 12        /* the home slot is the same in tables of up to 4,096 slots */
 #define FNV_DIGITS   6         /* a key found: "u" and 6 digits */
 #define RANDOM_HEX   14        /* a random key: "r" and 14 hex digits */
@@ -1179,7 +1189,8 @@ static size_t insert_probes(ld_hashmap *map, char (*keys)[FNV_KEY_SIZE]) {
  * as 2^16 random keys, within a quarter, in a map of either kind: about
  * 3.3 probes each. Under FNV-1a they would share their home slot in every
  * table up to 4,096 slots, and fall in 32 slots of the 131,072 the map
- * ends with. */
+ * ends with. With LD_PARANOID, 2^11 keys of each, which would all fall in
+ * one slot of the 4,096 the map ends with. */
 static void test_hashmap_keys_colliding_under_fnv1a_insert_as_fast_as_random_keys(void) {
     TEST_REQUIRE(find_fnv_keys());
     TEST_REQUIRE(make_random_keys());
@@ -1189,7 +1200,7 @@ static void test_hashmap_keys_colliding_under_fnv1a_insert_as_fast_as_random_key
         size_t colliding = insert_probes(&colliding_map, fnv_keys);
         size_t random = insert_probes(&random_map, random_keys);
         TEST_REQUIRE(colliding != 0 && random != 0);
-        TEST_ASSERT_EQ(colliding_map.capacity, (size_t)131072);
+        TEST_ASSERT_EQ(colliding_map.capacity, (size_t)FNV_SLOTS);
         if (4 * colliding > 5 * random) {
             print_probes(kind == 0 ? "keys of FNV-1a's home slots, kernel's key" : "keys of FNV-1a's home slots, caller's key",
                          colliding, FNV_KEYS);
@@ -1203,7 +1214,21 @@ static void test_hashmap_keys_colliding_under_fnv1a_insert_as_fast_as_random_key
 
 /* --- Copying a map by iterating it --- */
 
-#define COPY_KEYS 80000        /* 0.61 of the 131,072 slots they end in */
+/* 0.61 of the slots they end in. With LD_PARANOID, which checks a map as
+ * each set returns, in time in proportion to its table, fewer keys, at
+ * the same load, as 80,000 would take minutes there; and fewer for the
+ * copy between two maps of one key, which piles up all the same. */
+#ifdef LD_PARANOID
+#define COPY_KEYS       5000
+#define COPY_SLOTS      8192
+#define PILE_KEYS       5000
+#define PILE_SLOTS      8192
+#else
+#define COPY_KEYS       80000
+#define COPY_SLOTS      131072
+#define PILE_KEYS       20000
+#define PILE_SLOTS      32768
+#endif
 
 typedef struct {
     ld_hashmap *map;
@@ -1243,7 +1268,7 @@ static void test_hashmap_copy_by_iterating_costs_what_random_order_does(void) {
     ld_hashmap first = ld_hashmap_create(), second = ld_hashmap_create();
     size_t random_order = 0, copied = 0;
     TEST_REQUIRE(copy_probes(&first, &second, COPY_KEYS, &random_order, &copied));
-    TEST_ASSERT_EQ(first.capacity, (size_t)131072);
+    TEST_ASSERT_EQ(first.capacity, (size_t)COPY_SLOTS);
     if (copied > 2 * random_order) {
         print_probes("the first map, in random order", random_order, COPY_KEYS);
         print_probes("its copy, by iterating it", copied, COPY_KEYS);
@@ -1261,16 +1286,17 @@ static void test_hashmap_copy_by_iterating_costs_what_random_order_does(void) {
 /* Why ld_hashmap_create_keyed asks for a key per map, and a check that the
  * meter above sees what it measures: two maps given the same key place
  * keys alike, and a copy from one to the other piles up, here at 20,000
- * keys, at a load of 0.61, far past twice the probes of random order. */
+ * keys, or 5,000 with LD_PARANOID, at a load of 0.61, far past twice the
+ * probes of random order. */
 static void test_hashmap_copy_between_maps_of_one_key_piles_up(void) {
     ld_hashmap first = ld_hashmap_create_keyed(reference_key());
     ld_hashmap second = ld_hashmap_create_keyed(reference_key());
     size_t random_order = 0, copied = 0;
-    TEST_REQUIRE(copy_probes(&first, &second, 20000, &random_order, &copied));
-    TEST_ASSERT_EQ(first.capacity, (size_t)32768);
+    TEST_REQUIRE(copy_probes(&first, &second, PILE_KEYS, &random_order, &copied));
+    TEST_ASSERT_EQ(first.capacity, (size_t)PILE_SLOTS);
     if (copied <= 10 * random_order) {
-        print_probes("the first map, in random order", random_order, 20000);
-        print_probes("its copy into a map of the same key", copied, 20000);
+        print_probes("the first map, in random order", random_order, PILE_KEYS);
+        print_probes("its copy into a map of the same key", copied, PILE_KEYS);
     }
     TEST_ASSERT(copied > 10 * random_order);
     ld_hashmap_destroy(&second);

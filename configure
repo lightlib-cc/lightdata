@@ -51,6 +51,10 @@
 #   AR      — the archiver (default ar).
 #   CFLAGS  — added after configure's own C flags, so they can override them.
 #             CI passes -Werror. lightc's own sources don't get them.
+#             -DLD_PARANOID asks for the paranoid build, in any freestanding
+#             mode: the library checks each structure with its checker as
+#             each call that may change it returns (README.md, "Building").
+#             The hosted mode always builds so.
 #   LDFLAGS — added after configure's own link flags.
 #   LIGHTC  — the lightc tree to build against.
 
@@ -225,6 +229,11 @@ if [ "$MODE" = hosted ]; then
         HOSTED_CSTD="-std=c2x"
     fi
     HOSTED_CFLAGS="$HOSTED_CSTD -O1 -g -fno-omit-frame-pointer $WARN -fsanitize=address,undefined -fno-sanitize-recover=all -fsanitize=fuzzer-no-link"
+    # The lane's sources of lightdata and its targets are built with
+    # LD_PARANOID, so that each call of the library that may change a
+    # structure checks it as it returns, with the structure's checker,
+    # under every input the fuzzing makes; lightc's sources are not.
+    HOSTED_PARANOID="-DLD_PARANOID"
 
     HOSTED_EDGES=""
     HOSTED_OBJECTS=""
@@ -277,14 +286,16 @@ ${*:+  libs = $*
     }
 
     # The sources the lane compiles, one line each: lightdata's, then the
-    # ones of lightc's they call. The hash map calls lc_string_length and
-    # lc_string_equal, allocates, hashes with SipHash, wipes its key, and
-    # takes a key from lc_random_bytes, of lightc's src/random.c, whose
-    # getrandom goes through the shim's lc_syscall3; SipHash and the wipe
-    # call nothing. The map also calls lc_panic_at, for a change that a
-    # pass over it forbids, whose source, lightc's src/assert.c, needs
-    # lightc's signal code: so a target that links the map defines
-    # lc_panic_at itself, as a failure, as tests/fuzz/model_hashmap.c does.
+    # ones of lightc's they call. The hash map calls lc_string_length,
+    # lc_string_equal and, in its checker, lc_string_find_byte, allocates,
+    # hashes with SipHash, wipes its key, and takes a key from
+    # lc_random_bytes, of lightc's src/random.c, whose getrandom goes
+    # through the shim's lc_syscall3; SipHash and the wipe call nothing.
+    # The map also calls lc_panic_at, for a change that a pass over it
+    # forbids and for an invariant its checker finds broken, whose source,
+    # lightc's src/assert.c, needs lightc's signal code: so a target that
+    # links the map defines lc_panic_at itself, as a failure, as
+    # tests/fuzz/model_hashmap.c does.
     hosted_source containers
     hosted_source siphash
     hosted_source wipe
@@ -313,11 +324,12 @@ builddir = ${BUILDDIR}
 
 # cflags compiles lightdata's sources, lightc_cflags lightc's, both with the
 # math flags every compile of either library takes; fuzz_cflags the
-# targets, which also see lightc's tests/fuzz/, for fuzz.h. All instrument
-# for libFuzzer, whose main only the link adds.
-cflags = ${HOSTED_CFLAGS} -fno-math-errno -ffp-contract=off -Iinclude -I${LIGHTC}/include${CFLAGS:+ ${CFLAGS}}
+# targets, which also see lightc's tests/fuzz/, for fuzz.h. lightdata's
+# sources and the targets are built with LD_PARANOID. All instrument for
+# libFuzzer, whose main only the link adds.
+cflags = ${HOSTED_CFLAGS} ${HOSTED_PARANOID} -fno-math-errno -ffp-contract=off -Iinclude -I${LIGHTC}/include${CFLAGS:+ ${CFLAGS}}
 lightc_cflags = ${HOSTED_CFLAGS} -fno-math-errno -ffp-contract=off -I${LIGHTC}/include
-fuzz_cflags = ${HOSTED_CFLAGS} -Iinclude -I${LIGHTC}/include -I${LIGHTC}/tests/fuzz${CFLAGS:+ ${CFLAGS}}
+fuzz_cflags = ${HOSTED_CFLAGS} ${HOSTED_PARANOID} -Iinclude -I${LIGHTC}/include -I${LIGHTC}/tests/fuzz${CFLAGS:+ ${CFLAGS}}
 ldflags = -fsanitize=fuzzer,address,undefined -Wl,--defsym=${ABI_TAG}=0${LDFLAGS:+ ${LDFLAGS}}
 libs =
 
@@ -356,7 +368,7 @@ default hosted
 build clean: clean_cmd
 EOF
 
-    echo "Configured: hosted (the fuzz targets, ASan, UBSan and libFuzzer)"
+    echo "Configured: hosted (the fuzz targets, ASan, UBSan and libFuzzer), with LD_PARANOID"
     echo "  CC      $HOSTED_CC"
     echo "  lightc  $LIGHTC, $LIGHTC_VERSION ($LIGHTC_HOW)"
     echo "Run ninja hosted-test to build the targets and run them over their corpora."
@@ -405,6 +417,15 @@ case "$MODE" in
         ;;
 esac
 MODE_LDFLAGS="$LINK_LIGHTC -T $LIGHTC/$LDSCRIPT"
+
+# Whether CFLAGS defines LD_PARANOID, as the compiler reads them: the
+# paranoid build, in which the library checks each structure with its
+# checker as each call that may change it returns. It changes no flag
+# here; build.ninja's header and the last lines below say it.
+PARANOID=""
+if printf '#ifdef LD_PARANOID\nparanoid\n#endif\n' | $CC $CFLAGS -E -P -x c - 2>/dev/null | grep -qx paranoid; then
+    PARANOID=", with LD_PARANOID"
+fi
 LIGHTC_LIB="$LIGHTC/build/liblightc.a"
 # What each program's link waits for: the two libraries and the linker
 # script. ninja takes a variable in a list of paths as one path, so they
@@ -532,7 +553,7 @@ fi
 
 cat > build.ninja << EOF
 # lightdata — generated by ./configure ${MODE}. Do not edit.
-# Mode: ${DESC}
+# Mode: ${DESC}${PARANOID}
 # Arch: ${ARCH}
 # lightc: ${LIGHTC}, ${LIGHTC_VERSION} (${LIGHTC_HOW})
 
@@ -600,6 +621,9 @@ build \$builddir/test_containers: link \$builddir/test_containers.o | ${LINK_DEP
 build \$builddir/test_sort.o: cc tests/test_sort.c
   cflags = \$cflags \$test_cflags
 build \$builddir/test_sort: link \$builddir/test_sort.o | ${LINK_DEPS}
+build \$builddir/test_check.o: cc tests/test_check.c
+  cflags = \$cflags \$test_cflags
+build \$builddir/test_check: link \$builddir/test_check.o | ${LINK_DEPS}
 # test_hash links SipHash-2-4 too: src/siphash.c again, at the paper's
 # round counts, as ld_siphash24, which the library does not hold.
 build \$builddir/test_hash.o: cc tests/test_hash.c
@@ -622,16 +646,16 @@ build \$builddir/bench_containers: link \$builddir/bench_containers.o | ${LINK_D
 
 # --- What ninja and ninja test do ---
 
-build test: run_tests \$builddir/test_containers \$builddir/test_sort \$builddir/test_hash${REGRESS_GATING} \$builddir/containers.example | ${LIGHTC}/tests/run.sh
+build test: run_tests \$builddir/test_containers \$builddir/test_check \$builddir/test_sort \$builddir/test_hash${REGRESS_GATING} \$builddir/containers.example | ${LIGHTC}/tests/run.sh
 ${REGRESS_EDGE}
 ${PENDING_EDGE}
 build bench: run_benchmarks \$builddir/bench_containers
 
-build all: phony \$builddir/liblightdata.a \$builddir/test_containers \$builddir/test_sort \$builddir/test_hash${REGRESS_GATING}${REGRESS_PENDING} \$builddir/containers.example \$builddir/bench_containers
+build all: phony \$builddir/liblightdata.a \$builddir/test_containers \$builddir/test_check \$builddir/test_sort \$builddir/test_hash${REGRESS_GATING}${REGRESS_PENDING} \$builddir/containers.example \$builddir/bench_containers
 default all
 EOF
 
-echo "Configured: $DESC"
+echo "Configured: $DESC$PARANOID"
 echo "  CC      $CC ($ARCH)"
 echo "  lightc  $LIGHTC, $LIGHTC_VERSION ($LIGHTC_HOW)"
 echo "Run ninja to build, ninja test to test."

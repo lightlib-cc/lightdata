@@ -36,8 +36,9 @@
  * each call a function of the caller's for the map's entries: while one
  * of them runs, a pass is going on over the map. Inside a pass, the
  * caller's function may read the map, with ld_hashmap_get,
- * ld_hashmap_find, ld_hashmap_contains, ld_hashmap_count and a pass of
- * ld_hashmap_iterate of its own, and it may make two changes. In a pass
+ * ld_hashmap_find, ld_hashmap_contains, ld_hashmap_count, ld_hashmap_check
+ * and a pass of ld_hashmap_iterate of its own, and it may make two
+ * changes. In a pass
  * of ld_hashmap_iterate or ld_hashmap_remove_if, it may give a key the
  * map holds a new value, with ld_hashmap_set, which moves no entry. And
  * ld_hashmap_iterate's function may remove the key it was given, with
@@ -64,7 +65,9 @@
  * pass's own function, if it has.
  *
  * The fields of both structs are the map's own: a program reads and
- * writes none of them but through these functions. An entry is 32 bytes
+ * writes none of them but through these functions, and ld_hashmap_check
+ * finds what a stray write into them breaks, as far as it can tell. An
+ * entry is 32 bytes
  * on x86_64 and aarch64, as each field is 8: its key's copy and the
  * caller's value, two pointers, then the key's hash and its length, which
  * a probe compares, in that order, before it compares any of the key's
@@ -74,9 +77,10 @@
  * whether it holds its key and whether ld_hashmap_clear's pass is going
  * on, in the 8 bytes after it.
  *
- * Misuse, and the answer each function gives it, the same in every build;
- * README.md's "Misuse" gives the rule. An error is an lc_result's .error;
- * a trap is lc_panic, which names the call and ends the process.
+ * Misuse, and the answer each function gives it, the same in every build
+ * but for what LD_PARANOID adds; README.md's "Misuse" gives the rule. An
+ * error is an lc_result's .error; a trap is lc_panic, which names the call
+ * and ends the process.
  *
  *   A NULL map, key, func or     Undefined: each is declared nonnull. A
  *   predicate, find's value,     value to set, remove's value,
@@ -106,15 +110,20 @@
  *                                inside clear's pass, a set of any key. A
  *                                set of a key it holds is no misuse in
  *                                the passes of iterate and remove_if.
- *   A broken count found         A generation that moved during a pass: a
- *                                trap, naming the pass's function. The
- *                                rest is not looked for: undefined.
+ *   A broken map, such as a      check: a trap, which names the
+ *   count that is not the        invariant that broke. Each pass: a trap,
+ *   number of entries            naming its function, when the generation
+ *                                moved during it. The other functions do
+ *                                not look for one: undefined. In a build
+ *                                with LD_PARANOID each that may change the
+ *                                map checks it as it returns, and traps
+ *                                so.
  *   Threads                      One thread at a time, or any number that
- *                                only read, with get, find, contains and
- *                                count; iterate is no read, as it records
- *                                its pass in the map. Calls that overlap
- *                                otherwise are a data race: undefined, and
- *                                not detected.
+ *                                only read, with get, find, contains,
+ *                                count and check; iterate is no read, as
+ *                                it records its pass in the map. Calls
+ *                                that overlap otherwise are a data race:
+ *                                undefined, and not detected.
  *   After destroy                Empty, as ld_hashmap_create makes it: it
  *                                may be used, and destroyed, again.
  *   Never made                   Undefined.
@@ -341,5 +350,46 @@ size_t ld_hashmap_remove_if(ld_hashmap *map,
  */
 [[gnu::nonnull(1)]]
 void ld_hashmap_clear(ld_hashmap *map, void (*value_free)(void *value));
+
+/*
+ * Check the map's invariants: return when each holds, and stop the
+ * program with lc_panic, naming ld_hashmap_check and the invariant that
+ * does not, when one does not, as a stray write into the map or its table
+ * can make. They are, in the order it checks them:
+ *
+ *   - A map of capacity 0 has no table, no entries and no pass going on
+ *     over it. One of a capacity above 0 has a table and its key; the
+ *     capacity is a power of two of at least 16, whose table's size in
+ *     bytes fits in a size_t; and the count is at most 3/4 of it.
+ *   - A map with no key has 16 zeros for one, as made and as destroy
+ *     wipes it.
+ *   - The passes' marks (see Passes above): the slot of the entry
+ *     ld_hashmap_iterate gave its function, and the mark of
+ *     ld_hashmap_clear's pass, are set only while a pass goes on, never
+ *     both, and that slot is one of the table that holds an entry.
+ *   - Each slot of the table, in turn. An empty one is all zero. An
+ *     entry's length is that of its key's copy, and its hash that key's
+ *     SipHash-1-3 under the map's key. It lies no further from its home
+ *     slot, which its hash picks, than one past the entry before it, nor
+ *     past its home slot after an empty slot: Robin Hood's order, by which
+ *     a probe for a key stops early.
+ *   - The count is the number of entries.
+ *
+ * It does not look for two entries of one key, which takes more than time
+ * in proportion to the table in the worst case, with no memory of its
+ * own; nor at the generation, which only moves on, and which a check has
+ * no earlier value of to compare with, where each pass has.
+ *
+ * It takes time in proportion to the capacity and to the keys' lengths,
+ * as it hashes each key once, allocates nothing, changes nothing and makes
+ * no system call but lc_panic's. It may be called whenever
+ * ld_hashmap_count may: from the one thread that uses the map, or from any
+ * of the threads that only read it, and inside a pass over the map, by
+ * the caller's function, as it only reads. A build with LD_PARANOID
+ * defined calls it as each function that may change the map returns,
+ * inside a pass too, as README.md says. A NULL map is undefined.
+ */
+[[gnu::nonnull(1)]]
+void ld_hashmap_check(const ld_hashmap *map);
 
 #endif

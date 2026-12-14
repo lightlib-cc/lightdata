@@ -54,11 +54,12 @@
  *
  * The fields of both structs are the list's own: a program writes them
  * only by zeroing a node before its first push, and reads them only
- * through these functions and macros.
+ * through these functions and macros. ld_list_check finds what a stray
+ * write into them breaks, as far as a walk of the list can tell.
  *
- * Misuse, and the answer each function gives it, the same in every build;
- * README.md's "Misuse" gives the rule. No function allocates, so none
- * fails, and none makes a system call but to trap: a trap is lc_panic's,
+ * Misuse, and the answer each function gives it, the same in every build
+ * but for what LD_PARANOID adds; README.md's "Misuse" gives the rule. No
+ * function allocates, so none fails, and none makes a system call but to trap: a trap is lc_panic's,
  * which names the call and ends the process, before the call writes
  * anything.
  *
@@ -83,20 +84,24 @@
  *                              tell without a walk.
  *   A link that does not       A trap, before a push, a remove or a pop
  *   point back (corruption)    writes through it.
- *   A list copied or moved     A trap at a push on the copy, and at a pop
- *   once initialized           on it when it has nodes (Copies, above).
- *                              The rest is undefined.
- *   A broken count found       pop_front and pop_back: a trap, when the
- *                              count says the list has nodes and its head
- *                              links to itself. The rest is not looked
- *                              for: undefined.
+ *   A list copied or moved     A trap at a push on the copy, at a pop on
+ *   once initialized           it when it has nodes (Copies, above), and
+ *                              at a check of it. The rest is undefined.
+ *   A broken list, such as a   check: a trap, which names the invariant
+ *   count that is not the      that broke. pop_front and pop_back: a
+ *   number of nodes            trap, when the count says the list has
+ *                              nodes and its head links to itself. The
+ *                              rest is not looked for: undefined. In a
+ *                              build with LD_PARANOID each function that
+ *                              may change the list checks it as it
+ *                              returns, and traps so.
  *   A change during a pass     ld_list_for_each: none may be made:
  *                              undefined. ld_list_for_each_safe: pos may
  *                              be removed; any other change is undefined.
  *   Threads                    One thread at a time, or any number that
  *                              only read, with front, back, is_empty,
- *                              count and ld_list_for_each. Calls that
- *                              overlap otherwise are a data race:
+ *                              count, check and ld_list_for_each. Calls
+ *                              that overlap otherwise are a data race:
  *                              undefined, and not detected.
  *   Never made                 Undefined: ld_list_init makes a list,
  *                              before its first use. A list owns no
@@ -185,6 +190,39 @@ bool ld_list_is_empty(const ld_list *list);
 /* Number of elements. A NULL list is undefined. */
 [[gnu::nonnull(1)]]
 size_t ld_list_count(const ld_list *list);
+
+/*
+ * Check the list's links and count: return when they agree, and stop the
+ * program with lc_panic, naming ld_list_check and what does not hold, when
+ * they do not, as a stray write into a node or the list can make. From
+ * the head, count steps forward along each node's next link reach count
+ * nodes, none of them the head, the next step comes back to the head, and
+ * each node reached links back by its previous link to the node before
+ * it: so the walk backward from the head, along the previous links, meets
+ * the same nodes the other way round. It stops the program, at the first
+ * link that breaks them, when
+ *
+ *   - a link is NULL, as in a list never made;
+ *   - the walk comes back to the head in fewer steps than the count;
+ *   - it has not come back after count steps and one more: there are more
+ *     nodes than the count, or a link leads out of the list;
+ *   - a node does not link back to the node before it, as on a list
+ *     copied or moved, whose first node links back to the original's head.
+ *
+ * It walks no further than the count, or than the first node that does
+ * not link back, so a corrupted list cannot make it go on for ever. It
+ * cannot see a node's links when they hold the address of memory that is
+ * not mapped, which ends the process by SIGSEGV as it reads them.
+ *
+ * It takes time in proportion to the count, allocates nothing, changes
+ * nothing and makes no system call but lc_panic's. It may be called
+ * whenever ld_list_for_each may: from the one thread that uses the list,
+ * or from any of the threads that only read it. A build with LD_PARANOID
+ * defined calls it as each function that may change the list returns, as
+ * README.md says. A NULL list is undefined.
+ */
+[[gnu::nonnull(1)]]
+void ld_list_check(const ld_list *list);
 
 /* Get the containing struct from a list node.
  * Usage: ld_list_entry(node_ptr, struct_type, member_name) */

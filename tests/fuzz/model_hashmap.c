@@ -62,14 +62,18 @@
  * the caller's pointer instead of its own copy.
  *
  * After each operation ld_hashmap_count must be the model's count, and
- * after each that can change the table, the table must keep its
- * invariants (check_table): a capacity of 0 with no entries, or
- * a power of two of at least 16, filled to at most 75%; as many occupied
- * slots as the count; each entry's cached hash SipHash-1-3 of its string
- * under the map's key, and its length its string's length; and no entry
- * further from the slot its hash picks than one more than the entry
- * before it, which a probe's early stop needs. Its key
- * too: a map with a table has one; a map of ld_hashmap_create_keyed keeps
+ * after each that can change the table, the map must keep its invariants
+ * (check_table): ld_hashmap_check, the map's own checker, must return,
+ * which <lightdata/hashmap.h> says checks a capacity of 0 with no table,
+ * or a power of two of at least 16 filled to at most 3/4; as many entries
+ * as the count; each entry's cached hash SipHash-1-3 of its string under
+ * the map's key, and its length its string's length; no entry further
+ * from the slot its hash picks than one more than the entry before it,
+ * which a probe's early stop needs; a table only with a key, and a key of
+ * zeros without one; and the marks of the passes. The lane builds the
+ * library with LD_PARANOID, so each call of the map that may change it
+ * also checks it as it returns, inside the passes too. The map's key, as
+ * the model knows it (check_key): a map of ld_hashmap_create_keyed keeps
  * the caller's; and a map of ld_hashmap_create, once it took one, has a
  * key that no map of that kind before it in the input had. After each
  * DESTROY's ld_hashmap_destroy the map has no table and no key, and the
@@ -105,18 +109,23 @@
 #include <lightc/assert.h>
 #include <lightdata/hashmap.h>
 
-#include "../../src/internal.h"
 #include "fuzz.h"
 
 #define TARGET "model_hashmap"
 
+/* The operation going on, or the last one, for lc_panic_at. */
+static const char *operation = "the start";
+
 /* The map stops the program with lc_panic when a pass's function changes
- * the map as the pass forbids, which this target never does. The lane
- * links no lightc library, whose lc_panic_at ends the process through its
- * own signal code, so the target gives its own: a failure, which names
- * where the map panicked and why. */
+ * the map as the pass forbids, which this target never does, and when
+ * ld_hashmap_check finds an invariant broken. The lane links no lightc
+ * library, whose lc_panic_at ends the process through its own signal code,
+ * so the target gives its own: a failure, which names where the map
+ * panicked, in or after which operation, and why, as "ld_hashmap_check:
+ * " and the invariant. */
 void lc_panic_at(const char *file, int line, const char *message) {
-    fuzz_fail(TARGET, "lc_panic at %s:%d: %s", file ? file : "?", line, message ? message : "panic");
+    fuzz_fail(TARGET, "lc_panic at %s:%d, in or after %s: %s", file ? file : "?", line, operation,
+              message ? message : "panic");
 }
 
 #define MAX_OPS 2000
@@ -271,46 +280,12 @@ static ld_hashmap new_map(fuzz_input *in) {
 
 /* --- The map's table --- */
 
+/* The map's invariants, which its own checker reads, and stops the
+ * program, so lc_panic_at above, with the invariant that broke; then its
+ * key, as the model knows it. */
 static void check_table(const ld_hashmap *map, const char *after) {
+    ld_hashmap_check(map);
     check_key(map, after);
-    if (map->capacity == 0) {
-        if (map->entries != NULL || map->count != 0)
-            fuzz_fail(TARGET, "after %s: capacity 0 with entries %p and count %zu", after, (void *)map->entries, map->count);
-        return;
-    }
-    if (!map->keyed)
-        fuzz_fail(TARGET, "after %s: a table of %zu slots, and no key", after, map->capacity);
-    size_t capacity = map->capacity, mask = capacity - 1;
-    if (capacity < 16 || (capacity & mask) != 0)
-        fuzz_fail(TARGET, "after %s: capacity %zu is no power of two of at least 16", after, capacity);
-    if (map->count * 100 > capacity * 75)
-        fuzz_fail(TARGET, "after %s: %zu entries fill more than 75%% of %zu slots", after, map->count, capacity);
-    size_t occupied = 0;
-    for (size_t i = 0; i < capacity; i++) {
-        const ld_hashmap_entry *e = &map->entries[i];
-        if (e->key == NULL) continue;
-        occupied++;
-        size_t length = strlen(e->key);
-        uint64_t hash = ld_siphash13(map->hash_key, e->key, length);
-        if (e->hash != hash)
-            fuzz_fail(TARGET, "after %s: slot %zu, key \"%s\", has hash %016" PRIx64 ", not its SipHash-1-3 %016" PRIx64,
-                      after, i, e->key, e->hash, hash);
-        if (e->length != length)
-            fuzz_fail(TARGET, "after %s: slot %zu, key \"%s\", has length %zu, not %zu",
-                      after, i, e->key, e->length, length);
-        /* How far each lies past the slot its hash picks. */
-        size_t distance = (i - (size_t)(e->hash & mask)) & mask;
-        if (distance > 0) {
-            size_t b = (i - 1) & mask;
-            const ld_hashmap_entry *before = &map->entries[b];
-            size_t before_distance = (b - (size_t)(before->hash & mask)) & mask;
-            if (before->key == NULL || before_distance + 1 < distance)
-                fuzz_fail(TARGET, "after %s: slot %zu has distance %zu after %s of distance %zu",
-                          after, i, distance, before->key ? "an entry" : "an empty slot", before_distance);
-        }
-    }
-    if (occupied != map->count)
-        fuzz_fail(TARGET, "after %s: %zu slots occupied, count %zu", after, occupied, map->count);
 }
 
 /* The count is the model's, and no pass is left going on. */
@@ -589,6 +564,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         hooked = true;
     }
     fuzz_input in = fuzz_input_of(data, size);
+    operation = "the start";
     model_clear();
     next_value = 1;
     pass_sets = 0;
@@ -605,6 +581,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
 
     for (size_t op = 0; op < MAX_OPS && !fuzz_is_done(&in); op++) {
         enum kind kind = (enum kind)(fuzz_take_u8(&in) % MAP_KINDS);
+        operation = names[kind];
         switch (kind) {
         case MAP_SET: {
             char *key = take_key(&in);
@@ -691,6 +668,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             kind == MAP_FILL || kind == MAP_DESTROY || kind == MAP_REMOVE_IF || kind == MAP_CLEAR)
             check_table(&map, names[kind]);
     }
+    operation = "the end";
     check_contents(&map, "the last operation");
     ld_hashmap_destroy(&map);
     return 0;

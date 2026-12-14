@@ -20,8 +20,10 @@
  * the bytes it holds when they are called. pop's out may be in the buffer
  * too, as an element to overwrite with the last one.
  *
- * Misuse, and the answer each function gives it, the same in every build;
- * README.md's "Misuse" gives the rule. An error is an lc_result's .error.
+ * Misuse, and the answer each function gives it, the same in every build
+ * but for what LD_PARANOID adds; README.md's "Misuse" gives the rule. An
+ * error is an lc_result's .error; a trap is lc_panic, which names the call
+ * and ends the process.
  *
  *   A NULL arr, element or   Undefined: each is declared nonnull.
  *   out
@@ -38,11 +40,15 @@
  *                            array is as it was.
  *   A full array             None: it grows, or fails as above.
  *   An empty array           pop: false.
- *   A broken count found     Not looked for: undefined.
+ *   A broken struct, such    check: a trap, which names the invariant
+ *   as a count above the     that broke. The other functions do not
+ *   capacity                 look for one: undefined. In a build with
+ *                            LD_PARANOID each that may change the array
+ *                            checks it as it returns, and traps so.
  *   A change during a pass   The array has no pass of its own.
  *   Threads                  One thread at a time, or any number that
- *                            only read, with get, count, is_empty and
- *                            data. Calls that overlap otherwise are a
+ *                            only read, with get, count, is_empty, data
+ *                            and check. Calls that overlap otherwise are a
  *                            data race: undefined, and not detected.
  *   After destroy            Empty, with no buffer, as create made it: it
  *                            may be used, and destroyed, again.
@@ -121,5 +127,32 @@ lc_result ld_array_remove(ld_array *arr, size_t index);
 /* Get pointer to underlying data. A NULL arr is undefined. */
 [[gnu::nonnull(1)]]
 void *ld_array_data(const ld_array *arr);
+
+/*
+ * Check the array's invariants: return when each holds, and stop the
+ * program with lc_panic, naming ld_array_check and the invariant that does
+ * not, when one does not, as a stray write into the struct can make. They
+ * are, in the order it checks them:
+ *
+ *   - An array with no buffer has a capacity of 0; one with a buffer has
+ *     a capacity above 0, and an element size above 0, as push, insert
+ *     and reserve give no buffer to elements of size 0.
+ *   - The capacity times the element size, the buffer's size in bytes,
+ *     fits in a size_t.
+ *   - The count is at most the capacity.
+ *
+ * It cannot see whether the buffer is as large as that product, as
+ * lightc's heap does not say how large a block is, nor anything of the
+ * elements, which are the caller's bytes.
+ *
+ * It takes constant time, reads only the struct, allocates nothing,
+ * changes nothing and makes no system call but lc_panic's. It may be
+ * called whenever ld_array_count may: from the one thread that uses the
+ * array, or from any of the threads that only read it. A build with
+ * LD_PARANOID defined calls it as each function that may change the array
+ * returns, as README.md says. A NULL arr is undefined.
+ */
+[[gnu::nonnull(1)]]
+void ld_array_check(const ld_array *arr);
 
 #endif

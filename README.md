@@ -16,7 +16,7 @@ A function that can fail returns lightc's `lc_result` or `lc_result_ptr`, whose 
 
 ## Misuse
 
-Each kind of misuse has one answer, the same in every build. What input can bring about is an error. What only a bug or a corruption can bring about, where a container finds it, stops the program, so that it does not go on with a broken structure. Each header's top comment lists the answer of each of its functions.
+Each kind of misuse has one answer, the same in every build, but for what `LD_PARANOID` adds (see "The paranoid build" below). What input can bring about is an error. What only a bug or a corruption can bring about, where a container finds it, stops the program, so that it does not go on with a broken structure. Each header's top comment lists the answer of each of its functions.
 
 | Misuse | Answer |
 | --- | --- |
@@ -26,6 +26,7 @@ Each kind of misuse has one answer, the same in every build. What input can brin
 | In the list, whose links are in the caller's memory: a link that does not point back, a node pushed while it is linked, a push on a list copied or moved, and a remove from a list the node is not in, where the list can tell | A trap: `lc_panic`, before the call writes anything |
 | In `ld_sort`, which makes no system call: a count and size that describe no array, or a NULL base with elements to order | A trap: `__builtin_trap()`, which ends the process by SIGILL on x86_64 and SIGTRAP on aarch64, and prints nothing |
 | In the ring buffer, whose push makes no system call: a push on a ring with no buffer, as destroy and an `ld_ringbuf_init` that failed leave one | A trap: `__builtin_trap()`, as in `ld_sort` |
+| A structure that breaks one of its invariants, as a stray write into it or into the memory it points to can make: a count that is not the number of its elements, a link that does not point back, an entry out of its place | Its checker, `ld_array_check`, `ld_hashmap_check`, `ld_list_check` or `ld_ringbuf_check`, traps: `lc_panic`, naming the checker and the invariant. The other calls do not look for one, so it is undefined to them, but in a build with `LD_PARANOID`: there each call that may change a structure checks it as it returns, and traps as the checker does, or by `__builtin_trap()` in the ring's push, pop and clear, which make no system call |
 | A NULL where a pointer is required | Undefined. Each such parameter is declared `nonnull`, so the compiler warns where it sees one, and a program built with `-fsanitize=undefined` traps on it at the call |
 | A call from a thread the function does not allow | Undefined: a data race, which nothing detects |
 | A container used before it is made | Undefined |
@@ -43,7 +44,16 @@ ninja test                 # the suites, the regress programs of fixed defects a
 ninja bench                # the benchmark
 ./configure hosted && ninja hosted-test   # the fuzz targets, with clang against glibc, over their corpora
 sh ci/headers.sh gcc clang # each public header alone, as C23 and as C17
+CFLAGS=-DLD_PARANOID ./configure ubsan && ninja test   # the paranoid build, below
 ```
+
+### The paranoid build
+
+Each structure has a checker, `ld_array_check`, `ld_hashmap_check`, `ld_list_check` and `ld_ringbuf_check`, which walks it in time in proportion to its size, allocates nothing and changes nothing, and stops the program, naming the invariant that broke, when one does not hold. A program may call one whenever it may read the structure; each header says what its checker checks.
+
+A build with `LD_PARANOID` defined, as `CFLAGS=-DLD_PARANOID ./configure MODE` makes in any of the four freestanding modes, also calls a structure's checker each time a call that may change the structure returns, its errors too, so the call that breaks a structure, or the first one after a stray write broke it, stops the program. It is for tests and fuzzing: a check walks the whole structure, so a hash map's set takes time in proportion to its table. `configure` says `with LD_PARANOID` when it sees it. The hosted lane always builds so, and CI runs the suites and the regress programs in such a build of the ubsan mode on x86_64. In the ring's push, pop and clear, which promise to make no system call, the check stops the program by `__builtin_trap()`, which names nothing, so that they make no system call in that build either.
+
+Without `LD_PARANOID` the library's code is what it is without the checkers: a program pays for a check only where it calls a checker itself.
 
 A program links `liblightdata.a` before `liblightc.a`, with lightc's flags, and puts lightdata's `include/` before lightc's: lightc 0.2.x still has headers of the same names, with the old names in them, which 0.3.0 removes.
 

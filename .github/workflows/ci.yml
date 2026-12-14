@@ -51,13 +51,49 @@ jobs:
       - name: Test
         run: ninja test
 
+  # The paranoid build: LD_PARANOID makes each call that may change a
+  # structure check it as it returns, with ld_array_check, ld_hashmap_check,
+  # ld_list_check or ld_ringbuf_check, so a test that breaks a structure
+  # stops at the call that broke it. Built in the ubsan mode, so that the
+  # sanitizer watches the checks too, on x86_64. ninja test runs the
+  # suites, the regress programs and the example; ninja regress runs the
+  # regress programs alone, as a change to the manifest's edges would show.
+  # A test too slow with a check after every change makes fewer changes
+  # under LD_PARANOID, and says so.
+  paranoid:
+    name: x86_64 gcc-14 ubsan with LD_PARANOID
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CC: gcc-14
+      CFLAGS: -Werror -DLD_PARANOID
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - name: Install the toolchain
+        run: |
+          echo 'Acquire::Retries "3"; Acquire::http::Timeout "30"; Acquire::https::Timeout "30";' |
+            sudo tee /etc/apt/apt.conf.d/80-lightdata-ci > /dev/null
+          sudo apt-get update
+          sudo apt-get install -y ninja-build gcc-14
+      - name: Configure
+        run: ./configure ubsan
+      - name: Build
+        run: ninja
+      - name: Test
+        run: ninja test
+      - name: Regress programs
+        run: ninja regress
+
   # The hosted lane on both arches: the fuzz targets of tests/fuzz/, built
-  # with clang against glibc under ASan, UBSan and libFuzzer (./configure
-  # hosted), each run over its committed corpus once, as ninja hosted-test
-  # does. That takes seconds, and each input of a corpus reached a path of
-  # the code that no other did when fuzzing found it, so a change that
-  # breaks one fails here, on its push. ci/fuzz.sh annotates a target that
-  # fails with the failure's first line, and says how to fuzz one.
+  # with clang against glibc under ASan, UBSan and libFuzzer and with
+  # LD_PARANOID (./configure hosted adds it), each run over its committed
+  # corpus once, as ninja hosted-test does. That takes seconds, and each
+  # input of a corpus reached a path of the code that no other did when
+  # fuzzing found it, so a change that breaks one fails here, on its push.
+  # ci/fuzz.sh annotates a target that fails with the failure's first line,
+  # and says how to fuzz one.
   hosted:
     name: ${{ matrix.runner == 'ubuntu-24.04-arm' && 'aarch64' || 'x86_64' }} clang hosted (fuzz corpora under ASan and UBSan)
     runs-on: ${{ matrix.runner }}

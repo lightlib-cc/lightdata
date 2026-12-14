@@ -17,7 +17,10 @@
  * them at a load of 0.61 in its 131,072 slots, copies that map into a new
  * one by iterating it, and counts the probes of both from the distances
  * of the entries: the copy must cost no more than twice what the first
- * map's inserts did.
+ * map's inserts did. A build with LD_PARANOID checks a map as each set
+ * returns, in time in proportion to its table, so that 80,000 keys would
+ * take minutes there: it sets 5,000, at the same load of the 8,192 slots
+ * they end in.
  */
 
 #include "test.h"
@@ -26,7 +29,13 @@
 #include <lightc/random.h>
 #include <lightdata/hashmap.h>
 
+#ifdef LD_PARANOID
+#define KEYS     5000
+#define SLOTS    8192
+#else
 #define KEYS     80000
+#define SLOTS    131072        /* the table they end in */
+#endif
 #define KEY_SIZE 8             /* "c", 5 digits and the NUL */
 
 /* --- The probes of a map's inserts, from its entries' distances --- */
@@ -89,7 +98,7 @@ static uint64_t splitmix_next(void) {
     return z ^ (z >> 31);
 }
 
-/* keys: "c00000" to "c79999", shuffled by Fisher and Yates. */
+/* keys: "c00000" to "c79999", or to "c04999", shuffled by Fisher and Yates. */
 static bool make_keys(void) {
     if (lc_is_err(lc_random_bytes(&splitmix_state, sizeof splitmix_state))) return false;
     for (size_t i = 0; i < KEYS; i++) {
@@ -144,7 +153,7 @@ static void test_a_copy_by_iteration_costs_what_random_order_does(void) {
     for (uintptr_t i = 0; i < KEYS && set; i++) set = metered_set(&first, &m, keys[i], (void *)(i + 1));
     TEST_REQUIRE(set);
     TEST_REQUIRE_EQ(ld_hashmap_count(&first), (size_t)KEYS);
-    TEST_REQUIRE_EQ(first.capacity, (size_t)131072);
+    TEST_REQUIRE_EQ(first.capacity, (size_t)SLOTS);
     size_t random_order = meter_total(&first, &m);
 
     ld_hashmap second = ld_hashmap_create();

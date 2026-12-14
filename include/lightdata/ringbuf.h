@@ -38,16 +38,21 @@
  * thread. Clear needs the producer and the consumer quiet, as its comment
  * says, and init and destroy need every other thread out of the buffer,
  * so something such as the start of a thread, a lock or a join must order
- * init before another thread's first call. Push, pop, peek, count, is_empty, is_full and clear
- * take no lock, allocate nothing and make no system call. Init allocates
- * the buffer from lightc's heap, and destroy frees it, and both may make
+ * init before another thread's first call. Check may be called by the
+ * producer and the consumer as they run, and by another thread while they
+ * are quiet, as its comment says. Push, pop, peek, count, is_empty,
+ * is_full and clear take no lock, allocate nothing and make no system
+ * call, and check makes none but to stop the program. Init allocates the
+ * buffer from lightc's heap, and destroy frees it, and both may make
  * system calls.
  *
- * Misuse, and the answer each function gives it, the same in every build;
- * README.md's "Misuse" gives the rule. An error is an lc_result's .error;
- * a trap is __builtin_trap(), which ends the process at once, by SIGILL on
- * x86_64 and SIGTRAP on aarch64, prints nothing and makes no system call,
- * as push promises.
+ * Misuse, and the answer each function gives it, the same in every build
+ * but for what LD_PARANOID adds; README.md's "Misuse" gives the rule. An
+ * error is an lc_result's .error. A trap is __builtin_trap() in push, pop
+ * and clear, which ends the process at once, by SIGILL on x86_64 and
+ * SIGTRAP on aarch64, prints nothing and makes no system call, as they
+ * promise; and lc_panic elsewhere, which names the call and ends the
+ * process.
  *
  *   A NULL ring, element or    Undefined: each is declared nonnull.
  *   out
@@ -67,7 +72,14 @@
  *   A ring made again while    init: the buffer is never freed, as init
  *   it has a buffer            reads nothing of the ring it makes. Destroy
  *                              it first.
- *   A broken count found       Not looked for: undefined.
+ *   A broken ring, such as a   check: a trap, through lc_panic, which
+ *   mask that is not the       names the invariant that broke. The other
+ *   capacity less 1            functions do not look for one: undefined.
+ *                              In a build with LD_PARANOID each that may
+ *                              change the ring checks it as it returns:
+ *                              init and destroy trap as check does, and
+ *                              push, pop and clear with __builtin_trap(),
+ *                              naming nothing (see check's comment).
  *   A change during a pass     The ring has no pass of its own. What peek
  *                              gives stays until the consumer's next pop.
  *   Threads                    As Threads above says. A push from a thread
@@ -76,7 +88,9 @@
  *                              while either is in a call, and an init or
  *                              a destroy while any other thread is in the
  *                              buffer are a data race: undefined, and not
- *                              detected.
+ *                              detected. A check from another thread
+ *                              while they run may trap on a sound ring
+ *                              (see its comment).
  *   After destroy              A ring with no buffer, as said above: it
  *                              may be destroyed again, and made again by
  *                              init.
@@ -214,5 +228,50 @@ bool ld_ringbuf_is_full(const ld_ringbuf *ring);
  */
 [[gnu::nonnull(1)]]
 void ld_ringbuf_clear(ld_ringbuf *ring);
+
+/*
+ * Check the ring's invariants: return when each holds, and stop the
+ * program with lc_panic, naming ld_ringbuf_check and the invariant that
+ * does not, when one does not, as a stray write into the struct can make.
+ * They are, in the order it checks them:
+ *
+ *   - A ring with no buffer has every field 0, as the top comment says:
+ *     no element size, capacity or mask, and a head and a tail of 0.
+ *   - A ring with a buffer has an element size above 0, a capacity that
+ *     is a power of 2, a mask of the capacity less 1, and a buffer whose
+ *     size in bytes, the capacity times the element size, fits in a
+ *     size_t.
+ *   - It holds no more elements than its capacity: tail - head, which
+ *     never wraps, is at most the capacity.
+ *
+ * It cannot see whether the buffer is as large as that product, as
+ * lightc's heap does not say how large a block is, nor anything of the
+ * elements, which are the caller's bytes.
+ *
+ * It takes constant time, allocates nothing, changes nothing, takes no
+ * lock and makes no system call but lc_panic's. It reads head, then tail,
+ * as count does, so:
+ *
+ *   - The producer and the consumer may each call it while the other side
+ *     runs, between their own calls: one of the two indices is their own,
+ *     so the count is exact to them when read, as count's comment says,
+ *     and never above the capacity.
+ *   - Any other thread may call it only while both are quiet, as for
+ *     clear: to it, head and tail, read one after the other, may be
+ *     further apart than the capacity while the two sides run, as count's
+ *     comment says, and the check would take that for a broken ring.
+ *
+ * A build with LD_PARANOID defined calls it as each function that may
+ * change the ring returns, as README.md says, from the thread that called
+ * that function: init and destroy call it. Push, pop and clear promise to
+ * make no system call, so there they check the same invariants but, when
+ * one does not hold, stop the program with __builtin_trap(), as push does
+ * on a ring with no buffer: by SIGILL on x86_64 and SIGTRAP on aarch64,
+ * printing nothing, and with no system call in that build either. The
+ * trap's address leads to the check, and ld_ringbuf_check of the ring
+ * names the invariant. A NULL ring is undefined.
+ */
+[[gnu::nonnull(1)]]
+void ld_ringbuf_check(const ld_ringbuf *ring);
 
 #endif
