@@ -47,6 +47,8 @@ sh ci/headers.sh gcc clang # each public header alone, as C23 and as C17
 CFLAGS=-DLD_PARANOID ./configure ubsan && ninja test   # the paranoid build, below
 ```
 
+`configure` compiles every object of lightdata's own, in every mode, with `-fstack-protector-strong`, `-fstack-clash-protection` and `-ftrivial-auto-var-init=zero`, and with GCC on aarch64 also with `--param=stack-clash-protection-guard-size=12`, so that a frame larger than a page is touched a page at a time even on a coroutine's stack, whose guard is one page, and the bytes of a local that a path reads before writing them are zeros, never what an earlier call left on the stack. It stops, naming the flag, when the compiler does not take one of them: `-ftrivial-auto-var-init=zero` needs GCC 12 or clang 16, or newer. The flags change lightdata's objects only: lightc's library keeps lightc's flags, and a program's own code those of its own build.
+
 ### The paranoid build
 
 Each structure has a checker, `ld_array_check`, `ld_hashmap_check`, `ld_list_check` and `ld_ringbuf_check`, which walks it in time in proportion to its size, allocates nothing and changes nothing, and stops the program, naming the invariant that broke, when one does not hold. A program may call one whenever it may read the structure; each header says what its checker checks.

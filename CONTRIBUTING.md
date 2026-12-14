@@ -4,9 +4,18 @@ lightdata is the container library for programs built on lightc, a freestanding 
 
 ## Freestanding
 
-A program on lightc has no C library: lightc starts it, and its system calls are lightc's own. So the library, its suites, its regress programs, the example and the benchmark include no libc header and call no libc function. They use lightc's headers and the compiler's own freestanding ones, such as `<stdint.h>`, `<stddef.h>` and `<stdatomic.h>`. `configure` compiles each with `-ffreestanding` and `-fstack-protector-strong`, whose canary lightc seeds, and links each program statically with `-nostdlib`, lightc's linker script, `liblightdata.a` and then `liblightc.a`.
+A program on lightc has no C library: lightc starts it, and its system calls are lightc's own. So the library, its suites, its regress programs, the example and the benchmark include no libc header and call no libc function. They use lightc's headers and the compiler's own freestanding ones, such as `<stdint.h>`, `<stddef.h>` and `<stdatomic.h>`. `configure` compiles each with `-ffreestanding`, with `-fstack-protector-strong`, whose canary lightc seeds, and with the hardening flags below, and links each program statically with `-nostdlib`, lightc's linker script, `liblightdata.a` and then `liblightc.a`.
 
 The one exception is the hosted lane, `./configure hosted`, which builds nothing but the fuzz targets of `tests/fuzz/`, with clang against glibc, under ASan, UBSan and libFuzzer, and with `LD_PARANOID`, so that each change a target makes checks the structure. It compiles the sources of lightdata that its `hosted_source` lines in `configure` name, unchanged, with the sources of lightc's that they call, `src/string.c` and `src/random.c`, and lightc's `tests/fuzz/shim.c`, which makes lightc's heap glibc's malloc and its system calls syscall(2). There a fuzz target may use glibc, for its oracle, as `tests/fuzz/model_hashmap.c` uses malloc and snprintf; a source of the library still may not.
+
+## Hardening flags
+
+Every object of lightdata's own, in every mode and in the hosted lane, is compiled with two flags more, and lightc's objects with neither: lightc's build compiles its library with its own flags, and the hosted lane compiles lightc's sources without them.
+
+- **`-fstack-clash-protection`**, and with GCC on aarch64 `--param=stack-clash-protection-guard-size=12` too. A function whose frame is larger than a page touches it a page at a time as it makes it, so that it faults on the guard below a stack rather than stepping over it into the mapping below. GCC on aarch64 probes only every 64 KiB without the `--param`, and a coroutine's stack has a guard of one page; clang probes every page on both arches, and is not given the `--param`, which it would warn is unused. No function of lightdata had a frame larger than a page when the flag was added: it is there for one that comes later.
+- **`-ftrivial-auto-var-init=zero`**. A local that its declaration leaves uninitialized is zeroed where it is declared, so the bytes of it that a path reads, copies or passes on before writing them are zeros, never what an earlier call left on the stack. It is a floor, not a value to rely on: both compilers still take such a read as undefined and warn of it as before, and GCC may fold a read of a scalar that one path leaves unwritten into the value another path writes. A local is still written before it is read.
+
+`configure` tries each flag with the compiler under `-Werror` and stops, naming the flag, if the compiler does not take it, rather than build without it. GCC 12 and clang 16 are the first to take `-ftrivial-auto-var-init=zero`. `CFLAGS` comes after them, so it can turn one off for a build of one's own, as with `-fno-stack-clash-protection`; CI never does.
 
 ## What belongs in lightc
 

@@ -175,6 +175,59 @@ esac
 
 WARN="-Wall -Wextra -Wpedantic"
 
+# --- Hardening of lightdata's own objects ---
+
+# Two flags that every compile of lightdata's own takes, in every mode, the
+# hosted lane's too: the library's sources, the suites, the regress
+# programs, the example, the benchmark and the fuzz targets. lightc's
+# objects are not changed by them: the submodule's build compiles its
+# library with lightc's own flags, and the hosted lane compiles lightc's
+# sources with lightc_cflags, which do not have them.
+#
+# -fstack-clash-protection: a function whose frame is larger than a page
+# touches the frame a page at a time as it makes it, so that its stack
+# pointer cannot step over the guard below a stack into the mapping under
+# it: its first touch past the stack faults on the guard. GCC on aarch64
+# probes only every 64 KiB, the guard it assumes there, so it is told to
+# probe every 4 KiB, as lightc builds its own code from 0.2.2 on and asks
+# of code that may run on a coroutine's stack, whose guard is one page.
+# clang probes every 4 KiB on both arches already, and warns that the
+# --param is unused, so it does not get it.
+#
+# -ftrivial-auto-var-init=zero: an automatic variable that its declaration
+# leaves uninitialized is zeroed where it is declared, so the bytes of it
+# that a path reads, copies or passes on before writing them are zeros, and
+# never what an earlier call left on the stack. It is a floor, not a value
+# to rely on: both compilers still take such a read as undefined and warn
+# of it as they did, and GCC may fold a read of a scalar that one path
+# leaves unwritten into the value another path writes. It changes nothing
+# a correct program sees. GCC 12 and clang 16 are the first to take it.
+#
+# hardening CC sets HARDEN to the flags for the compiler CC. Each is tried
+# with -Werror, as a compiler may take with no more than a warning a flag
+# that it does not carry out for its target. A compiler that does not take
+# one so stops configure, which names the flag: nothing is built without
+# it.
+hardening() {
+    HARDEN="-fstack-clash-protection -ftrivial-auto-var-init=zero"
+    harden_target=$($1 -dumpmachine 2>/dev/null) || harden_target=""
+    if [ "${harden_target%%-*}" = aarch64 ] &&
+       ! printf '#ifdef __clang__\nclang\n#endif\n' | $1 -E -P -x c - 2>/dev/null | grep -qx clang; then
+        HARDEN="$HARDEN --param=stack-clash-protection-guard-size=12"
+    fi
+    for flag in $HARDEN; do
+        if ! harden_out=$(printf 'int x;\n' | $1 -Werror $flag -c -x c - -o /dev/null 2>&1); then
+            echo "$1 does not take $flag, which every object of lightdata's is built with."
+            case $flag in
+                -ftrivial-auto-var-init=*) echo "It needs GCC 12 or clang 16, or newer." ;;
+            esac
+            echo "The compiler said:"
+            printf '%s\n' "$harden_out" | head -n 5
+            exit 1
+        fi
+    done
+}
+
 mkdir -p "$BUILDDIR"
 
 # --- The hosted lane: ./configure hosted ---
@@ -234,6 +287,11 @@ if [ "$MODE" = hosted ]; then
     # structure checks it as it returns, with the structure's checker,
     # under every input the fuzzing makes; lightc's sources are not.
     HOSTED_PARANOID="-DLD_PARANOID"
+    # And with the hardening flags, as in every mode; lightc's sources are
+    # not. Neither sanitizer conflicts with them. A read of a local that
+    # was never written, which neither sanitizer reports, reads 0 here as
+    # it does in the freestanding modes.
+    hardening "$HOSTED_CC"
 
     HOSTED_EDGES=""
     HOSTED_OBJECTS=""
@@ -329,11 +387,12 @@ builddir = ${BUILDDIR}
 # cflags compiles lightdata's sources, lightc_cflags lightc's, both with the
 # math flags every compile of either library takes; fuzz_cflags the
 # targets, which also see lightc's tests/fuzz/, for fuzz.h. lightdata's
-# sources and the targets are built with LD_PARANOID. All instrument for
+# sources and the targets are built with LD_PARANOID and the hardening
+# flags of every mode, lightc's without either. All instrument for
 # libFuzzer, whose main only the link adds.
-cflags = ${HOSTED_CFLAGS} ${HOSTED_PARANOID} -fno-math-errno -ffp-contract=off -Iinclude -I${LIGHTC}/include${CFLAGS:+ ${CFLAGS}}
+cflags = ${HOSTED_CFLAGS} ${HARDEN} ${HOSTED_PARANOID} -fno-math-errno -ffp-contract=off -Iinclude -I${LIGHTC}/include${CFLAGS:+ ${CFLAGS}}
 lightc_cflags = ${HOSTED_CFLAGS} -fno-math-errno -ffp-contract=off -I${LIGHTC}/include
-fuzz_cflags = ${HOSTED_CFLAGS} ${HOSTED_PARANOID} -Iinclude -I${LIGHTC}/include -I${LIGHTC}/tests/fuzz${CFLAGS:+ ${CFLAGS}}
+fuzz_cflags = ${HOSTED_CFLAGS} ${HARDEN} ${HOSTED_PARANOID} -Iinclude -I${LIGHTC}/include -I${LIGHTC}/tests/fuzz${CFLAGS:+ ${CFLAGS}}
 ldflags = -fsanitize=fuzzer,address,undefined -Wl,--defsym=${ABI_TAG}=0${LDFLAGS:+ ${LDFLAGS}}
 libs =
 
@@ -374,6 +433,7 @@ EOF
 
     echo "Configured: hosted (the fuzz targets, ASan, UBSan and libFuzzer), with LD_PARANOID"
     echo "  CC      $HOSTED_CC"
+    echo "  harden  $HARDEN"
     echo "  lightc  $LIGHTC, $LIGHTC_VERSION ($LIGHTC_HOW)"
     echo "Run ninja hosted-test to build the targets and run them over their corpora."
     exit 0
@@ -388,6 +448,10 @@ fi
 # canary before main and defines __stack_chk_fail (0.2.1 and later).
 PROTECT="-fstack-protector-strong"
 
+# And the hardening flags ("Hardening of lightdata's own objects" above),
+# with which CC must build.
+hardening "$CC"
+
 # What lightc gives a program on it: no C library, and math that gives the
 # same bits on both arches. Each function and variable of the library is in
 # a section of its own, as each of lightc's is, so a program keeps only
@@ -395,7 +459,7 @@ PROTECT="-fstack-protector-strong"
 # linker script and the flags of lightc.pc's libs_nopie: a GNU build ID,
 # which the script keeps, and --gc-sections, which keeps only what the
 # program reaches.
-FREESTANDING="-ffreestanding $PROTECT -fno-math-errno -ffp-contract=off -ffunction-sections -fdata-sections${ARCH_FLAGS:+ ${ARCH_FLAGS}}"
+FREESTANDING="-ffreestanding $PROTECT $HARDEN -fno-math-errno -ffp-contract=off -ffunction-sections -fdata-sections${ARCH_FLAGS:+ ${ARCH_FLAGS}}"
 LINK_LIGHTC="-static -no-pie -nostdlib -nostartfiles -nodefaultlibs -Wl,--build-id=sha1 -Wl,--gc-sections"
 LDSCRIPT="lightc.ld"
 
@@ -670,5 +734,6 @@ EOF
 
 echo "Configured: $DESC$PARANOID"
 echo "  CC      $CC ($ARCH)"
+echo "  harden  $HARDEN"
 echo "  lightc  $LIGHTC, $LIGHTC_VERSION ($LIGHTC_HOW)"
 echo "Run ninja to build, ninja test to test."

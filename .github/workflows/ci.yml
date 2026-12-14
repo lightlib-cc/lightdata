@@ -19,6 +19,8 @@ jobs:
   # fixed defects and the example, which checks its own results. ninja also
   # builds the benchmark, which no cell runs. CFLAGS=-Werror makes every
   # warning of lightdata's fail the cell; lightc's build gets none of it.
+  # configure builds lightdata's objects with its hardening flags, which it
+  # prints, and fails the cell if the compiler does not take one.
   build:
     name: ${{ matrix.runner == 'ubuntu-24.04-arm' && 'aarch64' || 'x86_64' }} ${{ matrix.cc }} ${{ matrix.mode }}
     runs-on: ${{ matrix.runner }}
@@ -88,12 +90,13 @@ jobs:
 
   # The hosted lane on both arches: the fuzz targets of tests/fuzz/, built
   # with clang against glibc under ASan, UBSan and libFuzzer and with
-  # LD_PARANOID (./configure hosted adds it), each run over its committed
-  # corpus once, as ninja hosted-test does. That takes seconds, and each
-  # input of a corpus reached a path of the code that no other did when
-  # fuzzing found it, so a change that breaks one fails here, on its push.
-  # ci/fuzz.sh annotates a target that fails with the failure's first line,
-  # and says how to fuzz one.
+  # LD_PARANOID and the hardening flags (./configure hosted adds both, to
+  # lightdata's objects), each run over its committed corpus once, as ninja
+  # hosted-test does. That takes seconds, and each input of a corpus
+  # reached a path of the code that no other did when fuzzing found it, so
+  # a change that breaks one fails here, on its push. ci/fuzz.sh annotates
+  # a target that fails with the failure's first line, and says how to
+  # fuzz one.
   hosted:
     name: ${{ matrix.runner == 'ubuntu-24.04-arm' && 'aarch64' || 'x86_64' }} clang hosted (fuzz corpora under ASan and UBSan)
     runs-on: ${{ matrix.runner }}
