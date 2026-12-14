@@ -36,3 +36,9 @@ DS-hashmap-copy-quadratic    gating
 DS-hashmap-iter-remove       gating
 DS-hashmap-iter-mutate       gating
 DS-ringbuf-observer          gating
+DS-list-unsafe-unlink        gating
+DS-list-node-uninit          gating
+DS-list-copy                 gating
+DS-array-remove-silent       gating
+DS-array-zero-size           gating
+DS-array-alias-spare         gating

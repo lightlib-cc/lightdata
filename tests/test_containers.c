@@ -112,7 +112,7 @@ static void test_array_remove(void) {
     int32_t vals[] = {10, 20, 30};
     for (int i = 0; i < 3; i++) (void)ld_array_push(&arr, &vals[i]);
 
-    ld_array_remove(&arr, 1); /* remove 20 */
+    TEST_ASSERT_OK(ld_array_remove(&arr, 1)); /* remove 20 */
     TEST_ASSERT_EQ(ld_array_count(&arr), 2);
     TEST_ASSERT_EQ(*(int32_t *)ld_array_get(&arr, 0), 10);
     TEST_ASSERT_EQ(*(int32_t *)ld_array_get(&arr, 1), 30);
@@ -249,6 +249,199 @@ static void test_array_after_destroy_is_as_made(void) {
     TEST_ASSERT_EQ(*(int32_t *)ld_array_get(&arr, 19), 19);
     ld_array_destroy(&arr);
     TEST_ASSERT_NULL(ld_array_data(&arr));
+}
+
+/* remove at the count or past it says LC_ERR_INVAL and changes nothing,
+ * on an empty array too. */
+static void test_array_remove_out_of_range_is_inval(void) {
+    ld_array arr = ld_array_create(sizeof(int32_t));
+    TEST_ASSERT_EQ(ld_array_remove(&arr, 0).error, (int32_t)LC_ERR_INVAL);
+    int32_t vals[] = { 10, 20, 30 };
+    for (int i = 0; i < 3; i++) TEST_REQUIRE_PTR_OK(ld_array_push(&arr, &vals[i]));
+    TEST_ASSERT_EQ(ld_array_remove(&arr, 3).error, (int32_t)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(ld_array_remove(&arr, SIZE_MAX).error, (int32_t)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(ld_array_count(&arr), (size_t)3);
+    for (size_t i = 0; i < 3; i++) TEST_ASSERT_EQ(*(int32_t *)ld_array_get(&arr, i), vals[i]);
+    TEST_ASSERT_OK(ld_array_remove(&arr, 2));
+    TEST_ASSERT_EQ(ld_array_count(&arr), (size_t)2);
+    TEST_ASSERT_EQ(ld_array_remove(&arr, 2).error, (int32_t)LC_ERR_INVAL);
+    ld_array_destroy(&arr);
+}
+
+/* An element size of 0: push, insert and reserve say LC_ERR_INVAL, every
+ * time and whatever min_capacity is, so the array stays empty, with no
+ * buffer, and the calls that read it see an empty array. */
+static void test_array_element_size_of_zero_is_inval(void) {
+    ld_array arr = ld_array_create(0);
+    uint8_t element = 7, out = 9;
+    for (int i = 0; i < 40; i++) {
+        TEST_ASSERT_EQ(ld_array_push(&arr, &element).error, (int32_t)LC_ERR_INVAL);
+        TEST_ASSERT_EQ(ld_array_insert(&arr, 0, &element).error, (int32_t)LC_ERR_INVAL);
+    }
+    TEST_ASSERT_EQ(ld_array_insert(&arr, 1, &element).error, (int32_t)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(ld_array_reserve(&arr, 0).error, (int32_t)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(ld_array_reserve(&arr, 1).error, (int32_t)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(ld_array_reserve(&arr, 1000).error, (int32_t)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(ld_array_reserve(&arr, SIZE_MAX).error, (int32_t)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(ld_array_count(&arr), (size_t)0);
+    TEST_ASSERT(ld_array_is_empty(&arr));
+    TEST_ASSERT_EQ(arr.capacity, (size_t)0);
+    TEST_ASSERT_NULL(ld_array_data(&arr));
+    TEST_ASSERT_NULL(ld_array_get(&arr, 0));
+    TEST_ASSERT(!ld_array_pop(&arr, &out));
+    TEST_ASSERT_EQ(out, (uint8_t)9);
+    TEST_ASSERT_EQ(ld_array_remove(&arr, 0).error, (int32_t)LC_ERR_INVAL);
+    ld_array_destroy(&arr);
+    TEST_ASSERT_EQ(ld_array_push(&arr, &element).error, (int32_t)LC_ERR_INVAL);
+}
+
+/* An element past the count, left there by a pop, a remove or a clear:
+ * insert copies the bytes it held, wherever it goes, with room to spare
+ * and with one free slot only, which is the element's own. */
+static void test_array_insert_of_an_element_past_the_count(void) {
+    ld_array arr = ld_array_create(sizeof(int64_t));
+    TEST_REQUIRE_OK(ld_array_reserve(&arr, 16));
+    for (int64_t i = 0; i < 4; i++) TEST_REQUIRE_PTR_OK(ld_array_push(&arr, &(int64_t){ 10 * (i + 1) }));
+    int64_t *last = ld_array_get(&arr, 3), out;
+    TEST_REQUIRE(ld_array_pop(&arr, &out));
+    TEST_REQUIRE_PTR_OK(ld_array_insert(&arr, 1, last));               /* 10 40 20 30 */
+    TEST_ASSERT_EQ(*(int64_t *)ld_array_get(&arr, 0), (int64_t)10);
+    TEST_ASSERT_EQ(*(int64_t *)ld_array_get(&arr, 1), (int64_t)40);
+    TEST_ASSERT_EQ(*(int64_t *)ld_array_get(&arr, 2), (int64_t)20);
+    TEST_ASSERT_EQ(*(int64_t *)ld_array_get(&arr, 3), (int64_t)30);
+    TEST_ASSERT_EQ(ld_array_count(&arr), (size_t)4);
+    ld_array_destroy(&arr);
+
+    /* A full array of 8 less its last: the slot past the count is the only
+     * free one, and holds the element. */
+    arr = ld_array_create(sizeof(int64_t));
+    for (int64_t i = 0; i < 8; i++) TEST_REQUIRE_PTR_OK(ld_array_push(&arr, &(int64_t){ 100 + i }));
+    TEST_REQUIRE_EQ(arr.capacity, (size_t)8);
+    last = ld_array_get(&arr, 7);
+    TEST_REQUIRE(ld_array_pop(&arr, &out));
+    TEST_REQUIRE_PTR_OK(ld_array_insert(&arr, 0, last));
+    TEST_ASSERT_EQ(arr.capacity, (size_t)8);
+    TEST_ASSERT_EQ(*(int64_t *)ld_array_get(&arr, 0), (int64_t)107);
+    for (size_t i = 1; i < 8; i++) TEST_ASSERT_EQ(*(int64_t *)ld_array_get(&arr, i), (int64_t)(100 + i - 1));
+
+    /* After a remove, the slot past the count holds the old last element;
+     * after a clear, every slot holds what it did. Insert each at 0, the
+     * first first, each then in the slot past the count, and the array is
+     * reversed. */
+    int64_t *slot[8];
+    for (size_t i = 0; i < 8; i++) slot[i] = ld_array_get(&arr, i);
+    TEST_REQUIRE_OK(ld_array_remove(&arr, 0));
+    TEST_REQUIRE_PTR_OK(ld_array_insert(&arr, 0, slot[7]));
+    TEST_ASSERT_EQ(*(int64_t *)ld_array_get(&arr, 0), (int64_t)106);
+    TEST_ASSERT_EQ(*(int64_t *)ld_array_get(&arr, 7), (int64_t)106);
+    int64_t was[8];
+    for (size_t i = 0; i < 8; i++) was[i] = *slot[i];
+    ld_array_clear(&arr);
+    for (size_t i = 0; i < 8; i++) TEST_REQUIRE_PTR_OK(ld_array_insert(&arr, 0, slot[i]));
+    for (size_t i = 0; i < 8; i++) TEST_ASSERT_EQ(*(int64_t *)ld_array_get(&arr, i), was[7 - i]);
+    ld_array_destroy(&arr);
+}
+
+/* push of an element past the count copies the bytes it held: the one just
+ * popped, which is the slot it goes to, and one further on. */
+static void test_array_push_of_an_element_past_the_count(void) {
+    ld_array arr = ld_array_create(sizeof(int64_t));
+    for (int64_t i = 0; i < 5; i++) TEST_REQUIRE_PTR_OK(ld_array_push(&arr, &(int64_t){ 50 + i }));
+    int64_t *third = ld_array_get(&arr, 3), *fourth = ld_array_get(&arr, 4), out;
+    TEST_REQUIRE(ld_array_pop(&arr, &out));
+    TEST_REQUIRE_PTR_OK(ld_array_push(&arr, fourth));
+    TEST_ASSERT_EQ(*(int64_t *)ld_array_get(&arr, 4), (int64_t)54);
+    TEST_REQUIRE(ld_array_pop(&arr, &out));
+    TEST_REQUIRE(ld_array_pop(&arr, &out));
+    TEST_REQUIRE_PTR_OK(ld_array_push(&arr, fourth));
+    TEST_ASSERT_EQ(*(int64_t *)ld_array_get(&arr, 3), (int64_t)54);
+    TEST_REQUIRE_PTR_OK(ld_array_push(&arr, third));
+    TEST_ASSERT_EQ(*(int64_t *)ld_array_get(&arr, 4), (int64_t)54);
+    TEST_ASSERT_EQ(ld_array_count(&arr), (size_t)5);
+    ld_array_destroy(&arr);
+}
+
+/* pop's out may be in the buffer: an element to overwrite with the last
+ * one, or the slot popped itself. */
+static void test_array_pop_into_its_own_buffer(void) {
+    ld_array arr = ld_array_create(sizeof(int64_t));
+    for (int64_t i = 0; i < 4; i++) TEST_REQUIRE_PTR_OK(ld_array_push(&arr, &(int64_t){ 70 + i }));
+    TEST_REQUIRE(ld_array_pop(&arr, ld_array_get(&arr, 1)));          /* 70 73 72 */
+    TEST_ASSERT_EQ(ld_array_count(&arr), (size_t)3);
+    TEST_ASSERT_EQ(*(int64_t *)ld_array_get(&arr, 1), (int64_t)73);
+    TEST_REQUIRE(ld_array_pop(&arr, ld_array_get(&arr, 2)));          /* 70 73 */
+    TEST_ASSERT_EQ(ld_array_count(&arr), (size_t)2);
+    TEST_ASSERT_EQ(*(int64_t *)ld_array_get(&arr, 1), (int64_t)73);
+    ld_array_destroy(&arr);
+}
+
+/* What push and insert add, against a model, for an element at every byte
+ * offset of the buffer, on a slot's edge or across two, live or past the
+ * count, at every index and every count up to the capacity, of 8: the
+ * full array grows. The buffer's bytes are all different, those past the
+ * count put there by pops, and the element's are read before the call.
+ * Sizes of 1, 3, 8 and 72 bytes: 72 is more than the piece insert swaps
+ * through at a time. */
+enum { ARRAY_MODEL_CAP = 8, ARRAY_MODEL_MAX_SIZE = 72 };
+
+static uint8_t array_model_byte(size_t at) {
+    return (uint8_t)(at * 7 + at / 251 + 1);
+}
+
+/* An array of `size`-byte elements, capacity 8, whose buffer holds
+ * array_model_byte(i) at each byte i, with count elements live. */
+static bool array_model_make(ld_array *arr, size_t size, size_t count) {
+    *arr = ld_array_create(size);
+    if (lc_is_err(ld_array_reserve(arr, ARRAY_MODEL_CAP)) || arr->capacity != ARRAY_MODEL_CAP)
+        return false;
+    uint8_t element[ARRAY_MODEL_MAX_SIZE];
+    for (size_t i = 0; i < ARRAY_MODEL_CAP; i++) {
+        for (size_t b = 0; b < size; b++) element[b] = array_model_byte(i * size + b);
+        if (lc_ptr_is_err(ld_array_push(arr, element))) return false;
+    }
+    while (ld_array_count(arr) > count)
+        if (!ld_array_pop(arr, element)) return false;
+    return true;
+}
+
+static void test_array_push_and_insert_of_every_offset_of_the_buffer(void) {
+    static const size_t sizes[] = { 1, 3, 8, ARRAY_MODEL_MAX_SIZE };
+    uint8_t element[ARRAY_MODEL_MAX_SIZE];
+    uint8_t want[(ARRAY_MODEL_CAP + 1) * ARRAY_MODEL_MAX_SIZE];
+    for (size_t s = 0; s < sizeof sizes / sizeof sizes[0]; s++) {
+        size_t size = sizes[s];
+        for (size_t count = 0; count <= ARRAY_MODEL_CAP; count++) {
+            for (size_t off = 0; off + size <= ARRAY_MODEL_CAP * size; off++) {
+                /* index == count + 1 stands for push. */
+                for (size_t index = 0; index <= count + 1; index++) {
+                    ld_array arr;
+                    TEST_REQUIRE(array_model_make(&arr, size, count));
+                    uint8_t *data = ld_array_data(&arr);
+                    lc_bytes_copy(element, data + off, size);
+                    bool push = index == count + 1;
+                    size_t at = push ? count : index;
+                    lc_bytes_copy(want, data, at * size);
+                    lc_bytes_copy(want + at * size, element, size);
+                    lc_bytes_copy(want + (at + 1) * size, data + at * size, (count - at) * size);
+                    lc_result_ptr r = push ? ld_array_push(&arr, data + off)
+                                           : ld_array_insert(&arr, index, data + off);
+                    TEST_REQUIRE_PTR_OK(r);
+                    TEST_ASSERT(r.value == ld_array_get(&arr, at));
+                    TEST_REQUIRE_EQ(ld_array_count(&arr), count + 1);
+                    if (lc_bytes_compare(ld_array_data(&arr), want, (count + 1) * size) != 0) {
+                        /* Each of these fails, to print the case. */
+                        TEST_ASSERT_EQ(size, SIZE_MAX);
+                        TEST_ASSERT_EQ(count, SIZE_MAX);
+                        TEST_ASSERT_EQ(off, SIZE_MAX);
+                        TEST_ASSERT_EQ(index, SIZE_MAX);
+                        ld_array_destroy(&arr);
+                        return;
+                    }
+                    ld_array_destroy(&arr);
+                }
+            }
+        }
+    }
 }
 
 /* ========================================================================
@@ -1964,7 +2157,7 @@ static void test_list_for_each(void) {
     ld_list list;
     ld_list_init(&list);
 
-    test_item items[5];
+    test_item items[5] = {};   /* nodes zeroed: not linked */
     for (int i = 0; i < 5; i++) {
         items[i].value = (i + 1) * 10;
         ld_list_push_back(&list, &items[i].node);
@@ -2030,8 +2223,6 @@ static void test_list_front_back(void) {
     TEST_ASSERT_EQ(fi->value, 100);
 }
 
-/* ===== main ===== */
-
 /* ld_list_remove must be a no-op on a node that is not linked (already removed,
  * or never pushed) — otherwise a double remove corrupts the count and pointers. */
 static void test_list_remove_idempotent(void) {
@@ -2054,6 +2245,161 @@ static void test_list_remove_idempotent(void) {
     TEST_ASSERT_EQ(ld_list_count(&list), (size_t)0);
 }
 
+/* Whether list holds, from front to back, the items whose values are
+ * values[0] up to count, and links each of their nodes back as well as
+ * forward. */
+static bool list_holds(const ld_list *list, const int *values, size_t count) {
+    if (ld_list_count(list) != count) return false;
+    const ld_list_node *prev = &list->head;
+    const ld_list_node *n = list->head.next;
+    for (size_t i = 0; i < count; i++) {
+        if (n == &list->head || n->prev != prev) return false;
+        if (ld_list_entry(n, test_item, node)->value != values[i]) return false;
+        prev = n;
+        n = n->next;
+    }
+    return n == &list->head && list->head.prev == prev;
+}
+
+static bool node_not_linked(const ld_list_node *node) {
+    return node->prev == NULL && node->next == NULL;
+}
+
+/* ld_list_node_init makes a node not linked, whatever its links held, and
+ * such a node is pushed, and is left as it is by a remove before its
+ * push. */
+static void test_list_node_init(void) {
+    ld_list list;
+    ld_list_init(&list);
+
+    test_item item = { .value = 7 };
+    item.node.prev = &list.head;     /* what stale memory may hold */
+    item.node.next = &item.node;
+    ld_list_node_init(&item.node);
+    TEST_ASSERT(node_not_linked(&item.node));
+
+    ld_list_remove(&list, &item.node);   /* not linked: nothing happens */
+    TEST_ASSERT_EQ(ld_list_count(&list), (size_t)0);
+    TEST_ASSERT(node_not_linked(&item.node));
+
+    ld_list_push_back(&list, &item.node);
+    const int seven[] = { 7 };
+    TEST_ASSERT(list_holds(&list, seven, 1));
+
+    /* A node of a list made again is set up again before its next push. */
+    ld_list_init(&list);
+    ld_list_node_init(&item.node);
+    ld_list_push_front(&list, &item.node);
+    TEST_ASSERT(list_holds(&list, seven, 1));
+}
+
+/* A remove and a pop leave their node not linked, so it may be pushed
+ * again, into the same list or another. */
+static void test_list_node_pushed_again_after_it_is_taken_out(void) {
+    ld_list one, two;
+    ld_list_init(&one);
+    ld_list_init(&two);
+    test_item a = { .value = 1 }, b = { .value = 2 }, c = { .value = 3 };
+
+    ld_list_push_back(&one, &a.node);
+    ld_list_push_back(&one, &b.node);
+    ld_list_push_back(&one, &c.node);
+
+    ld_list_remove(&one, &b.node);
+    TEST_ASSERT(node_not_linked(&b.node));
+    ld_list_push_front(&one, &b.node);
+    const int bac[] = { 2, 1, 3 };
+    TEST_ASSERT(list_holds(&one, bac, 3));
+
+    TEST_ASSERT_EQ(ld_list_pop_front(&one), &b.node);
+    TEST_ASSERT(node_not_linked(&b.node));
+    TEST_ASSERT_EQ(ld_list_pop_back(&one), &c.node);
+    TEST_ASSERT(node_not_linked(&c.node));
+    ld_list_push_back(&two, &c.node);
+    ld_list_push_back(&two, &b.node);
+    const int a_only[] = { 1 }, cb[] = { 3, 2 };
+    TEST_ASSERT(list_holds(&one, a_only, 1));
+    TEST_ASSERT(list_holds(&two, cb, 2));
+
+    ld_list_remove(&one, &a.node);
+    ld_list_remove(&one, &a.node);       /* already out: nothing happens */
+    TEST_ASSERT(list_holds(&one, NULL, 0));
+    TEST_ASSERT(list_holds(&two, cb, 2));
+}
+
+/* With two lists of 1 to 5 nodes each, each node of the first is removed
+ * from it, at each position: the remove takes none for a node of another
+ * list, and leaves the rest of the first, and all of the second, in
+ * order. */
+static void test_list_remove_at_each_position_beside_another_list(void) {
+    enum { MOST = 5 };
+    bool all_held = true;
+    for (size_t length = 1; length <= MOST; length++) {
+        for (size_t other_length = 1; other_length <= MOST; other_length++) {
+            for (size_t gone = 0; gone < length; gone++) {
+                ld_list list, other;
+                ld_list_init(&list);
+                ld_list_init(&other);
+                test_item items[MOST] = {}, others[MOST] = {};
+                int left[MOST], other_values[MOST];
+                size_t kept = 0;
+                for (size_t i = 0; i < length; i++) {
+                    items[i].value = (int)i;
+                    ld_list_push_back(&list, &items[i].node);
+                    if (i != gone) left[kept++] = (int)i;
+                }
+                for (size_t i = 0; i < other_length; i++) {
+                    others[i].value = 100 + (int)i;
+                    other_values[i] = 100 + (int)i;
+                    ld_list_push_back(&other, &others[i].node);
+                }
+                ld_list_remove(&list, &items[gone].node);
+                if (!node_not_linked(&items[gone].node)
+                    || !list_holds(&list, left, kept)
+                    || !list_holds(&other, other_values, other_length)) all_held = false;
+            }
+        }
+    }
+    TEST_ASSERT(all_held);
+}
+
+/* ld_list_for_each_safe may remove the node it is at. */
+static void test_list_for_each_safe_removes_the_node_it_is_at(void) {
+    ld_list list;
+    ld_list_init(&list);
+    test_item items[6] = {};
+    for (int i = 0; i < 6; i++) {
+        items[i].value = i;
+        ld_list_push_back(&list, &items[i].node);
+    }
+    ld_list_node *pos, *tmp;
+    ld_list_for_each_safe(pos, tmp, &list) {
+        if (ld_list_entry(pos, test_item, node)->value % 2 == 0) ld_list_remove(&list, pos);
+    }
+    const int odd[] = { 1, 3, 5 };
+    TEST_ASSERT(list_holds(&list, odd, 3));
+    for (int i = 0; i < 6; i += 2) TEST_ASSERT(node_not_linked(&items[i].node));
+}
+
+/* A list is moved as list.h says: each node popped from the old list and
+ * pushed onto one made at the new place. */
+static void test_list_moved_by_popping_and_pushing(void) {
+    ld_list old_place, new_place;
+    ld_list_init(&old_place);
+    test_item items[4] = {};
+    for (int i = 0; i < 4; i++) {
+        items[i].value = i;
+        ld_list_push_back(&old_place, &items[i].node);
+    }
+    ld_list_init(&new_place);
+    for (ld_list_node *n; (n = ld_list_pop_front(&old_place)) != NULL;) ld_list_push_back(&new_place, n);
+    const int in_order[] = { 0, 1, 2, 3 };
+    TEST_ASSERT(list_holds(&new_place, in_order, 4));
+    TEST_ASSERT(list_holds(&old_place, NULL, 0));
+}
+
+/* ===== main ===== */
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     test_init(argc, argv);
@@ -2075,6 +2421,12 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_array_insert_past_the_count_is_inval);
     TEST_RUN(test_array_get_out_of_range_and_pop_of_empty);
     TEST_RUN(test_array_after_destroy_is_as_made);
+    TEST_RUN(test_array_remove_out_of_range_is_inval);
+    TEST_RUN(test_array_element_size_of_zero_is_inval);
+    TEST_RUN(test_array_insert_of_an_element_past_the_count);
+    TEST_RUN(test_array_push_of_an_element_past_the_count);
+    TEST_RUN(test_array_pop_into_its_own_buffer);
+    TEST_RUN(test_array_push_and_insert_of_every_offset_of_the_buffer);
 
     /* HashMap tests */
     TEST_RUN(test_hashmap_create);
@@ -2140,6 +2492,11 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_list_count);
     TEST_RUN(test_list_front_back);
     TEST_RUN(test_list_remove_idempotent);
+    TEST_RUN(test_list_node_init);
+    TEST_RUN(test_list_node_pushed_again_after_it_is_taken_out);
+    TEST_RUN(test_list_remove_at_each_position_beside_another_list);
+    TEST_RUN(test_list_for_each_safe_removes_the_node_it_is_at);
+    TEST_RUN(test_list_moved_by_popping_and_pushing);
 
     return test_main();
 }

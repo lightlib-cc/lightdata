@@ -145,7 +145,7 @@ typedef struct {
 static void bench_list_push_pop(bench_state *b) {
     ld_list head;
     ld_list_init(&head);
-    list_item items[64];
+    list_item items[64] = {};   /* nodes zeroed: not linked */
     for (int64_t i = 0; i < b->iterations; i++) {
         items[0].value = i;
         ld_list_push_back(&head, &items[0].node);

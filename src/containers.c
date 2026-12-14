@@ -33,11 +33,20 @@ static size_t next_power_of_2(size_t n) {
 
 /* ========================================================================
  * ld_array — Dynamic growable array
+ *
+ * An array of element_size 0 never gets a buffer: push, insert and
+ * reserve refuse it before they size one. Once an array has a buffer, it
+ * holds capacity elements, capacity * element_size bytes, a product that
+ * ld_array_reserve checked before it allocated them. So that product,
+ * and each count * element_size and index * element_size below, with
+ * index <= count <= capacity, fits in a size_t.
  * ======================================================================== */
 
 #define ARRAY_INITIAL_CAPACITY 8
 
 ld_array ld_array_create(size_t element_size) {
+    /* create cannot fail, so it keeps an element_size of 0, and the first
+     * call that would size a buffer for it refuses it. */
     return (ld_array){
         .data         = NULL,
         .element_size = element_size,
@@ -54,6 +63,10 @@ void ld_array_destroy(ld_array *arr) {
 }
 
 lc_result ld_array_reserve(ld_array *arr, size_t min_capacity) {
+    /* Elements of 0 bytes need a buffer of 0 bytes, and lc_heap_reallocate
+     * to a size of 0 is a free: the buffer would go, and capacity would
+     * still claim room in it. */
+    if (arr->element_size == 0) return lc_err(LC_ERR_INVAL);
     if (min_capacity <= arr->capacity) return lc_ok(0);
 
     size_t new_cap = arr->capacity ? arr->capacity : ARRAY_INITIAL_CAPACITY;
@@ -77,25 +90,50 @@ lc_result ld_array_reserve(ld_array *arr, size_t min_capacity) {
     return lc_ok(0);
 }
 
-/* Byte offset of `p` inside the array's live elements, or SIZE_MAX if `p` does
- * not point into them. Lets push/insert survive an `element` that aliases the
- * array (e.g. ld_array_push(&a, ld_array_get(&a, 0))). */
+/* Byte offset of `p` inside the array's buffer, its spare capacity
+ * included, or SIZE_MAX if `p` does not point into it. Lets push and
+ * insert copy the right bytes from an `element` in the buffer: a live one,
+ * as in ld_array_push(&a, ld_array_get(&a, 0)), which a growth can move,
+ * or one past the count, such as an element just popped, which an
+ * insert's shift can overwrite. */
 static size_t array_alias_offset(const ld_array *arr, const void *p) {
     if (arr->data == NULL) return SIZE_MAX;
     uintptr_t base = (uintptr_t)arr->data, q = (uintptr_t)p;
-    if (q < base || q - base >= arr->count * arr->element_size) return SIZE_MAX;
+    if (q < base || q - base >= arr->capacity * arr->element_size) return SIZE_MAX;
     return (size_t)(q - base);
 }
 
+/* Swap the size bytes at a with the size bytes at b, which do not overlap,
+ * a piece at a time through the stack. */
+static void array_swap_bytes(uint8_t *a, uint8_t *b, size_t size) {
+    uint8_t piece[64];
+    while (size > 0) {
+        size_t n = size < sizeof piece ? size : sizeof piece;
+        lc_bytes_copy(piece, a, n);
+        lc_bytes_copy(a, b, n);
+        lc_bytes_copy(b, piece, n);
+        a += n;
+        b += n;
+        size -= n;
+    }
+}
+
 lc_result_ptr ld_array_push(ld_array *arr, const void *element) {
+    if (arr->element_size == 0) return lc_err_ptr(LC_ERR_INVAL);
+    size_t off = array_alias_offset(arr, element);
     if (arr->count == arr->capacity) {
-        size_t off = array_alias_offset(arr, element);
         lc_result r = ld_array_reserve(arr, arr->count + 1);
-        if (lc_is_err(r)) return lc_err_ptr(LC_ERR_NOMEM);
+        if (lc_is_err(r)) return lc_err_ptr(r.error);
+        /* The growth may have moved the buffer, and the element with it. */
         if (off != SIZE_MAX) element = arr->data + off;
     }
     uint8_t *dst = arr->data + arr->count * arr->element_size;
-    lc_bytes_copy(dst, element, arr->element_size);
+    /* An element in the buffer may overlap the slot it goes to: an element
+     * just popped is that slot. */
+    if (off != SIZE_MAX)
+        lc_bytes_move(dst, element, arr->element_size);
+    else
+        lc_bytes_copy(dst, element, arr->element_size);
     arr->count++;
     return lc_ok_ptr(dst);
 }
@@ -104,7 +142,8 @@ bool ld_array_pop(ld_array *arr, void *out) {
     if (arr->count == 0) return false;
     arr->count--;
     uint8_t *src = arr->data + arr->count * arr->element_size;
-    lc_bytes_copy(out, src, arr->element_size);
+    /* out may be in the buffer, the slot popped included. */
+    lc_bytes_move(out, src, arr->element_size);
     return true;
 }
 
@@ -126,36 +165,56 @@ void ld_array_clear(ld_array *arr) {
 }
 
 lc_result_ptr ld_array_insert(ld_array *arr, size_t index, const void *element) {
-    if (index > arr->count) return lc_err_ptr(LC_ERR_INVAL);
+    if (arr->element_size == 0 || index > arr->count) return lc_err_ptr(LC_ERR_INVAL);
     size_t off = array_alias_offset(arr, element);
     if (arr->count == arr->capacity) {
         lc_result r = ld_array_reserve(arr, arr->count + 1);
-        if (lc_is_err(r)) return lc_err_ptr(LC_ERR_NOMEM);
+        if (lc_is_err(r)) return lc_err_ptr(r.error);
     }
-    uint8_t *slot = arr->data + index * arr->element_size;
-    size_t tail_bytes = (arr->count - index) * arr->element_size;
-    if (tail_bytes > 0) {
-        lc_bytes_move(slot + arr->element_size, slot, tail_bytes);
-    }
+    /* The tail, the bytes [start, end), moves right by size, into the
+     * slot at end, which the reserve made sure of. */
+    size_t size = arr->element_size;
+    size_t start = index * size, end = arr->count * size;
+    uint8_t *slot = arr->data + start;
     if (off != SIZE_MAX) {
-        /* Re-derive after a possible realloc; an aliased element in the
-         * shifted tail moved one slot to the right. */
-        if (off >= index * arr->element_size) off += arr->element_size;
+        /* The element is in the buffer, which the growth may have moved.
+         * Each comparison below is of offsets in it, so none wraps. */
+        bool in_tail = off >= start && off < end && end - off >= size;
+        bool before  = off < start && start - off >= size;
+        bool past    = off >= end && off - end >= size;
+        if (!in_tail && !before && !past) {
+            /* It lies across start or end, or in the slot at end: the
+             * shift would overwrite some of its bytes before the copy read
+             * them. So move it into the slot at end first, and carry it
+             * down to index, swapping it with each element before it. */
+            lc_bytes_move(arr->data + end, arr->data + off, size);
+            for (size_t at = end; at > start; at -= size)
+                array_swap_bytes(arr->data + at - size, arr->data + at, size);
+            arr->count++;
+            return lc_ok_ptr(slot);
+        }
+        /* In the tail, the shift moves it with the rest, to off + size,
+         * below end + size, the buffer's size or less. Before the slot,
+         * or past the slot at end, the shift does not touch it. Either way
+         * it no longer overlaps the slot it is copied to. */
+        if (in_tail) off += size;
         element = arr->data + off;
     }
-    lc_bytes_copy(slot, element, arr->element_size);
+    if (end > start) lc_bytes_move(slot + size, slot, end - start);
+    lc_bytes_copy(slot, element, size);
     arr->count++;
     return lc_ok_ptr(slot);
 }
 
-void ld_array_remove(ld_array *arr, size_t index) {
-    if (index >= arr->count) return;
+lc_result ld_array_remove(ld_array *arr, size_t index) {
+    if (index >= arr->count) return lc_err(LC_ERR_INVAL);
     uint8_t *slot = arr->data + index * arr->element_size;
     size_t tail_bytes = (arr->count - index - 1) * arr->element_size;
     if (tail_bytes > 0) {
         lc_bytes_move(slot, slot + arr->element_size, tail_bytes);
     }
     arr->count--;
+    return lc_ok(0);
 }
 
 void *ld_array_data(const ld_array *arr) {
@@ -721,57 +780,134 @@ void ld_ringbuf_clear(ld_ringbuf *ring) {
  * ld_list — Intrusive doubly-linked list
  * ======================================================================== */
 
+/*
+ * The list's links live in the caller's memory, where a stray write can
+ * reach them, so each call that writes through a link checks it first, as
+ * glibc's "corrupted double-linked list" check does: a linked node's
+ * previous node links forward to it and its next node back to it, and the
+ * head is linked as a node is, in the same cycle. A push checks the link
+ * of the neighbour it writes through, a remove and a pop the links of
+ * both of the node's neighbours, and each traps before it writes anything
+ * when one does not point back. The traps are in the public functions,
+ * not in a helper, so that each names the call the program made.
+ *
+ * A node is not linked when both its links are NULL: ld_list_node_init
+ * and zeroing set them so, and an unlink leaves them so. A push takes only
+ * such a node. The count cannot overflow: each node it counts is a
+ * distinct ld_list_node in memory, as a push of a linked one traps, so
+ * there are fewer than SIZE_MAX / sizeof(ld_list_node).
+ */
+
 void ld_list_init(ld_list *list) {
     list->head.prev = &list->head;
     list->head.next = &list->head;
     list->count     = 0;
 }
 
-static void list_insert_between(ld_list_node *node,
-                                ld_list_node *prev,
-                                ld_list_node *next) {
+void ld_list_node_init(ld_list_node *node) {
+    node->prev = NULL;
+    node->next = NULL;
+}
+
+/* Link node, which is not linked, between prev and next, which the caller
+ * has checked link to each other. */
+static void list_link(ld_list *list, ld_list_node *node,
+                      ld_list_node *prev, ld_list_node *next) {
     node->prev = prev;
     node->next = next;
     prev->next = node;
     next->prev = node;
-}
-
-void ld_list_push_front(ld_list *list, ld_list_node *node) {
-    list_insert_between(node, &list->head, list->head.next);
     list->count++;
 }
 
-void ld_list_push_back(ld_list *list, ld_list_node *node) {
-    list_insert_between(node, list->head.prev, &list->head);
-    list->count++;
-}
-
-void ld_list_remove(ld_list *list, ld_list_node *node) {
-    /* An unlinked node (never pushed, or already removed — remove clears both
-     * links) is skipped, so a double remove or a remove of a node not in a list
-     * cannot corrupt the links or decrement the count spuriously. A linked node
-     * always has non-NULL neighbours (at least the list's head sentinel).
-     * Membership in THIS specific list is not verifiable in O(1) for an
-     * intrusive list; pass the list the node actually belongs to. */
-    if (node->prev == NULL && node->next == NULL) return;
-    node->prev->next = node->next;
-    node->next->prev = node->prev;
+/* Unlink node from between prev and next, its neighbours, which the
+ * caller has checked link back to it, and leave it not linked. */
+static void list_unlink(ld_list *list, ld_list_node *node,
+                        ld_list_node *prev, ld_list_node *next) {
+    prev->next = next;
+    next->prev = prev;
     node->prev = NULL;
     node->next = NULL;
     list->count--;
 }
 
+#define LIST_NODE_LINKED "the node is linked, or was never initialized: its links are not both NULL"
+#define LIST_COPIED      "the list was copied or moved, or a link overwritten"
+
+void ld_list_push_front(ld_list *list, ld_list_node *node) {
+    if (node->prev != NULL || node->next != NULL) ld_trap("ld_list_push_front", LIST_NODE_LINKED);
+    ld_list_node *next = list->head.next;
+    if (next->prev != &list->head)
+        ld_trap("ld_list_push_front", "the list's first node does not link back to its head: " LIST_COPIED);
+    list_link(list, node, &list->head, next);
+}
+
+void ld_list_push_back(ld_list *list, ld_list_node *node) {
+    if (node->prev != NULL || node->next != NULL) ld_trap("ld_list_push_back", LIST_NODE_LINKED);
+    ld_list_node *prev = list->head.prev;
+    if (prev->next != &list->head)
+        ld_trap("ld_list_push_back", "the list's last node does not link back to its head: " LIST_COPIED);
+    list_link(list, node, prev, &list->head);
+}
+
+/*
+ * Whether list may hold a node whose neighbours, prev and next, link back
+ * to it, when neither of them is list's head: whether the node may be in
+ * the middle of list, which only a walk could tell. In a list of fewer
+ * than 3 nodes, each node is the first or the last, next to that list's
+ * head. So the node is not in list when list has fewer than 3 nodes; nor
+ * when its own list has fewer than 3, as one of its neighbours is then its
+ * own list's head, which is not list's. Its own list has 1 node when its
+ * two neighbours are one, that list's head, and 2 when they link to each
+ * other, next->next == prev: prev, the node and next are then the whole
+ * cycle of that list, its head and its 2 nodes.
+ */
+static bool list_may_hold(const ld_list *list, const ld_list_node *prev, const ld_list_node *next) {
+    if (list->count < 3) return false;
+    if (prev == next) return false;
+    if (next->next == prev) return false;
+    return true;
+}
+
+void ld_list_remove(ld_list *list, ld_list_node *node) {
+    ld_list_node *prev = node->prev;
+    ld_list_node *next = node->next;
+    if (prev == NULL && next == NULL) return;       /* not linked: nothing to do */
+    if (node == &list->head) ld_trap("ld_list_remove", "the node is the list's own head");
+    if (prev == NULL || prev->next != node)
+        ld_trap("ld_list_remove", "the node's previous node does not link back to it, or is NULL");
+    if (next == NULL || next->prev != node)
+        ld_trap("ld_list_remove", "the node's next node does not link back to it, or is NULL");
+    if (prev != &list->head && next != &list->head && !list_may_hold(list, prev, next))
+        ld_trap("ld_list_remove", "the node is not in this list");
+    list_unlink(list, node, prev, next);
+}
+
 ld_list_node *ld_list_pop_front(ld_list *list) {
-    if (ld_list_is_empty(list)) return NULL;
+    if (list->count == 0) return NULL;
     ld_list_node *node = list->head.next;
-    ld_list_remove(list, node);
+    if (node == &list->head)
+        ld_trap("ld_list_pop_front", "the count says the list has nodes, but its head links to itself");
+    if (node->prev != &list->head)
+        ld_trap("ld_list_pop_front", "the list's first node does not link back to its head: " LIST_COPIED);
+    ld_list_node *next = node->next;
+    if (next == NULL || next->prev != node)
+        ld_trap("ld_list_pop_front", "the first node's next node does not link back to it, or is NULL");
+    list_unlink(list, node, &list->head, next);
     return node;
 }
 
 ld_list_node *ld_list_pop_back(ld_list *list) {
-    if (ld_list_is_empty(list)) return NULL;
+    if (list->count == 0) return NULL;
     ld_list_node *node = list->head.prev;
-    ld_list_remove(list, node);
+    if (node == &list->head)
+        ld_trap("ld_list_pop_back", "the count says the list has nodes, but its head links to itself");
+    if (node->next != &list->head)
+        ld_trap("ld_list_pop_back", "the list's last node does not link back to its head: " LIST_COPIED);
+    ld_list_node *prev = node->prev;
+    if (prev == NULL || prev->next != node)
+        ld_trap("ld_list_pop_back", "the last node's previous node does not link back to it, or is NULL");
+    list_unlink(list, node, prev, &list->head);
     return node;
 }
 

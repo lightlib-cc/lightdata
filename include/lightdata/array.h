@@ -14,21 +14,23 @@
  *   int32_t *p = ld_array_get(&arr, 0);  // → 42
  *   ld_array_destroy(&arr);
  *
+ * The element that push and insert copy may be in the array's own buffer:
+ * one of its elements, or one in the capacity past them, such as an
+ * element just popped or removed, or one that clear left there. They copy
+ * the bytes it holds when they are called. pop's out may be in the buffer
+ * too, as an element to overwrite with the last one.
+ *
  * Misuse, and the answer each function gives it, the same in every build;
  * README.md's "Misuse" gives the rule. An error is an lc_result's .error.
- * An answer after "From 0.1.0" is one that a change before that release
- * makes, in place of the answer before it, which the code gives until
- * then.
  *
- *   A NULL arr or element    Undefined: each is declared nonnull.
- *   A NULL out               pop: false when the array is empty, else
- *                            undefined. From 0.1.0, undefined: out is
- *                            declared nonnull.
- *   An index out of range    get: NULL. insert, past the count:
- *                            LC_ERR_INVAL. remove: nothing happens.
- *                            From 0.1.0, remove: LC_ERR_INVAL.
- *   An element size of 0     Undefined. From 0.1.0, push, insert and
- *                            reserve: LC_ERR_INVAL.
+ *   A NULL arr, element or   Undefined: each is declared nonnull.
+ *   out
+ *   An index out of range    get: NULL. insert, past the count, and
+ *                            remove, at the count or past it:
+ *                            LC_ERR_INVAL; the array is as it was.
+ *   An element size of 0     create: an array that push, insert and
+ *                            reserve refuse, with LC_ERR_INVAL, so it
+ *                            stays empty and allocates nothing.
  *   A size that does not     push, insert and reserve: LC_ERR_NOMEM, when
  *   fit                      the buffer's size in bytes would not fit in
  *                            a size_t; the array is as it was.
@@ -54,26 +56,31 @@ typedef struct {
     size_t   capacity;      /* allocated capacity (elements) */
 } ld_array;
 
-/* An empty array of elements of `element_size` bytes. It allocates nothing yet. */
+/* An empty array of elements of `element_size` bytes. It allocates nothing
+ * yet, and cannot fail: an element_size of 0 gives an array that push,
+ * insert and reserve refuse with LC_ERR_INVAL. */
 ld_array ld_array_create(size_t element_size);
 
 /* Free the array's buffer. A NULL arr is undefined. */
 [[gnu::nonnull(1)]]
 void ld_array_destroy(ld_array *arr);
 
-/* Add element to the end. value = pointer to the new element. error =
- * LC_ERR_NOMEM when the buffer cannot grow. A NULL arr or element is
- * undefined. */
+/* Add a copy of the element at `element` to the end. value = pointer to
+ * the new element. error = LC_ERR_INVAL when the element size is 0, or
+ * LC_ERR_NOMEM when the buffer cannot grow; the array is then as it was.
+ * element may be in the array's own buffer, as the comment at the top
+ * says. A NULL arr or element is undefined. */
 [[nodiscard, gnu::nonnull(1, 2)]]
 lc_result_ptr ld_array_push(ld_array *arr, const void *element);
 
-/* Remove and copy last element. Returns false if empty. A NULL arr is
- * undefined, as is a NULL out unless the array is empty. */
-[[gnu::nonnull(1)]]
+/* Remove the last element and copy it to out. Returns false, and leaves
+ * out as it was, if the array is empty. out may be in the array's own
+ * buffer. A NULL arr or out is undefined. */
+[[gnu::nonnull(1, 2)]]
 bool ld_array_pop(ld_array *arr, void *out);
 
-/* Get pointer to element at index. No bounds check. A NULL arr is
- * undefined. */
+/* Get a pointer to the element at index, or NULL when index is out of
+ * range, not below the count. A NULL arr is undefined. */
 [[gnu::nonnull(1)]]
 void *ld_array_get(const ld_array *arr, size_t index);
 
@@ -90,22 +97,26 @@ bool ld_array_is_empty(const ld_array *arr);
 void ld_array_clear(ld_array *arr);
 
 /* Ensure capacity for at least `min_capacity` elements. error =
- * LC_ERR_NOMEM when the buffer cannot grow to it. A NULL arr is
- * undefined. */
+ * LC_ERR_INVAL when the element size is 0, whatever min_capacity is, or
+ * LC_ERR_NOMEM when the buffer cannot grow to it; the array is then as it
+ * was. A NULL arr is undefined. */
 [[nodiscard, gnu::nonnull(1)]]
 lc_result ld_array_reserve(ld_array *arr, size_t min_capacity);
 
-/* Insert element at index, shifting others right. value = pointer to
- * inserted element. error = LC_ERR_INVAL when index is past the count,
- * LC_ERR_NOMEM when the buffer cannot grow. A NULL arr or element is
- * undefined. */
+/* Insert a copy of the element at `element` at index, shifting those
+ * from index on right. value = pointer to the inserted element. error =
+ * LC_ERR_INVAL when index is past the count or the element size is 0, or
+ * LC_ERR_NOMEM when the buffer cannot grow; the array is then as it was.
+ * element may be in the array's own buffer, as the comment at the top
+ * says. A NULL arr or element is undefined. */
 [[nodiscard, gnu::nonnull(1, 3)]]
 lc_result_ptr ld_array_insert(ld_array *arr, size_t index, const void *element);
 
-/* Remove element at index, shifting others left. A NULL arr is
- * undefined. */
-[[gnu::nonnull(1)]]
-void ld_array_remove(ld_array *arr, size_t index);
+/* Remove the element at index, shifting those after it left. error =
+ * LC_ERR_INVAL when index is out of range, not below the count; the array
+ * is then as it was. A NULL arr is undefined. */
+[[nodiscard, gnu::nonnull(1)]]
+lc_result ld_array_remove(ld_array *arr, size_t index);
 
 /* Get pointer to underlying data. A NULL arr is undefined. */
 [[gnu::nonnull(1)]]

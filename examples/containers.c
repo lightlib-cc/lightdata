@@ -75,10 +75,10 @@ static void test_array(void) {
 
     /* remove */
     lc_print_string(STDOUT, S("array_remove"));
-    ld_array_remove(&arr, 1); /* remove the 20 */
+    lc_result remove_r = ld_array_remove(&arr, 1); /* remove the 20 */
     a0 = ld_array_get(&arr, 0);
     a1 = ld_array_get(&arr, 1);
-    say_pass_fail(*a0 == 10 && *a1 == 30 && ld_array_count(&arr) == 2);
+    say_pass_fail(lc_is_ok(remove_r) && *a0 == 10 && *a1 == 30 && ld_array_count(&arr) == 2);
 
     /* clear */
     lc_print_string(STDOUT, S("array_clear"));
@@ -129,8 +129,9 @@ static void test_array(void) {
     lc_print_string(STDOUT, S("array_remove_front"));
     ld_array arr3 = ld_array_create(sizeof(int32_t));
     for (int32_t i = 0; i < 5; i++) (void)ld_array_push(&arr3, &i);
-    ld_array_remove(&arr3, 0);
-    say_pass_fail(*(int32_t *)ld_array_get(&arr3, 0) == 1 && ld_array_count(&arr3) == 4);
+    lc_result remove_front_r = ld_array_remove(&arr3, 0);
+    say_pass_fail(lc_is_ok(remove_front_r) &&
+                  *(int32_t *)ld_array_get(&arr3, 0) == 1 && ld_array_count(&arr3) == 4);
     ld_array_destroy(&arr3);
 
     ld_array_destroy(&arr);
@@ -423,7 +424,10 @@ static void test_list(void) {
     /* push_back */
     lc_print_string(STDOUT, S("list_push_back"));
     test_item items[5];
-    for (int32_t i = 0; i < 5; i++) items[i].value = (i + 1) * 10;
+    for (int32_t i = 0; i < 5; i++) {
+        items[i].value = (i + 1) * 10;
+        ld_list_node_init(&items[i].node);   /* not linked, before its first push */
+    }
     ld_list_push_back(&list, &items[0].node);
     ld_list_push_back(&list, &items[1].node);
     ld_list_push_back(&list, &items[2].node);
@@ -502,6 +506,7 @@ static void test_list(void) {
     test_item safe_items[6];
     for (int32_t i = 0; i < 6; i++) {
         safe_items[i].value = i;
+        ld_list_node_init(&safe_items[i].node);
         ld_list_push_back(&list, &safe_items[i].node);
     }
     /* Remove all even-valued items during iteration */
@@ -541,6 +546,7 @@ static void test_list(void) {
     test_item stress[100];
     for (int32_t i = 0; i < 100; i++) {
         stress[i].value = i;
+        ld_list_node_init(&stress[i].node);
         ld_list_push_back(&list, &stress[i].node);
     }
     ok = ld_list_count(&list) == 100;

@@ -15,7 +15,7 @@
  *
  *   ld_list list;
  *   ld_list_init(&list);
- *   my_item item = { .value = 42 };
+ *   my_item item = { .value = 42 };  // node zeroed: not linked
  *   ld_list_push_back(&list, &item.node);
  *
  *   // Iterate:
@@ -25,31 +25,71 @@
  *       // use it->value
  *   }
  *
+ * Nodes. A node is linked while it is in a list, and not linked when both
+ * its links are NULL: as ld_list_node_init sets them, as a zeroed node has
+ * them, and as a remove or a pop leaves them. A node is set up by
+ * ld_list_node_init, or zeroed, before its first push, and a push takes
+ * only a node that is not linked. Once a remove or a pop has taken it
+ * out, it may be pushed again, into this list or another.
+ *
+ * Checks. The links live in the caller's memory, where a stray write can
+ * reach them, so each call that writes through a link checks it first. A
+ * push checks that the node is not linked, and that the node it links
+ * next to links back to the list's head; a remove and a pop, that the
+ * node's previous node and next node both link back to it; and a remove,
+ * where it can tell, that the node is in the list it was given. When a
+ * check fails, the call stops the program with lc_panic, which names the
+ * call, before it writes anything.
+ *
+ * Copies. A list must not be copied or moved once initialized: its head
+ * links to itself, or to its first and last nodes, which link back to it,
+ * so a copy's head links to the original's head, or to its nodes, none of
+ * which links back to the copy. A push on a copy traps, as the node it
+ * would link next to does not link back to the copy's head, and so does a
+ * pop on a copy that has nodes; a remove from a copy traps where one from
+ * a list the node is not in does. Anything else on a copy is undefined: a
+ * pass over one takes the original's head for a node. To move a list,
+ * make one at the new place with ld_list_init, and pop each node from the
+ * old one and push it onto the new.
+ *
+ * The fields of both structs are the list's own: a program writes them
+ * only by zeroing a node before its first push, and reads them only
+ * through these functions and macros.
+ *
  * Misuse, and the answer each function gives it, the same in every build;
  * README.md's "Misuse" gives the rule. No function allocates, so none
- * fails: a misuse is undefined, or, from 0.1.0, a trap, lc_panic's, which
- * names the call and ends the process. An answer after "From 0.1.0" is
- * one that a change before that release makes, in place of the answer
- * before it, which the code gives until then.
+ * fails, and none makes a system call but to trap: a trap is lc_panic's,
+ * which names the call and ends the process, before the call writes
+ * anything.
  *
  *   A NULL list or node        Undefined: each is declared nonnull.
  *   An empty list              pop_front, pop_back, front and back: NULL.
- *   A node pushed while it is  Undefined. From 0.1.0, a trap.
+ *   A node pushed while it is  A trap.
  *   linked, in this list or
  *   another
- *   A node pushed before it    Allowed: a push sets both its links. From
- *   was ever initialized       0.1.0, a node must be zeroed, or set up by
- *                              ld_list_node_init, before its first push.
+ *   A node pushed before it    A trap, as for a node linked, unless both
+ *   was ever initialized       its links happen to be NULL.
  *   A node removed that is     Nothing happens, when both its links are
- *   not linked                 NULL, as a remove leaves them; else
- *                              undefined.
- *   A node removed from a      Undefined. From 0.1.0, a trap, where the
- *   list it is not in          list can tell.
- *   A link that does not       Not looked for: undefined. From 0.1.0, a
- *   point back (corruption)    trap, before a push or a remove writes
- *                              through it.
- *   A list copied or moved     Undefined. From 0.1.0, its next push traps.
- *   once initialized
+ *   not linked                 NULL; a trap, when only one is. A node
+ *                              never initialized: undefined, as the
+ *                              remove reads where its links lead before
+ *                              it finds that they do not point back.
+ *   A node removed from a      A trap, where the list can tell: when the
+ *   list it is not in          node is neither the list's first nor its
+ *                              last, and the list, or the node's own
+ *                              list, has fewer than 3 nodes; and the
+ *                              list's own head. Else undefined: when both
+ *                              lists have 3 nodes or more, the list cannot
+ *                              tell without a walk.
+ *   A link that does not       A trap, before a push, a remove or a pop
+ *   point back (corruption)    writes through it.
+ *   A list copied or moved     A trap at a push on the copy, and at a pop
+ *   once initialized           on it when it has nodes (Copies, above).
+ *                              The rest is undefined.
+ *   A broken count found       pop_front and pop_back: a trap, when the
+ *                              count says the list has nodes and its head
+ *                              links to itself. The rest is not looked
+ *                              for: undefined.
  *   A change during a pass     ld_list_for_each: none may be made:
  *                              undefined. ld_list_for_each_safe: pos may
  *                              be removed; any other change is undefined.
@@ -64,37 +104,67 @@
  */
 
 typedef struct ld_list_node {
-    struct ld_list_node *prev;
-    struct ld_list_node *next;
+    struct ld_list_node *prev;  /* the previous node, or the head; NULL when not linked */
+    struct ld_list_node *next;  /* the next node, or the head; NULL when not linked */
 } ld_list_node;
 
 typedef struct {
-    ld_list_node head;  /* sentinel node */
+    ld_list_node head;  /* sentinel node: links to itself when empty */
     size_t       count;
 } ld_list;
 
-/* Initialize a list. A NULL list is undefined. */
+/* Make list empty: its head linked to itself, and its count 0. Once made,
+ * a list must not be copied or moved (Copies, above). Making a list again
+ * that has nodes leaves their links as they were, though the list no
+ * longer holds them: each is set up by ld_list_node_init before its next
+ * push. A NULL list is undefined. */
 [[gnu::nonnull(1)]]
 void ld_list_init(ld_list *list);
 
-/* Push to front. A NULL list or node is undefined. */
+/* Make node not linked, both its links NULL, as zeroing it does, ready for
+ * its first push. A node in a list is undefined: the list keeps its links
+ * to it. A NULL node is undefined. */
+[[gnu::nonnull(1)]]
+void ld_list_node_init(ld_list_node *node);
+
+/* Push node to the front of list. node must not be linked: a trap when
+ * either of its links is not NULL. A trap too, before anything is
+ * written, when the list's first node does not link back to its head, as
+ * on a copy. A NULL list or node is undefined. */
 [[gnu::nonnull(1, 2)]]
 void ld_list_push_front(ld_list *list, ld_list_node *node);
 
-/* Push to back. A NULL list or node is undefined. */
+/* Push node to the back of list. node must not be linked: a trap when
+ * either of its links is not NULL. A trap too, before anything is
+ * written, when the list's last node does not link back to its head, as
+ * on a copy. A NULL list or node is undefined. */
 [[gnu::nonnull(1, 2)]]
 void ld_list_push_back(ld_list *list, ld_list_node *node);
 
-/* Remove a node from whatever list it's in. A NULL list or node is
- * undefined. */
+/* Remove node from list, the list it is in, and leave it not linked. A
+ * node not linked, both its links NULL, is left as it is. Before anything
+ * is written, a trap when node is the list's head; when its previous or
+ * its next node does not link back to it; and when the list can tell in
+ * O(1) that node is not in it: when node is neither its first nor its
+ * last node, and list has fewer than 3 nodes, or node's own list has
+ * fewer than 3, its neighbours being one node, or linked to each other.
+ * A NULL list or node is undefined. */
 [[gnu::nonnull(1, 2)]]
 void ld_list_remove(ld_list *list, ld_list_node *node);
 
-/* Pop from front. Returns NULL if empty. A NULL list is undefined. */
+/* Pop from front, and leave the node not linked. Returns NULL if empty.
+ * Before anything is written, a trap when the count says the list has
+ * nodes and its head links to itself, and when the first node does not
+ * link back to the head, or its next node to it. A NULL list is
+ * undefined. */
 [[gnu::nonnull(1)]]
 ld_list_node *ld_list_pop_front(ld_list *list);
 
-/* Pop from back. Returns NULL if empty. A NULL list is undefined. */
+/* Pop from back, and leave the node not linked. Returns NULL if empty.
+ * Before anything is written, a trap when the count says the list has
+ * nodes and its head links to itself, and when the last node does not
+ * link back to the head, or its previous node to it. A NULL list is
+ * undefined. */
 [[gnu::nonnull(1)]]
 ld_list_node *ld_list_pop_back(ld_list *list);
 
