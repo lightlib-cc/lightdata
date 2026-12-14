@@ -32,6 +32,24 @@
  * into another by iterating it costs what inserting its keys in random
  * order does.
  *
+ * The probe bound. Should the key become known to whoever chooses the
+ * keys, as through the time its operations take, that one could choose
+ * keys that pile up in a few slots. So a map keeps the longest distance of
+ * its entries past their home slots, and when ld_hashmap_set of a new key
+ * makes it pass a bound, 2 log2(capacity) + 64 slots, which keys placed at
+ * random do not reach (its reason is beside it in src/containers.c), it
+ * takes the key as known: a map of ld_hashmap_create takes a new key from
+ * the kernel's random pool, wipes the old one, and moves every entry to a
+ * new table of the same size, where the new key places it. It does so at
+ * most once for each table, from the growth that made the table to the
+ * next, so no keys can make it rehash again and again; a table that passes
+ * the bound again after its rekey goes on as it is, longer probes and all,
+ * until it grows. A rekey that cannot have its table or its key is
+ * skipped, and spends the table's rekey all the same; the set that called
+ * for it succeeds either way. A map of ld_hashmap_create_keyed never takes
+ * a new key, as its caller chose it: it only notes that the bound was
+ * passed.
+ *
  * Passes. ld_hashmap_iterate, ld_hashmap_remove_if and ld_hashmap_clear
  * each call a function of the caller's for the map's entries: while one
  * of them runs, a pass is going on over the map. Inside a pass, the
@@ -73,9 +91,11 @@
  * a probe compares, in that order, before it compares any of the key's
  * bytes. How far an entry lies past its home slot, which Robin Hood
  * hashing compares, is not kept, as its slot and its hash give it. The
- * map is 72 bytes on both: six fields of 8, its 16-byte key, then two flags,
- * whether it holds its key and whether ld_hashmap_clear's pass is going
- * on, in the 8 bytes after it.
+ * map is 80 bytes on both: seven fields of 8, its 16-byte key, then four
+ * flags and two counts of a byte each in the 8 bytes after it: whether it
+ * holds its key, whether ld_hashmap_clear's pass is going on, whether its
+ * key is the caller's, whether its table's rekey is spent, and the rekeys
+ * it made and skipped.
  *
  * Misuse, and the answer each function gives it, the same in every build
  * but for what LD_PARANOID adds; README.md's "Misuse" gives the rule. An
@@ -93,10 +113,14 @@
  *                                never grows the table.
  *   No memory                    set of a key the map does not hold:
  *                                LC_ERR_NOMEM; the map is as it was. A set
- *                                of a key it holds allocates nothing.
+ *                                of a key it holds allocates nothing. A
+ *                                rekey's table: none; the rekey is
+ *                                skipped, and the set succeeds.
  *   No key from the kernel       set, on a map of ld_hashmap_create with no
  *                                table yet: lc_random_bytes's error; the
- *                                map is as it was.
+ *                                map is as it was. A rekey's key: none;
+ *                                the rekey is skipped, and the set
+ *                                succeeds.
  *   A full map                   None: a set of a key the map does not
  *                                hold grows it, or fails as above.
  *   A key the map does not hold  find and remove: false, with *value NULL.
@@ -145,9 +169,20 @@ typedef struct {
     size_t            passes;       /* the passes going on over the map, one inside another */
     size_t            pass_slot;    /* the slot of the entry the one pass of ld_hashmap_iterate
                                        gave its function, or SIZE_MAX: none, or it was removed */
+    size_t            longest;      /* no entry lies more slots past its home slot: the most any
+                                       did since the table was filled, by a growth or a rekey,
+                                       or emptied, by ld_hashmap_clear; 0 with no table */
     uint8_t           hash_key[16]; /* the SipHash key when keyed, else zeros */
     bool              keyed;        /* hash_key is the map's key; always so with entries */
     bool              clearing;     /* ld_hashmap_clear's pass is going on: no change at all */
+    bool              callers_key;  /* hash_key is the caller's, of ld_hashmap_create_keyed,
+                                       which the map never replaces */
+    bool              rekey_spent;  /* the table passed the probe bound, and had its one rekey,
+                                       made or skipped */
+    uint8_t           rekeys;       /* rekeys made since the map was made or destroyed */
+    uint8_t           rekeys_skipped; /* rekeys the probe bound called for and the map did not
+                                       make: their table or key could not be had, or the key
+                                       is the caller's */
 } ld_hashmap;
 
 /*
@@ -163,6 +198,11 @@ ld_hashmap ld_hashmap_create(void);
  * programs that cannot make the getrandom system call, as under a seccomp
  * filter. It allocates nothing and makes no system call, and it cannot
  * fail. A NULL key is undefined.
+ *
+ * The map never replaces the key: where a map of ld_hashmap_create would
+ * take a new one, when a probe passes the bound (see "The probe bound"
+ * above), it only notes that it passed, so its keys stay where the
+ * caller's key places them, and its sets never call getrandom.
  *
  * Give each map a key of its own, as secret and as random as one of
  * lc_random_bytes. The cost of the map's operations stays near its
@@ -202,6 +242,19 @@ void ld_hashmap_destroy(ld_hashmap *map);
  * allocate a larger table, which it does when one more entry would fill
  * more than 3/4 of the slots. A map of ld_hashmap_create with no table yet
  * also takes its key from the kernel's random pool, with lc_random_bytes.
+ *
+ * When the new entry, or one it moves on, then lies further past its home
+ * slot than the probe bound, for the first time since the table was made,
+ * a map of ld_hashmap_create rekeys, after the key is added (see "The
+ * probe bound" above): it allocates a second table of the same size, takes
+ * a new key with lc_random_bytes, so a set may call getrandom at any time,
+ * and takes time in proportion to the capacity and to the keys' lengths.
+ * Keys chosen by one who does not know the map's key make a set do so with
+ * a chance below 2^-50. A rekey that cannot be done is skipped, and
+ * changes nothing; the set returns error 0 all the same. A program that a
+ * filter would kill for calling getrandom makes its maps with
+ * ld_hashmap_create_keyed, whose sets never call it.
+ *
  * Returns error 0, or:
  *
  *   LC_ERR_NOMEM  the key's copy or the larger table could not be
@@ -329,17 +382,18 @@ size_t ld_hashmap_remove_if(ld_hashmap *map,
  *
  * The map keeps its table, its slots all empty, and its key, so the sets
  * that follow allocate no table until it fills again and take no new key;
- * ld_hashmap_destroy frees the one and wipes the other. value_free is
- * called before any entry is removed, so the map it may read holds every
- * entry still. The call is a pass over the map (see Passes above), which
- * allows no change: value_free, and the function of any pass of
- * ld_hashmap_iterate it makes, may not even give a key the map holds a
- * new value, as value_free would then never be given the new value of an
- * entry it was given, nor the old value of one it was not given yet. So
- * value_free is given each value the map holds when the call starts. A
- * change, a set of any key among them, stops the program with lc_panic.
- * Called inside another pass over the map, it stops the program too, and
- * removes nothing.
+ * ld_hashmap_destroy frees the one and wipes the other. The table keeps
+ * its rekey too, spent or not: only a growth gives a new one (see "The
+ * probe bound" above). value_free is called before any entry is removed,
+ * so the map it may read holds every entry still. The call is a pass over
+ * the map (see Passes above), which allows no change: value_free, and the
+ * function of any pass of ld_hashmap_iterate it makes, may not even give
+ * a key the map holds a new value, as value_free would then never be
+ * given the new value of an entry it was given, nor the old value of one
+ * it was not given yet. So value_free is given each value the map holds
+ * when the call starts. A change, a set of any key among them, stops the
+ * program with lc_panic. Called inside another pass over the map, it
+ * stops the program too, and removes nothing.
  *
  * It allocates nothing, and makes no system call but the heap's, as it
  * frees the keys' copies, and lc_panic's. It takes time in proportion to
@@ -358,11 +412,18 @@ void ld_hashmap_clear(ld_hashmap *map, void (*value_free)(void *value));
  * can make. They are, in the order it checks them:
  *
  *   - A map of capacity 0 has no table, no entries and no pass going on
- *     over it. One of a capacity above 0 has a table and its key; the
- *     capacity is a power of two of at least 16, whose table's size in
- *     bytes fits in a size_t; and the count is at most 3/4 of it.
+ *     over it, a longest distance of 0, and no rekey spent or counted. One
+ *     of a capacity above 0 has a table and its key; the capacity is a
+ *     power of two of at least 16, whose table's size in bytes fits in a
+ *     size_t; the count is at most 3/4 of it; and the longest distance is
+ *     below it.
+ *   - The probe bound (see above): a longest distance past it only once
+ *     the table's rekey is spent; and the rekeys made and skipped count
+ *     one for each table that spent its rekey, so at least 1 when this
+ *     one has, and at most one for each table the map has had since it
+ *     was made or destroyed, of 16 slots up to its capacity.
  *   - A map with no key has 16 zeros for one, as made and as destroy
- *     wipes it.
+ *     wipes it. A map with the caller's key has a key, and made no rekey.
  *   - The passes' marks (see Passes above): the slot of the entry
  *     ld_hashmap_iterate gave its function, and the mark of
  *     ld_hashmap_clear's pass, are set only while a pass goes on, never
@@ -370,9 +431,10 @@ void ld_hashmap_clear(ld_hashmap *map, void (*value_free)(void *value));
  *   - Each slot of the table, in turn. An empty one is all zero. An
  *     entry's length is that of its key's copy, and its hash that key's
  *     SipHash-1-3 under the map's key. It lies no further from its home
- *     slot, which its hash picks, than one past the entry before it, nor
- *     past its home slot after an empty slot: Robin Hood's order, by which
- *     a probe for a key stops early.
+ *     slot, which its hash picks, than the map's longest distance, nor
+ *     than one past the entry before it, nor past its home slot after an
+ *     empty slot: Robin Hood's order, by which a probe for a key stops
+ *     early.
  *   - The count is the number of entries.
  *
  * It does not look for two entries of one key, which takes more than time

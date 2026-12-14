@@ -1,0 +1,69 @@
+/*
+ * weak_hashmap — model_hashmap, over a map whose hash piles keys up.
+ *
+ * This is tests/fuzz/model_hashmap.c, which it includes: the same model,
+ * checks and input format, over the same corpus, tests/fuzz/corpus/hashmap/.
+ * Only the map's hash differs. The hosted lane links this target alone
+ * with the linker's --wrap for ld_siphash13, so the map, built as it
+ * always is, hashes through weak_hash below: under a map key whose first
+ * byte is even, a string of even length has the low 24 bits of its hash
+ * zero, so it has home slot 0 in every table of up to 2^24 slots, as keys
+ * chosen by one who knows the map's key could; every other string, and
+ * every string under a key whose first byte is odd, hashes as SipHash-1-3
+ * does. The piled strings and the others share the runs from slot 0.
+ *
+ * The first map of each input has the key 00 01 .. 0f, whose first byte
+ * is even. A map of ld_hashmap_create piles or not as the key it takes
+ * from the kernel says, and so does each key a rekey takes. So an input
+ * that sets a hundred keys or so takes a table of 128 slots or more past
+ * the probe bound (<lightdata/hashmap.h>, "The probe bound"): a map of
+ * ld_hashmap_create rekeys, and its keys spread out or pile up again as
+ * its new key says, and a map of ld_hashmap_create_keyed counts the rekey
+ * skipped, each table at most once. model_hashmap's checks must hold all
+ * the same: the model, which hashes as it always does, finds no
+ * difference; ld_hashmap_check, which the lane's LD_PARANOID calls after
+ * every change, finds every invariant, the probe bound's among them, and
+ * each entry's hash the wrapped one of its string; and check_key finds a
+ * map of the caller's key with the caller's key still.
+ *
+ * It wraps ld_hashmap_destroy too, to add up the rekeys made and skipped
+ * of each map as it is destroyed, and prints the totals to stderr when
+ * the process ends, so a run over the corpus shows that the map rekeyed.
+ */
+#define TARGET "weak_hashmap"
+#include "model_hashmap.c"
+
+#include "../../src/internal.h"   /* ld_hashmap_rekeys */
+
+#define PILE_MASK (((uint64_t)1 << 24) - 1)
+
+uint64_t __real_ld_siphash13(const uint8_t key[16], const void *data, size_t length);
+uint64_t __wrap_ld_siphash13(const uint8_t key[16], const void *data, size_t length);
+void     __real_ld_hashmap_destroy(ld_hashmap *map);
+void     __wrap_ld_hashmap_destroy(ld_hashmap *map);
+
+static uint64_t weak_hash(const uint8_t key[16], const void *data, size_t length) {
+    uint64_t hash = __real_ld_siphash13(key, data, length);
+    if ((key[0] & 1) == 0 && length % 2 == 0) hash &= ~PILE_MASK;
+    return hash;
+}
+
+uint64_t __wrap_ld_siphash13(const uint8_t key[16], const void *data, size_t length) {
+    return weak_hash(key, data, length);
+}
+
+static size_t maps_destroyed, rekeys_made, rekeys_skipped;
+
+void __wrap_ld_hashmap_destroy(ld_hashmap *map) {
+    size_t skipped;
+    rekeys_made += ld_hashmap_rekeys(map, &skipped);
+    rekeys_skipped += skipped;
+    maps_destroyed++;
+    __real_ld_hashmap_destroy(map);
+}
+
+[[gnu::destructor]]
+static void print_totals(void) {
+    fprintf(stderr, "%s: %zu maps destroyed, with %zu rekeys made and %zu skipped\n", TARGET, maps_destroyed,
+            rekeys_made, rekeys_skipped);
+}

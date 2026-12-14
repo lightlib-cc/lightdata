@@ -10,6 +10,7 @@
 #define LIGHTDATA_SRC_INTERNAL_H
 
 #include <lightc/assert.h>
+#include <lightdata/hashmap.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -99,6 +100,33 @@ uint64_t ld_siphash24(const uint8_t key[16], const void *data, size_t length);
  * cannot fail but as it says.
  */
 bool ld_hashmap_grown_size(size_t capacity, size_t *slots, size_t *bytes);
+
+/*
+ * The probe bound of a table of capacity slots, a power of two of at
+ * least 16: 2 log2(capacity) + 64, the most slots past its home slot that
+ * an entry of it may lie before ld_hashmap_set takes the map's key as
+ * known, and rekeys the map, once for each table. src/containers.c gives
+ * the reason for it, beside its definition. It is here so that the tests
+ * compare a map's longest distance with the bound the map uses.
+ *
+ * It allocates nothing, makes no system call and keeps no state.
+ */
+size_t ld_hashmap_probe_bound(size_t capacity);
+
+/*
+ * The rekeys ld_hashmap_set made in map since ld_hashmap_create,
+ * ld_hashmap_create_keyed or ld_hashmap_destroy last left it empty, and,
+ * in *skipped, those that the probe bound called for and the map did not
+ * make: its table or its key could not be had, or the key is the
+ * caller's. Each table of the map spends at most one, made or skipped, so
+ * the two together are at most the tables it has had, of 16 slots up to
+ * its capacity. They are for the tests: the program's own concern is only
+ * that the map works, rekeyed or not.
+ *
+ * It reads the map and nothing else, allocates nothing and makes no
+ * system call. A NULL map or skipped is undefined.
+ */
+size_t ld_hashmap_rekeys(const ld_hashmap *map, size_t *skipped);
 
 /* --- The wipe: src/wipe.c --- */
 

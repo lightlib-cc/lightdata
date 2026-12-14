@@ -316,6 +316,22 @@ void ld_array_check(const ld_array *arr) {
  * map's key when it has none, before it changes the map, so a failure of
  * any of them leaves the map as it was.
  *
+ * The longest distance. longest is at least the distance of every entry:
+ * each write of an entry into a slot, by hashmap_place, gives the distance
+ * it writes, and the most of them is kept. A growth and a rekey place
+ * every entry anew, into a table of no entries, and longest is then the
+ * most of those, the table's own; ld_hashmap_clear empties the table and
+ * sets it to 0. A removal moves entries back, each a slot nearer home, and
+ * leaves longest as it was: an upper bound, not the table's own, which a
+ * probe needs no more than. Where a set of a new key takes it past the
+ * probe bound, hashmap_bound_passed rekeys the map, or counts it skipped,
+ * once for each table: rekey_spent says the table did, and only a growth,
+ * which makes a new table, sets it back. So a rekey, at a cost in
+ * proportion to the table, comes at most once for each growth, whose own
+ * cost is of the same order, whatever keys are set. A rekey moves every
+ * entry, as a growth does, and comes, as a growth does, only in a set of
+ * a key the map does not hold, which no pass allows: never inside a pass.
+ *
  * A pass, <lightdata/hashmap.h> says, is ld_hashmap_iterate,
  * ld_hashmap_remove_if or ld_hashmap_clear while it calls the caller's
  * function. passes counts those going on, one inside another, and each
@@ -343,8 +359,13 @@ void ld_array_check(const ld_array *arr) {
  * goes on over a map with no table, as each pass returns at once from an
  * empty map; pass_slot is SIZE_MAX but in a pass of ld_hashmap_iterate
  * begun outside any other, where it is the slot of the entry given until
- * that is removed; and clearing is set only in ld_hashmap_clear's pass,
- * which leaves pass_slot SIZE_MAX, as ld_hashmap_remove_if's does.
+ * that is removed; clearing is set only in ld_hashmap_clear's pass,
+ * which leaves pass_slot SIZE_MAX, as ld_hashmap_remove_if's does; no
+ * entry lies further from its home slot than longest, which is below the
+ * capacity, and passes the probe bound only once rekey_spent is set; and
+ * rekeys and rekeys_skipped count one for each table that spent its
+ * rekey, none for a map with no table, and no rekey made with the
+ * caller's key.
  * ======================================================================== */
 
 #define HASHMAP_INITIAL_CAPACITY 16
@@ -380,6 +401,55 @@ static void hashmap_check_on_return(ld_hashmap *const *map) {
  * as capacity is a power of two of at least 16. */
 static size_t hashmap_limit(size_t capacity) {
     return capacity - capacity / 4;
+}
+
+/*
+ * The probe bound of a table of capacity slots, a power of two of at least
+ * 16: 2 log2(capacity) + 64. A set of a new key that leaves an entry more
+ * slots than this past its home slot takes the map's key as known to
+ * whoever chose the keys, and rekeys the map (hashmap_bound_passed).
+ *
+ * Why this bound. Under a key that whoever chooses the keys does not know,
+ * each key's home slot is as good as random. An entry whose home slot is h
+ * and which lies d or more slots past it means that every slot from the
+ * start s of its run up to h + d holds an entry, and Robin Hood keeps the
+ * entries of a run in the order of their home slots: so the L = h - s + 1
+ * home slots from s to h are those of L + d keys or more. Of n keys in c
+ * slots, those of L home slots are Binomial(n, L / c), whose tail at
+ * L + d is at most that of a Poisson of mean nL / c (Anderson and Samuels,
+ * 1967), and n is at most 3c/4. Summed over L, and over the c home slots,
+ * the chance that any entry lies d or more past its home is at most c S(d),
+ * where log2 S(d) is close to 2.98 - 0.794 d: each slot more divides it by
+ * 1.73, and each doubling of the table needs 1.26 slots more for the same
+ * odds. At this bound, c S(d) is below 2^-50 for every capacity, 2^-51.9
+ * at 128 slots and 2^-66.6 at 2^32, and falls as the table grows, since
+ * the bound grows by 2 with each doubling. A removal leaves the table that
+ * its keys would make, so the chance holds after each set, however many
+ * keys were removed before it: a billion sets pass the bound with a chance
+ * below 2^-20, and a pass costs one rekey. Tables of up to 64 slots hold
+ * at most 48 entries, so they never pass it.
+ *
+ * Measured on 2026-12-14, in 2.8 million maps of ld_hashmap_create of 16
+ * to 2^22 slots, filled to 3/4 and then a quarter of them churned there,
+ * a removal and a new key at a time, 724 million sets in all: no entry
+ * lay further past its home than 49 slots, in a table of 2^20 slots,
+ * whose bound is 104; and filled once, a table's longest was below 40 at
+ * every size. The sum above is far from tight: at 1,024 slots it gives
+ * 2^-2.9 for a longest of 20 or more, where 1 table in 2^11 reached it,
+ * and the measured tail halves with each slot, where the sum's falls by
+ * 1.73.
+ *
+ * What the margin costs: should the key be known, keys that all share a
+ * home slot make a probe cost up to the bound before the rekey, some 100
+ * slots at 2^20, against 2 or 3 under a secret key, and their sets spend
+ * about bound^2 / 2 probes in all to reach it.
+ */
+static size_t hashmap_probe_bound(size_t capacity) {
+    return 2 * (size_t)__builtin_ctzll((unsigned long long)capacity) + 64;
+}
+
+size_t ld_hashmap_probe_bound(size_t capacity) {
+    return hashmap_probe_bound(capacity);
 }
 
 /* The home slot of hash in a table of capacity slots: its low bits. */
@@ -461,21 +531,27 @@ static inline size_t hashmap_slot_of(const ld_hashmap *map, const char *key) {
  * where its distance is distance: its home slot with 0, or where a probe
  * for its key stopped. Each entry from there on that lies nearer its home
  * than the one carried does gives its slot up to it and is carried on, as
- * Robin Hood places them, up to the first empty slot. */
-static void hashmap_place(ld_hashmap_entry *entries, size_t capacity, size_t i,
-                          size_t distance, ld_hashmap_entry incoming) {
+ * Robin Hood places them, up to the first empty slot. Returns the most
+ * slots past its home of any entry it wrote: the distance carried grows by
+ * one a slot and drops only at a write, so that is the most of the
+ * distances at each write and at the last. */
+static size_t hashmap_place(ld_hashmap_entry *entries, size_t capacity, size_t i,
+                            size_t distance, ld_hashmap_entry incoming) {
+    size_t reach = 0;
     while (entries[i].key != NULL) {
         size_t resident = hashmap_distance(entries, i, capacity);
         if (distance > resident) {
             ld_hashmap_entry carried = entries[i];
             entries[i] = incoming;
             incoming = carried;
+            if (distance > reach) reach = distance;
             distance = resident;
         }
         distance++;
         i = hashmap_next(i, capacity);
     }
     entries[i] = incoming;
+    return distance > reach ? distance : reach;
 }
 
 bool ld_hashmap_grown_size(size_t capacity, size_t *slots, size_t *bytes) {
@@ -497,18 +573,92 @@ static ld_hashmap_entry *hashmap_new_table(size_t capacity, size_t *slots) {
     return lc_ptr_is_err(alloc) ? NULL : alloc.value;
 }
 
-/* Move each entry of the map to its place in table, of slots slots, which
- * hashmap_new_table made for it, then free the old table. It cannot fail. */
-static void hashmap_move_to(ld_hashmap *map, ld_hashmap_entry *table, size_t slots) {
-    if (map->entries) {
-        for (size_t i = 0; i < map->capacity; i++) {
-            const ld_hashmap_entry *entry = &map->entries[i];
-            if (entry->key != NULL) hashmap_place(table, slots, hashmap_home(entry->hash, slots), 0, *entry);
-        }
-        lc_heap_free(map->entries);
+/* Place each entry of the map's table in table, of slots slots, all empty:
+ * by the hash it holds when key is NULL, else by its hash under key, which
+ * it then holds. Returns the most slots past its home slot of any entry
+ * of table: an entry only moves on as others are placed, so that is the
+ * most hashmap_place gave. The map's own table is not changed. */
+static size_t hashmap_place_all(const ld_hashmap *map, ld_hashmap_entry *table, size_t slots,
+                                const uint8_t *key) {
+    size_t longest = 0;
+    for (size_t i = 0; i < map->capacity; i++) {
+        ld_hashmap_entry entry = map->entries[i];
+        if (entry.key == NULL) continue;
+        if (key != NULL) entry.hash = ld_siphash13(key, entry.key, entry.length);
+        size_t reach = hashmap_place(table, slots, hashmap_home(entry.hash, slots), 0, entry);
+        if (reach > longest) longest = reach;
     }
-    map->entries  = table;
-    map->capacity = slots;
+    return longest;
+}
+
+/* Move each entry of the map to its place in table, of slots slots, which
+ * hashmap_new_table made for it, then free the old table. The new table
+ * has a longest distance of its own, and a rekey not spent. It cannot
+ * fail. */
+static void hashmap_move_to(ld_hashmap *map, ld_hashmap_entry *table, size_t slots) {
+    size_t longest = hashmap_place_all(map, table, slots, NULL);
+    lc_heap_free(map->entries);
+    map->entries     = table;
+    map->capacity    = slots;
+    map->longest     = longest;
+    map->rekey_spent = false;
+}
+
+/*
+ * The rekey: move every entry to a new table of the map's size, placed by
+ * its hash under a new key from lc_random_bytes, then free the old table
+ * and wipe the old key, with ld_wipe, before the new one takes its place.
+ * The new key is drawn into this frame, which ld_wipe wipes too once it is
+ * copied. True when done; false when the table or the key cannot be had,
+ * and then the map is as it was, with nothing allocated.
+ *
+ * A new table rather than the old one reworked in place, which would need
+ * no second table but either a mark on each entry moved, for which an
+ * entry has no room, or a sort of the entries by their new home slots and
+ * care where a run wraps round the end: a rekey comes at most once a
+ * growth, so the plainer way is taken. Its cost is a second table, for as
+ * long as the rekey takes, as a growth has one; a hash of each key, in
+ * time in proportion to its length; and a placement of each entry, about
+ * what a growth of the table takes.
+ */
+static bool hashmap_rehash_under_a_new_key(ld_hashmap *map) {
+    /* A table of map->capacity slots was allocated: its size fits. */
+    lc_result_ptr alloc = lc_heap_allocate_zeroed(map->capacity * sizeof(ld_hashmap_entry));
+    if (lc_ptr_is_err(alloc)) return false;
+    ld_hashmap_entry *table = alloc.value;
+    uint8_t key[sizeof map->hash_key];
+    if (lc_is_err(lc_random_bytes(key, sizeof key))) {
+        ld_wipe(key, sizeof key);   /* none of it is to be used */
+        lc_heap_free(table);
+        return false;
+    }
+    map->longest = hashmap_place_all(map, table, map->capacity, key);
+    lc_heap_free(map->entries);
+    map->entries = table;
+    ld_wipe(map->hash_key, sizeof map->hash_key);
+    lc_bytes_copy(map->hash_key, key, sizeof key);
+    ld_wipe(key, sizeof key);
+    return true;
+}
+
+/* A set of a new key took the map's longest distance past the probe bound,
+ * and the table's rekey is not spent: spend it, by a rekey, or by a skip
+ * when the key is the caller's, which the map never replaces, or the rekey
+ * cannot be done. Each count stays below 2^8, at most one for each table
+ * since the map was made or destroyed: a capacity is a power of two from
+ * 16 whose table's size in bytes fits in a size_t, so there are at most
+ * 55 of them, 2^4 to 2^58 slots of 32 bytes. Kept out of
+ * ld_hashmap_set's code, as it is rare. */
+[[gnu::noinline, gnu::cold]]
+static void hashmap_bound_passed(ld_hashmap *map) {
+    map->rekey_spent = true;
+    if (!map->callers_key && hashmap_rehash_under_a_new_key(map)) map->rekeys++;
+    else map->rekeys_skipped++;
+}
+
+size_t ld_hashmap_rekeys(const ld_hashmap *map, size_t *skipped) {
+    *skipped = map->rekeys_skipped;
+    return map->rekeys;
 }
 
 ld_hashmap ld_hashmap_create(void) {
@@ -519,9 +669,14 @@ ld_hashmap ld_hashmap_create(void) {
         .generation = 0,
         .passes     = 0,
         .pass_slot  = SIZE_MAX,
+        .longest    = 0,
         .hash_key   = {0},
         .keyed      = false,
         .clearing   = false,
+        .callers_key = false,
+        .rekey_spent = false,
+        .rekeys     = 0,
+        .rekeys_skipped = 0,
     };
     return map;
 }
@@ -530,6 +685,7 @@ ld_hashmap ld_hashmap_create_keyed(const uint8_t key[16]) {
     ld_hashmap map = ld_hashmap_create();
     lc_bytes_copy(map.hash_key, key, sizeof map.hash_key);
     map.keyed = true;
+    map.callers_key = true;
     return map;
 }
 
@@ -549,8 +705,13 @@ void ld_hashmap_destroy(ld_hashmap *map) {
     map->count    = 0;
     map->generation++;
     map->pass_slot = SIZE_MAX;
+    map->longest  = 0;
     ld_wipe(map->hash_key, sizeof map->hash_key);
     map->keyed    = false;
+    map->callers_key = false;
+    map->rekey_spent = false;
+    map->rekeys   = 0;
+    map->rekeys_skipped = 0;
 }
 
 lc_result ld_hashmap_set(ld_hashmap *map, const char *key, void *value) {
@@ -607,17 +768,20 @@ lc_result ld_hashmap_set(ld_hashmap *map, const char *key, void *value) {
         map->keyed = true;
     }
 
-    /* Nothing fails from here. */
+    /* Nothing fails from here: a rekey that cannot be done is skipped. */
     if (!hashed) hash = hashmap_hash(map, key, length);
     ld_hashmap_entry incoming = { .key = copy, .value = value, .hash = hash, .length = length };
+    size_t reach;
     if (table != NULL) {
         hashmap_move_to(map, table, slots);
-        hashmap_place(map->entries, map->capacity, hashmap_home(hash, map->capacity), 0, incoming);
+        reach = hashmap_place(map->entries, map->capacity, hashmap_home(hash, map->capacity), 0, incoming);
     } else {
-        hashmap_place(map->entries, map->capacity, at.slot, at.distance, incoming);
+        reach = hashmap_place(map->entries, map->capacity, at.slot, at.distance, incoming);
     }
     map->count++;
     map->generation++;
+    if (reach > map->longest) map->longest = reach;
+    if (map->longest > hashmap_probe_bound(map->capacity) && !map->rekey_spent) hashmap_bound_passed(map);
     return lc_ok(0);
 }
 
@@ -635,7 +799,9 @@ bool ld_hashmap_find(const ld_hashmap *map, const char *key, void **value) {
 /* Remove the entry in slot idx, free its key's copy, and give its value.
  * The entries after it, up to an empty slot or one in its home slot, move
  * back a slot each, as Robin Hood keeps them, each one slot nearer its
- * home: so none moves past an empty slot, and no empty slot is filled. */
+ * home: so none moves past an empty slot, and no empty slot is filled.
+ * longest stays as it was, an upper bound still, as no entry moves further
+ * from its home. */
 [[gnu::always_inline]]
 static inline void *hashmap_remove_slot(ld_hashmap *map, size_t idx) {
     void *removed_value = map->entries[idx].value;
@@ -786,7 +952,10 @@ size_t ld_hashmap_remove_if(ld_hashmap *map,
 void ld_hashmap_clear(ld_hashmap *map, void (*value_free)(void *value)) {
     HASHMAP_PARANOID(map);
     if (map->passes != 0) ld_trap("ld_hashmap_clear", HASHMAP_IN_A_PASS);
-    if (map->count == 0) return;
+    if (map->count == 0) {
+        map->longest = 0;   /* no entry: the table's own, as below */
+        return;
+    }
 
     if (value_free != NULL) {
         uint64_t generation = map->generation;
@@ -811,6 +980,7 @@ void ld_hashmap_clear(ld_hashmap *map, void (*value_free)(void *value)) {
         map->entries[i].length = 0;
     }
     map->count = 0;
+    map->longest = 0;      /* the table's own; its rekey stays as it was */
     map->generation++;
 }
 
@@ -820,10 +990,13 @@ void ld_hashmap_clear(ld_hashmap *map, void (*value_free)(void *value)) {
  * field of the map stops the program before a read past the table. */
 void ld_hashmap_check(const ld_hashmap *map) {
     size_t capacity = map->capacity;
+    size_t counted = (size_t)map->rekeys + map->rekeys_skipped;
     if (capacity == 0) {
         if (map->entries != NULL) ld_trap("ld_hashmap_check", "a capacity of 0, but a table");
         if (map->count != 0) ld_trap("ld_hashmap_check", "no table, but a count of entries");
         if (map->passes != 0) ld_trap("ld_hashmap_check", "a pass going on over a map with no table");
+        if (map->longest != 0) ld_trap("ld_hashmap_check", "no table, but a longest distance");
+        if (map->rekey_spent || counted != 0) ld_trap("ld_hashmap_check", "no table, but a rekey spent or counted");
     } else {
         if (map->entries == NULL) ld_trap("ld_hashmap_check", "a capacity, but no table");
         if (!map->keyed) ld_trap("ld_hashmap_check", "a table, but no key");
@@ -833,12 +1006,29 @@ void ld_hashmap_check(const ld_hashmap *map) {
             ld_trap("ld_hashmap_check", "a capacity whose table's size in bytes does not fit in a size_t");
         if (map->count > hashmap_limit(capacity))
             ld_trap("ld_hashmap_check", "more entries than 3/4 of the slots");
+        if (map->longest >= capacity)
+            ld_trap("ld_hashmap_check", "a longest distance not below the capacity");
+
+        /* The probe bound: a set that takes longest past it spends the
+         * table's rekey, and each table spends at most one. The tables
+         * before this one, since the map was made or destroyed, are those
+         * of 16 slots up to half the capacity. */
+        if (map->longest > hashmap_probe_bound(capacity) && !map->rekey_spent)
+            ld_trap("ld_hashmap_check", "a longest distance past the probe bound, with the table's rekey not spent");
+        if (map->rekey_spent && counted == 0)
+            ld_trap("ld_hashmap_check", "the table's rekey spent, but no rekey made or skipped");
+        size_t tables_before = (size_t)__builtin_ctzll((unsigned long long)capacity) - 4;
+        if (counted > tables_before + map->rekey_spent)
+            ld_trap("ld_hashmap_check", "more rekeys made and skipped than tables that spent their rekey");
     }
     if (!map->keyed) {
         uint8_t any = 0;
         for (size_t i = 0; i < sizeof map->hash_key; i++) any |= map->hash_key[i];
         if (any != 0) ld_trap("ld_hashmap_check", "no key, but a key that is not all zero");
+        if (map->callers_key) ld_trap("ld_hashmap_check", "the caller's key, but no key");
     }
+    if (map->callers_key && map->rekeys != 0)
+        ld_trap("ld_hashmap_check", "a rekey made with the caller's key, which the map never replaces");
 
     if (map->passes == 0 && map->pass_slot != SIZE_MAX)
         ld_trap("ld_hashmap_check", "a pass slot, with no pass going on");
@@ -854,8 +1044,9 @@ void ld_hashmap_check(const ld_hashmap *map) {
 
     /* Each slot in turn: an empty one is all zero; an entry's length and
      * hash are its key's; and it lies no further from its home slot than
-     * one past the entry before it, which with the empty slot before each
-     * run gives Robin Hood's order, on which a probe's early stop relies. */
+     * longest, nor than one past the entry before it, which with the empty
+     * slot before each run gives Robin Hood's order, on which a probe's
+     * early stop relies. */
     size_t occupied = 0;
     for (size_t i = 0; i < capacity; i++) {
         const ld_hashmap_entry *entry = &map->entries[i];
@@ -872,6 +1063,8 @@ void ld_hashmap_check(const ld_hashmap *map) {
         if (entry->hash != hashmap_hash(map, entry->key, length))
             ld_trap("ld_hashmap_check", "an entry's hash is not its key's SipHash-1-3 under the map's key");
         size_t distance = hashmap_distance(map->entries, i, capacity);
+        if (distance > map->longest)
+            ld_trap("ld_hashmap_check", "an entry further from its home slot than the map's longest distance");
         if (distance == 0) continue;
         size_t before = (i - 1) & (capacity - 1);
         if (map->entries[before].key == NULL)

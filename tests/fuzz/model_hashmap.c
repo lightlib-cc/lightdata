@@ -90,6 +90,10 @@
  * Known defects of lightdata it allows, by their ids, so the item that
  * fixes one deletes its allowance: none.
  *
+ * tests/fuzz/weak_hashmap.c is this target again, over the same corpus,
+ * with a hash that piles keys up, so that its maps pass the probe bound
+ * and rekey; it changes nothing here but the name its failures give.
+ *
  * Input, read with tests/fuzz/fuzz.h: operations until the input ends,
  * each a byte whose value modulo MAP_KINDS is its kind, then its
  * arguments, as the functions below read them: DESTROY's a byte, odd for
@@ -111,7 +115,11 @@
 
 #include "fuzz.h"
 
+/* The name failures give: tests/fuzz/weak_hashmap.c, which runs this
+ * target again over a hash that piles keys up, gives its own. */
+#ifndef TARGET
 #define TARGET "model_hashmap"
+#endif
 
 /* The operation going on, or the last one, for lc_panic_at. */
 static const char *operation = "the start";

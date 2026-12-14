@@ -304,8 +304,12 @@ ${*:+  libs = $*
     hosted_lightc_source tests/fuzz/shim.c
 
     # The targets, one line each. tests/fuzz/<name>.c says what each
-    # compares, with what, and the differences it allows.
+    # compares, with what, and the differences it allows. weak_hashmap is
+    # model_hashmap again, over its corpus, with the map's hash wrapped by
+    # one that piles keys up, so the map passes its probe bound and
+    # rekeys; and ld_hashmap_destroy wrapped, to count the rekeys.
     hosted_target model_hashmap
+    hosted_target weak_hashmap -Wl,--wrap=ld_siphash13 -Wl,--wrap=ld_hashmap_destroy
     hosted_target diff_siphash
 
     cat > build.ninja << EOF
@@ -624,6 +628,15 @@ build \$builddir/test_sort: link \$builddir/test_sort.o | ${LINK_DEPS}
 build \$builddir/test_check.o: cc tests/test_check.c
   cflags = \$cflags \$test_cflags
 build \$builddir/test_check: link \$builddir/test_check.o | ${LINK_DEPS}
+# test_probe_bound stands in for five functions the hash map calls, with
+# the linker's --wrap, in its own link alone: the map's hash, so that a
+# test can give it one that piles keys up; its key from the kernel; the
+# heap's zeroed blocks and frees, its tables'; and the wipe. The library is
+# built as it always is, and calls the real ones in every other program.
+build \$builddir/test_probe_bound.o: cc tests/test_probe_bound.c
+  cflags = \$cflags \$test_cflags
+build \$builddir/test_probe_bound: link \$builddir/test_probe_bound.o | ${LINK_DEPS}
+  ldflags = \$ldflags -Wl,--wrap=ld_siphash13 -Wl,--wrap=lc_random_bytes -Wl,--wrap=lc_heap_allocate_zeroed -Wl,--wrap=lc_heap_free -Wl,--wrap=ld_wipe
 # test_hash links SipHash-2-4 too: src/siphash.c again, at the paper's
 # round counts, as ld_siphash24, which the library does not hold.
 build \$builddir/test_hash.o: cc tests/test_hash.c
@@ -646,12 +659,12 @@ build \$builddir/bench_containers: link \$builddir/bench_containers.o | ${LINK_D
 
 # --- What ninja and ninja test do ---
 
-build test: run_tests \$builddir/test_containers \$builddir/test_check \$builddir/test_sort \$builddir/test_hash${REGRESS_GATING} \$builddir/containers.example | ${LIGHTC}/tests/run.sh
+build test: run_tests \$builddir/test_containers \$builddir/test_check \$builddir/test_probe_bound \$builddir/test_sort \$builddir/test_hash${REGRESS_GATING} \$builddir/containers.example | ${LIGHTC}/tests/run.sh
 ${REGRESS_EDGE}
 ${PENDING_EDGE}
 build bench: run_benchmarks \$builddir/bench_containers
 
-build all: phony \$builddir/liblightdata.a \$builddir/test_containers \$builddir/test_check \$builddir/test_sort \$builddir/test_hash${REGRESS_GATING}${REGRESS_PENDING} \$builddir/containers.example \$builddir/bench_containers
+build all: phony \$builddir/liblightdata.a \$builddir/test_containers \$builddir/test_check \$builddir/test_probe_bound \$builddir/test_sort \$builddir/test_hash${REGRESS_GATING}${REGRESS_PENDING} \$builddir/containers.example \$builddir/bench_containers
 default all
 EOF
 

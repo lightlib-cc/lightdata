@@ -699,6 +699,14 @@ static void print_probes(const char *what, size_t probes, size_t keys) {
     _test_print_text(" keys\n");
 }
 
+/* The rekeys the map made, and skipped, as src/internal.h reads them: the
+ * probe bound's, which keys that do not pile up never call for. */
+static size_t rekeys_and_skips(const ld_hashmap *map) {
+    size_t skipped;
+    size_t rekeys = ld_hashmap_rekeys(map, &skipped);
+    return rekeys + skipped;
+}
+
 /* --- The two kinds of map --- */
 
 /* ld_hashmap_create allocates nothing and has no key yet; its first set
@@ -958,10 +966,10 @@ static void test_hashmap_set_without_getrandom(void) {
  * LC_ERR_NOMEM. No table in memory has such a capacity, and a set reads
  * its map's table, for the key, before it would grow it, so the sizes are
  * checked here rather than through a map made by hand. An entry is 32
- * bytes, and the map 72, as <lightdata/hashmap.h> says. */
+ * bytes, and the map 80, as <lightdata/hashmap.h> says. */
 static void test_hashmap_growth_that_does_not_fit_fails(void) {
     TEST_ASSERT_EQ(sizeof(ld_hashmap_entry), (size_t)32);
-    TEST_ASSERT_EQ(sizeof(ld_hashmap), (size_t)72);
+    TEST_ASSERT_EQ(sizeof(ld_hashmap), (size_t)80);
     const size_t too_large[] = {
         ((size_t)1 << 59),          /* 2^60 slots fit, 2^60 * 32 bytes do not */
         ((size_t)1 << 63),          /* 2^64 slots do not */
@@ -1190,7 +1198,8 @@ static size_t insert_probes(ld_hashmap *map, char (*keys)[FNV_KEY_SIZE]) {
  * 3.3 probes each. Under FNV-1a they would share their home slot in every
  * table up to 4,096 slots, and fall in 32 slots of the 131,072 the map
  * ends with. With LD_PARANOID, 2^11 keys of each, which would all fall in
- * one slot of the 4,096 the map ends with. */
+ * one slot of the 4,096 the map ends with. Neither comes near the probe
+ * bound: no rekey, and none skipped. */
 static void test_hashmap_keys_colliding_under_fnv1a_insert_as_fast_as_random_keys(void) {
     TEST_REQUIRE(find_fnv_keys());
     TEST_REQUIRE(make_random_keys());
@@ -1207,6 +1216,7 @@ static void test_hashmap_keys_colliding_under_fnv1a_insert_as_fast_as_random_key
             print_probes("random keys", random, FNV_KEYS);
         }
         TEST_ASSERT(4 * colliding <= 5 * random);
+        TEST_ASSERT_EQ(rekeys_and_skips(&colliding_map) + rekeys_and_skips(&random_map), (size_t)0);
         ld_hashmap_destroy(&random_map);
         ld_hashmap_destroy(&colliding_map);
     }
@@ -1263,7 +1273,7 @@ static bool copy_probes(ld_hashmap *first, ld_hashmap *second, uintptr_t n,
 
 /* Copying a map of 80,000 keys into another by iterating it takes no more
  * than twice the probes of inserting them in random order: about 3.3 an
- * insert, each way. */
+ * insert, each way; and neither map comes near the probe bound. */
 static void test_hashmap_copy_by_iterating_costs_what_random_order_does(void) {
     ld_hashmap first = ld_hashmap_create(), second = ld_hashmap_create();
     size_t random_order = 0, copied = 0;
@@ -1274,6 +1284,7 @@ static void test_hashmap_copy_by_iterating_costs_what_random_order_does(void) {
         print_probes("its copy, by iterating it", copied, COPY_KEYS);
     }
     TEST_ASSERT(copied <= 2 * random_order);
+    TEST_ASSERT_EQ(rekeys_and_skips(&first) + rekeys_and_skips(&second), (size_t)0);
     char buf[16];
     size_t right = 0;
     for (uintptr_t i = 0; i < COPY_KEYS; i++)
@@ -1287,7 +1298,9 @@ static void test_hashmap_copy_by_iterating_costs_what_random_order_does(void) {
  * meter above sees what it measures: two maps given the same key place
  * keys alike, and a copy from one to the other piles up, here at 20,000
  * keys, or 5,000 with LD_PARANOID, at a load of 0.61, far past twice the
- * probes of random order. */
+ * probes of random order. The pile passes the probe bound, in one table
+ * or more as the copy fills them, which a map of the caller's key only
+ * counts, as a rekey skipped: it never replaces the caller's key. */
 static void test_hashmap_copy_between_maps_of_one_key_piles_up(void) {
     ld_hashmap first = ld_hashmap_create_keyed(reference_key());
     ld_hashmap second = ld_hashmap_create_keyed(reference_key());
@@ -1299,6 +1312,10 @@ static void test_hashmap_copy_between_maps_of_one_key_piles_up(void) {
         print_probes("its copy into a map of the same key", copied, PILE_KEYS);
     }
     TEST_ASSERT(copied > 10 * random_order);
+    size_t skipped;
+    TEST_ASSERT_EQ(ld_hashmap_rekeys(&first, &skipped) + skipped, (size_t)0);
+    TEST_ASSERT_EQ(ld_hashmap_rekeys(&second, &skipped), (size_t)0);
+    TEST_ASSERT(skipped >= 1);
     ld_hashmap_destroy(&second);
     ld_hashmap_destroy(&first);
 }

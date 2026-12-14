@@ -353,6 +353,27 @@ static void map_length(ld_hashmap *map)        { map->entries[first_slot(map, tr
  * is wrong, and not the entry's place. */
 static void map_hash(ld_hashmap *map)          { map->entries[first_slot(map, true)].hash ^= (uint64_t)1 << 40; }
 static void map_count_less(ld_hashmap *map)    { map->count--; }
+/* The probe bound's fields. A table of 128 slots has a bound of 78, and
+ * had three tables before it, of 16, 32 and 64 slots. MAP_FULL's map is of
+ * the caller's key. */
+static void map_longest_none(ld_hashmap *map)  { map->longest = 1; }
+static void map_rekeyed(ld_hashmap *map)       { map->rekeys = 1; }
+static void map_longest_all(ld_hashmap *map)   { map->longest = map->capacity; }
+static void map_past_unspent(ld_hashmap *map)  { map->longest = 100; }
+static void map_spent(ld_hashmap *map)         { map->rekey_spent = true; }
+static void map_skipped_4(ld_hashmap *map)     { map->rekeys_skipped = 4; }
+static void map_callers_key(ld_hashmap *map)   { map->callers_key = true; }
+
+/* The longest distance of the map's entries, one less than any entry's:
+ * the entry furthest from its home slot, of 1 slot or more in MAP_FULL's
+ * map, lies past it. */
+static void map_longest_short(ld_hashmap *map) {
+    size_t longest = 0;
+    for (size_t i = 0; i < map->capacity; i++)
+        if (map->entries[i].key != NULL && slot_distance(map, i) > longest) longest = slot_distance(map, i);
+    if (longest == 0) lc_kernel_exit(MISUSE_STEP_SETUP);
+    map->longest = longest - 1;
+}
 
 /* An entry moved a slot on from its home slot, into the empty slot after
  * it, which leaves its home slot empty. */
@@ -379,12 +400,21 @@ static const struct {
     { MAP_FULL,       map_capacity_0,    "a capacity of 0, but a table" },
     { MAP_NONE,       map_count,         "no table, but a count of entries" },
     { MAP_NONE,       map_passes,        "a pass going on over a map with no table" },
+    { MAP_NONE,       map_longest_none,  "no table, but a longest distance" },
+    { MAP_NONE,       map_spent,         "no table, but a rekey spent or counted" },
+    { MAP_NONE,       map_rekeyed,       "no table, but a rekey spent or counted" },
     { MAP_FULL,       map_entries,       "a capacity, but no table" },
     { MAP_FULL,       map_unkeyed,       "a table, but no key" },
     { MAP_FULL,       map_capacity_96,   "a capacity that is not a power of two of at least 16" },
     { MAP_FULL,       map_capacity_huge, "a capacity whose table's size in bytes does not fit in a size_t" },
     { MAP_FULL,       map_overfull,      "more entries than 3/4 of the slots" },
+    { MAP_FULL,       map_longest_all,   "a longest distance not below the capacity" },
+    { MAP_FULL,       map_past_unspent,  "a longest distance past the probe bound, with the table's rekey not spent" },
+    { MAP_FULL,       map_spent,         "the table's rekey spent, but no rekey made or skipped" },
+    { MAP_FULL,       map_skipped_4,     "more rekeys made and skipped than tables that spent their rekey" },
     { MAP_NONE,       map_key_byte,      "no key, but a key that is not all zero" },
+    { MAP_NONE,       map_callers_key,   "the caller's key, but no key" },
+    { MAP_FULL,       map_rekeyed,       "a rekey made with the caller's key, which the map never replaces" },
     { MAP_FULL,       map_pass_slot,     "a pass slot, with no pass going on" },
     { MAP_FULL,       map_clearing,      "ld_hashmap_clear's pass marked, with no pass going on" },
     { MAP_IN_CLEAR,   map_pass_slot,     "a pass slot inside ld_hashmap_clear's pass, which sets none" },
@@ -393,6 +423,7 @@ static const struct {
     { MAP_FULL,       map_empty_value,   "an empty slot that is not all zero" },
     { MAP_FULL,       map_length,        "an entry's length is not its key's" },
     { MAP_FULL,       map_hash,          "an entry's hash is not its key's SipHash-1-3 under the map's key" },
+    { MAP_FULL,       map_longest_short, "an entry further from its home slot than the map's longest distance" },
     { MAP_FULL,       map_after_empty,   "an entry past its home slot, after an empty slot, where a probe for its key stops" },
     { MAP_FULL,       map_swapped,       "an entry further from its home slot than one past the entry before it, "
                                          "where a probe for its key stops" },
@@ -437,8 +468,9 @@ static int32_t map_broken(void) {
     return MISUSE_WENT_ON;
 }
 
-/* The map of MAP_FULL has a slot for each of the moves above, so that
- * each case breaks what it says. */
+/* The map of MAP_FULL has a slot for each of the moves above, and the
+ * fields each probe-bound case starts from, so that each case breaks what
+ * it says. */
 static void test_hashmap_check_cases_find_their_slots(void) {
     ld_hashmap map = ld_hashmap_create_keyed(reference_key);
     TEST_REQUIRE(map_fill(&map, "k", MAP_KEYS));
@@ -446,6 +478,9 @@ static void test_hashmap_check_cases_find_their_slots(void) {
     TEST_ASSERT(at_home_before_an_empty_slot(&map) != SIZE_MAX);
     TEST_ASSERT(two_entries_to_swap(&map) != SIZE_MAX);
     TEST_ASSERT(first_slot(&map, false) != SIZE_MAX);
+    TEST_ASSERT(map.longest >= 1);                    /* for map_longest_short */
+    TEST_ASSERT(map.longest < 78);                    /* the bound of 128 slots, for map_spent */
+    TEST_ASSERT(map.callers_key);                     /* for map_rekeyed */
     ld_hashmap_destroy(&map);
 }
 
