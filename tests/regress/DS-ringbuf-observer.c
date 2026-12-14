@@ -52,8 +52,7 @@ static int32_t consumer(void *arg) {
 
 /* A ring that is never empty is never called empty by a third thread. */
 static void test_a_ring_never_empty_is_never_called_empty(void) {
-    ring = ld_ringbuf_create(sizeof(uint64_t), 8);
-    TEST_REQUIRE_NOT_NULL(ring.data);
+    TEST_REQUIRE_OK(ld_ringbuf_init(&ring, sizeof(uint64_t), 8));
     uint64_t first = 0;
     TEST_REQUIRE_OK(ld_ringbuf_push(&ring, &first));
 

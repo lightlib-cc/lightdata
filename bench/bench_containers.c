@@ -111,8 +111,21 @@ static void bench_hashmap_set_remove(bench_state *b) {
 
 /* --- RingBuffer --- */
 
+static bool ring_failed = false;
+
+/* A ring of 1,024 int64_t, or false, when init could not make it: a push
+ * on a ring with no buffer stops the program, so the benchmark fails
+ * instead. */
+static bool ring_init(ld_ringbuf *ring) {
+    if (lc_is_ok(ld_ringbuf_init(ring, sizeof(int64_t), 1024))) return true;
+    if (!ring_failed) _bench_print("  FAIL: ringbuffer: ld_ringbuf_init\n");
+    ring_failed = true;
+    return false;
+}
+
 static void bench_ringbuf_push_pop(bench_state *b) {
-    ld_ringbuf ring = ld_ringbuf_create(sizeof(int64_t), 1024);
+    ld_ringbuf ring;
+    if (!ring_init(&ring)) return;
     int64_t val;
     for (int64_t i = 0; i < b->iterations; i++) {
         (void)ld_ringbuf_push(&ring, &i);
@@ -122,7 +135,8 @@ static void bench_ringbuf_push_pop(bench_state *b) {
 }
 
 static void bench_ringbuf_fill_drain(bench_state *b) {
-    ld_ringbuf ring = ld_ringbuf_create(sizeof(int64_t), 1024);
+    ld_ringbuf ring;
+    if (!ring_init(&ring)) return;
     int64_t val;
     for (int64_t i = 0; i < b->iterations; i++) {
         /* Fill to capacity */
@@ -283,5 +297,5 @@ int main(int argc, char **argv, char **envp) {
     for (size_t i = 0; i < sizeof sort_cases / sizeof sort_cases[0]; i++)
         run_sort(sort_cases[i].label, sort_cases[i].order, sort_cases[i].count);
 
-    return sort_failed ? 1 : 0;
+    return sort_failed || ring_failed ? 1 : 0;
 }

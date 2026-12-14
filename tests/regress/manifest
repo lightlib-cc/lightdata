@@ -42,3 +42,4 @@ DS-list-copy                 gating
 DS-array-remove-silent       gating
 DS-array-zero-size           gating
 DS-array-alias-spare         gating
+DS-ringbuf-create-silent     gating

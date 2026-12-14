@@ -636,52 +636,72 @@ void ld_hashmap_clear(ld_hashmap *map, void (*value_free)(void *value)) {
 
 /* ========================================================================
  * ld_ringbuf — Fixed-size ring buffer
+ *
+ * A ring has a buffer, or none. With one, made by an init that succeeded,
+ * it holds capacity slots of element_size bytes, capacity * element_size
+ * bytes in all: capacity is a power of 2, mask is capacity - 1, and init
+ * checked, before it allocated them, that the product fits in a size_t.
+ * So each offset below, (index & mask) * element_size, at most
+ * (capacity - 1) * element_size, fits as well, and lies in the buffer.
+ *
+ * With none, as destroy and an init that fails leave a ring, and as a
+ * zeroed one is, every field is 0. head and tail are equal, so pop and
+ * peek find the ring empty and never reach data, and the observers count
+ * 0. Push, which would write through data, stops the program.
  * ======================================================================== */
 
-ld_ringbuf ld_ringbuf_create(size_t element_size, size_t min_capacity) {
-    /* next_power_of_2 wraps to 0 above SIZE_MAX/2+1, and capacity *
-     * element_size can wrap to 0 (-> a 1-byte allocation behind a ring that
-     * claims a huge capacity): reject both like ld_array_reserve does. */
-    size_t capacity = 0, bytes = 0;
-    bool bad = min_capacity > (SIZE_MAX / 2) + 1;
-    if (!bad) {
-        capacity = next_power_of_2(min_capacity);
-        bad = __builtin_mul_overflow(capacity, element_size, &bytes);
-    }
-    lc_result_ptr alloc = bad ? lc_err_ptr(LC_ERR_NOMEM) : lc_heap_allocate(bytes);
-
-    if (lc_ptr_is_err(alloc)) {
-        return (ld_ringbuf){
-            .data         = NULL,
-            .element_size = element_size,
-            .capacity     = 0,
-            .mask         = 0,
-            .head         = 0,
-            .tail         = 0,
-        };
-    }
-
-    return (ld_ringbuf){
-        .data         = alloc.value,
-        .element_size = element_size,
-        .capacity     = capacity,
-        .mask         = capacity - 1,
-        .head         = 0,
-        .tail         = 0,
-    };
-}
-
-void ld_ringbuf_destroy(ld_ringbuf *ring) {
-    lc_heap_free(ring->data);
-    ring->data     = NULL;
-    ring->capacity = 0;
-    ring->mask     = 0;
+/* Leave the ring with no buffer: every field 0, as a zeroed ring has
+ * them. Relaxed, as destroy and init need every other thread out of the
+ * ring, and whatever lets one in later orders these stores before it. */
+static void ringbuf_set_none(ld_ringbuf *ring) {
+    ring->data         = NULL;
+    ring->element_size = 0;
+    ring->capacity     = 0;
+    ring->mask         = 0;
     atomic_store_explicit(&ring->head, 0, memory_order_relaxed);
     atomic_store_explicit(&ring->tail, 0, memory_order_relaxed);
 }
 
+lc_result ld_ringbuf_init(ld_ringbuf *ring, size_t element_size, size_t min_capacity) {
+    /* First, so that each failure below leaves a ring that destroy
+     * accepts. init reads nothing of what the ring held. */
+    ringbuf_set_none(ring);
+
+    /* Elements of 0 bytes would need a buffer of 0 bytes, which no
+     * element is in, and peek would point at no element. */
+    if (element_size == 0) return lc_err(LC_ERR_INVAL);
+
+    /* next_power_of_2 wraps to 0 above SIZE_MAX / 2 + 1, and capacity *
+     * element_size can wrap, which would put a small buffer behind a ring
+     * that claims a large capacity: no buffer has either size. */
+    if (min_capacity > SIZE_MAX / 2 + 1) return lc_err(LC_ERR_INVAL);
+    size_t capacity = next_power_of_2(min_capacity);
+    size_t bytes;
+    if (__builtin_mul_overflow(capacity, element_size, &bytes)) return lc_err(LC_ERR_INVAL);
+
+    lc_result_ptr alloc = lc_heap_allocate(bytes);
+    if (lc_ptr_is_err(alloc)) return lc_err(LC_ERR_NOMEM);
+
+    ring->data         = alloc.value;
+    ring->element_size = element_size;
+    ring->capacity     = capacity;
+    ring->mask         = capacity - 1;
+    return lc_ok(0);
+}
+
+void ld_ringbuf_destroy(ld_ringbuf *ring) {
+    lc_heap_free(ring->data);
+    ringbuf_set_none(ring);
+}
+
 lc_result ld_ringbuf_push(ld_ringbuf *ring, const void *element) {
-    if (ring->data == NULL) return lc_err(LC_ERR_FULL);
+    /* A ring with no buffer was destroyed, or never made: only a mistake
+     * of the program pushes onto one. LC_ERR_FULL, the answer of a ring of
+     * capacity 0, would have its producer wait for room that never comes.
+     * push promises to make no system call, so the trap is
+     * __builtin_trap(). */
+    if (ring->data == NULL)
+        ld_trap_no_syscall("ld_ringbuf_push", "the ring has no buffer: destroyed, or not made by an init that succeeded");
 
     /* Producer owns `tail` (relaxed); it needs an acquire view of the
      * consumer's `head` to know whether a slot is free. */

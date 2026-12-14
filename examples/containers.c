@@ -291,18 +291,30 @@ static void test_hashmap(void) {
 static void test_ringbuf(void) {
     lc_print_line(STDOUT, S("--- ringbuf ---"));
 
-    /* create */
-    lc_print_string(STDOUT, S("ringbuf_create"));
-    ld_ringbuf ring = ld_ringbuf_create(sizeof(int32_t), 8);
-    say_pass_fail(ring.data != NULL && ring.capacity == 8 && ld_ringbuf_is_empty(&ring));
+    /* init: a ring that init could not make has no buffer, and a push on
+     * it would stop the program, so the rest needs one that it made */
+    lc_print_string(STDOUT, S("ringbuf_init"));
+    ld_ringbuf ring;
+    bool made = lc_is_ok(ld_ringbuf_init(&ring, sizeof(int32_t), 8));
+    say_pass_fail(made && ring.capacity == 8 && ld_ringbuf_is_empty(&ring));
+    if (!made) return;
 
-    /* power-of-2 rounding */
+    /* power-of-2 rounding; destroy accepts a ring that init failed to make */
     lc_print_string(STDOUT, S("ringbuf_power_of_2"));
-    ld_ringbuf ring2 = ld_ringbuf_create(sizeof(int32_t), 5);
-    ld_ringbuf ring3 = ld_ringbuf_create(sizeof(int32_t), 100);
-    say_pass_fail(ring2.capacity == 8 && ring3.capacity == 128);
+    ld_ringbuf ring2, ring3;
+    bool made2 = lc_is_ok(ld_ringbuf_init(&ring2, sizeof(int32_t), 5));
+    bool made3 = lc_is_ok(ld_ringbuf_init(&ring3, sizeof(int32_t), 100));
+    say_pass_fail(made2 && made3 && ring2.capacity == 8 && ring3.capacity == 128);
     ld_ringbuf_destroy(&ring2);
     ld_ringbuf_destroy(&ring3);
+
+    /* init says why it could not make a ring */
+    lc_print_string(STDOUT, S("ringbuf_init_errors"));
+    ld_ringbuf ring4;
+    bool size_0 = ld_ringbuf_init(&ring4, 0, 8).error == LC_ERR_INVAL;
+    bool too_big = ld_ringbuf_init(&ring4, sizeof(int32_t), SIZE_MAX).error == LC_ERR_INVAL;
+    say_pass_fail(size_0 && too_big && ring4.data == NULL);
+    ld_ringbuf_destroy(&ring4);
 
     /* push and pop */
     lc_print_string(STDOUT, S("ringbuf_push_pop"));

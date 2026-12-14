@@ -3,7 +3,7 @@
  */
 
 #include "test.h"
-#include "regress/misuse.h"   /* misuse_expect_panic, for a change a pass forbids */
+#include "regress/misuse.h"   /* misuse_expect_panic and misuse_expect_trap, for the misuse lightdata stops */
 #include "../src/internal.h"
 #include <lightc/string.h>
 #include <lightc/format.h>
@@ -1669,16 +1669,168 @@ static void test_hashmap_a_generation_moved_inside_a_pass_stops_the_program(void
  * ld_ringbuf tests
  * ======================================================================== */
 
-static void test_ringbuf_create(void) {
-    ld_ringbuf ring = ld_ringbuf_create(sizeof(int32_t), 8);
+/* --- Making a ring: ld_ringbuf_init --- */
+
+/* Fill a ring's bytes with b, so that what init leaves in each field is
+ * its own doing. */
+static void ring_scribble(ld_ringbuf *ring, uint8_t b) {
+    lc_bytes_fill(ring, b, sizeof *ring);
+}
+
+/* A ring with no buffer has every field 0, and answers as one of
+ * capacity 0: pop says false and leaves out as it was, peek NULL, count
+ * 0, is_empty and is_full true; clear and destroy do nothing, and destroy
+ * may come again. */
+static void ring_check_none(ld_ringbuf *ring) {
+    TEST_ASSERT_NULL(ring->data);
+    TEST_ASSERT_EQ(ring->element_size, (size_t)0);
+    TEST_ASSERT_EQ(ring->capacity, (size_t)0);
+    TEST_ASSERT_EQ(ring->mask, (size_t)0);
+    TEST_ASSERT_EQ(atomic_load(&ring->head), (size_t)0);
+    TEST_ASSERT_EQ(atomic_load(&ring->tail), (size_t)0);
+    int64_t out = 9;
+    TEST_ASSERT(!ld_ringbuf_pop(ring, &out));
+    TEST_ASSERT_EQ(out, (int64_t)9);
+    TEST_ASSERT_NULL(ld_ringbuf_peek(ring));
+    TEST_ASSERT_EQ(ld_ringbuf_count(ring), (size_t)0);
+    TEST_ASSERT(ld_ringbuf_is_empty(ring));
+    TEST_ASSERT(ld_ringbuf_is_full(ring));
+    ld_ringbuf_clear(ring);
+    ld_ringbuf_destroy(ring);
+    ld_ringbuf_destroy(ring);
+    TEST_ASSERT_NULL(ring->data);
+    TEST_ASSERT_EQ(ring->capacity, (size_t)0);
+}
+
+static void test_ringbuf_init(void) {
+    ld_ringbuf ring;
+    ring_scribble(&ring, 0xa5);
+    TEST_REQUIRE_OK(ld_ringbuf_init(&ring, sizeof(int32_t), 8));
+    TEST_ASSERT_NOT_NULL(ring.data);
+    TEST_ASSERT_EQ(ring.element_size, sizeof(int32_t));
+    TEST_ASSERT_EQ(ring.capacity, (size_t)8);
+    TEST_ASSERT_EQ(ring.mask, (size_t)7);
     TEST_ASSERT(ld_ringbuf_is_empty(&ring));
     TEST_ASSERT(!ld_ringbuf_is_full(&ring));
     TEST_ASSERT_EQ(ld_ringbuf_count(&ring), 0);
+    TEST_ASSERT_NULL(ld_ringbuf_peek(&ring));
     ld_ringbuf_destroy(&ring);
 }
 
+/* The capacity is the smallest power of 2 no less than min_capacity, 1
+ * for 0, and every slot of it takes an element. */
+static void test_ringbuf_init_rounds_up_to_a_power_of_2(void) {
+    static const struct { size_t min, capacity; } cases[] = {
+        { 0, 1 }, { 1, 1 }, { 2, 2 }, { 3, 4 }, { 5, 8 }, { 8, 8 },
+        { 9, 16 }, { 100, 128 }, { 1000, 1024 }, { 1024, 1024 }, { 1025, 2048 },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        ld_ringbuf ring;
+        TEST_REQUIRE_OK(ld_ringbuf_init(&ring, sizeof(uint32_t), cases[i].min));
+        TEST_ASSERT_EQ(ring.capacity, cases[i].capacity);
+        TEST_ASSERT_EQ(ring.mask, cases[i].capacity - 1);
+        for (uint32_t v = 0; v < cases[i].capacity; v++)
+            TEST_REQUIRE_OK(ld_ringbuf_push(&ring, &v));
+        TEST_ASSERT(ld_ringbuf_is_full(&ring));
+        uint32_t extra = 0;
+        TEST_ASSERT_EQ(ld_ringbuf_push(&ring, &extra).error, (int32_t)LC_ERR_FULL);
+        for (uint32_t v = 0; v < cases[i].capacity; v++) {
+            uint32_t out = UINT32_MAX;
+            TEST_REQUIRE(ld_ringbuf_pop(&ring, &out));
+            TEST_ASSERT_EQ(out, v);
+        }
+        TEST_ASSERT(ld_ringbuf_is_empty(&ring));
+        ld_ringbuf_destroy(&ring);
+    }
+}
+
+/* An element size of 0 is refused, whatever the capacity, and leaves a
+ * ring with no buffer. */
+static void test_ringbuf_init_refuses_an_element_size_of_0(void) {
+    static const size_t mins[] = { 0, 1, 8, SIZE_MAX / 2 + 1, SIZE_MAX };
+    for (size_t i = 0; i < sizeof mins / sizeof mins[0]; i++) {
+        ld_ringbuf ring;
+        ring_scribble(&ring, 0xa5);
+        TEST_ASSERT_EQ(ld_ringbuf_init(&ring, 0, mins[i]).error, (int32_t)LC_ERR_INVAL);
+        ring_check_none(&ring);
+    }
+}
+
+/* A capacity that cannot be sized is refused: above SIZE_MAX / 2 + 1,
+ * with no power of 2 in a size_t to round up to, or rounded up to one
+ * whose product with the element size does not fit in a size_t. Each
+ * leaves a ring with no buffer. */
+static void test_ringbuf_init_refuses_a_capacity_that_cannot_be_sized(void) {
+    static const struct { size_t element_size, min; } cases[] = {
+        { 1, SIZE_MAX / 2 + 2 },            /* the round-up would wrap to 0 */
+        { 1, SIZE_MAX },
+        { 4, SIZE_MAX },
+        { 2, SIZE_MAX / 2 + 1 },            /* 2^63 * 2 wraps to 0 */
+        { 16, (size_t)1 << 60 },            /* 2^60 * 16 wraps to 0 */
+        { SIZE_MAX / 4, 8 },                /* 8 * (2^62 - 1) wraps */
+        { SIZE_MAX, 2 },
+        { 5, (size_t)1 << 62 },             /* 2^62 * 5 wraps */
+        { 24, ((size_t)1 << 59) + 1 },      /* rounded up to 2^60, then wraps */
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        ld_ringbuf ring;
+        ring_scribble(&ring, 0x5a);
+        TEST_ASSERT_EQ(ld_ringbuf_init(&ring, cases[i].element_size, cases[i].min).error,
+                       (int32_t)LC_ERR_INVAL);
+        ring_check_none(&ring);
+    }
+}
+
+/* A buffer whose size fits in a size_t, but that no address space of
+ * x86_64 or aarch64 can hold, is no memory, and leaves a ring with no
+ * buffer. Some are at the edges of the checks above: the largest
+ * min_capacity that can be sized, and products just below 2^64. */
+static void test_ringbuf_init_says_no_memory(void) {
+    static const struct { size_t element_size, min; } cases[] = {
+        { (size_t)1 << 20, (size_t)1 << 40 },   /* 2^60 bytes */
+        { 1, SIZE_MAX / 2 + 1 },                /* 2^63 bytes */
+        { 1, SIZE_MAX / 4 + 2 },                /* rounded up to 2^63 */
+        { 3, (size_t)1 << 62 },                 /* 3 * 2^62 bytes, where 5 * 2^62 wraps */
+        { 3, ((size_t)1 << 61) + 1 },           /* rounded up to 2^62, the same */
+        { SIZE_MAX / 8, 8 },                    /* 2^64 - 8 bytes */
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        ld_ringbuf ring;
+        ring_scribble(&ring, 0xa5);
+        TEST_ASSERT_EQ(ld_ringbuf_init(&ring, cases[i].element_size, cases[i].min).error,
+                       (int32_t)LC_ERR_NOMEM);
+        ring_check_none(&ring);
+    }
+}
+
+/* A ring that failed to be made, or was destroyed, is made again by init,
+ * and works as a new one. */
+static void test_ringbuf_init_again(void) {
+    ld_ringbuf ring;
+    TEST_ASSERT_EQ(ld_ringbuf_init(&ring, (size_t)1 << 20, (size_t)1 << 40).error, (int32_t)LC_ERR_NOMEM);
+    ld_ringbuf_destroy(&ring);
+    TEST_REQUIRE_OK(ld_ringbuf_init(&ring, sizeof(int64_t), 4));
+    int64_t v = 7, out = 0;
+    TEST_ASSERT_OK(ld_ringbuf_push(&ring, &v));
+    TEST_ASSERT_OK(ld_ringbuf_push(&ring, &v));
+    ld_ringbuf_destroy(&ring);
+    TEST_ASSERT_NULL(ring.data);
+
+    TEST_REQUIRE_OK(ld_ringbuf_init(&ring, sizeof(int64_t), 2));
+    TEST_ASSERT_EQ(ring.capacity, (size_t)2);
+    TEST_ASSERT(ld_ringbuf_is_empty(&ring));
+    v = 11;
+    TEST_ASSERT_OK(ld_ringbuf_push(&ring, &v));
+    TEST_ASSERT(ld_ringbuf_pop(&ring, &out));
+    TEST_ASSERT_EQ(out, (int64_t)11);
+    ld_ringbuf_destroy(&ring);
+}
+
+/* --- Using a ring once made --- */
+
 static void test_ringbuf_push_pop(void) {
-    ld_ringbuf ring = ld_ringbuf_create(sizeof(int32_t), 8);
+    ld_ringbuf ring;
+    TEST_REQUIRE_OK(ld_ringbuf_init(&ring, sizeof(int32_t), 8));
     int32_t val = 42;
     TEST_ASSERT_OK(ld_ringbuf_push(&ring, &val));
     TEST_ASSERT_EQ(ld_ringbuf_count(&ring), 1);
@@ -1692,9 +1844,10 @@ static void test_ringbuf_push_pop(void) {
 }
 
 static void test_ringbuf_peek(void) {
-    ld_ringbuf ring = ld_ringbuf_create(sizeof(int32_t), 8);
+    ld_ringbuf ring;
+    TEST_REQUIRE_OK(ld_ringbuf_init(&ring, sizeof(int32_t), 8));
     int32_t val = 77;
-    (void)ld_ringbuf_push(&ring, &val);
+    TEST_REQUIRE_OK(ld_ringbuf_push(&ring, &val));
 
     int32_t *peeked = ld_ringbuf_peek(&ring);
     TEST_ASSERT_NOT_NULL(peeked);
@@ -1705,13 +1858,15 @@ static void test_ringbuf_peek(void) {
 }
 
 static void test_ringbuf_peek_empty(void) {
-    ld_ringbuf ring = ld_ringbuf_create(sizeof(int32_t), 8);
+    ld_ringbuf ring;
+    TEST_REQUIRE_OK(ld_ringbuf_init(&ring, sizeof(int32_t), 8));
     TEST_ASSERT_NULL(ld_ringbuf_peek(&ring));
     ld_ringbuf_destroy(&ring);
 }
 
 static void test_ringbuf_pop_empty(void) {
-    ld_ringbuf ring = ld_ringbuf_create(sizeof(int32_t), 8);
+    ld_ringbuf ring;
+    TEST_REQUIRE_OK(ld_ringbuf_init(&ring, sizeof(int32_t), 8));
     int32_t out = 0;
     bool ok = ld_ringbuf_pop(&ring, &out);
     TEST_ASSERT(!ok);
@@ -1719,16 +1874,23 @@ static void test_ringbuf_pop_empty(void) {
 }
 
 static void test_ringbuf_full(void) {
-    ld_ringbuf ring = ld_ringbuf_create(sizeof(int32_t), 4);
+    ld_ringbuf ring;
+    TEST_REQUIRE_OK(ld_ringbuf_init(&ring, sizeof(int32_t), 4));
     /* Capacity is next power of 2, so 4 */
     for (int32_t i = 0; i < 4; i++) {
         TEST_ASSERT_OK(ld_ringbuf_push(&ring, &i));
     }
     TEST_ASSERT(ld_ringbuf_is_full(&ring));
 
-    /* Push should fail when full */
+    /* Push should fail when full, and leave the ring as it was */
     int32_t extra = 99;
     TEST_ASSERT_EQ(ld_ringbuf_push(&ring, &extra).error, (int32_t)LC_ERR_FULL);
+    TEST_ASSERT_EQ(ld_ringbuf_count(&ring), 4);
+    for (int32_t i = 0; i < 4; i++) {
+        int32_t out = -1;
+        TEST_ASSERT(ld_ringbuf_pop(&ring, &out));
+        TEST_ASSERT_EQ(out, i);
+    }
     ld_ringbuf_destroy(&ring);
 }
 
@@ -1737,11 +1899,12 @@ static void test_ringbuf_wraparound(void) {
      * Fill, drain half, fill again to exercise wrap-around.
      * Capacity = 4 (power of 2).
      */
-    ld_ringbuf ring = ld_ringbuf_create(sizeof(int32_t), 4);
+    ld_ringbuf ring;
+    TEST_REQUIRE_OK(ld_ringbuf_init(&ring, sizeof(int32_t), 4));
 
     /* Push 4 elements: 0, 1, 2, 3 */
     for (int32_t i = 0; i < 4; i++) {
-        (void)ld_ringbuf_push(&ring, &i);
+        TEST_REQUIRE_OK(ld_ringbuf_push(&ring, &i));
     }
 
     /* Pop 2 elements: should get 0, 1 */
@@ -1772,47 +1935,87 @@ static void test_ringbuf_wraparound(void) {
 }
 
 static void test_ringbuf_clear(void) {
-    ld_ringbuf ring = ld_ringbuf_create(sizeof(int32_t), 8);
+    ld_ringbuf ring;
+    TEST_REQUIRE_OK(ld_ringbuf_init(&ring, sizeof(int32_t), 8));
     int32_t val = 1;
-    (void)ld_ringbuf_push(&ring, &val);
-    (void)ld_ringbuf_push(&ring, &val);
+    TEST_REQUIRE_OK(ld_ringbuf_push(&ring, &val));
+    TEST_REQUIRE_OK(ld_ringbuf_push(&ring, &val));
     ld_ringbuf_clear(&ring);
     TEST_ASSERT(ld_ringbuf_is_empty(&ring));
     TEST_ASSERT_EQ(ld_ringbuf_count(&ring), 0);
     ld_ringbuf_destroy(&ring);
 }
 
+/* destroy leaves a ring with no buffer, which may be destroyed again. */
 static void test_ringbuf_destroy(void) {
-    ld_ringbuf ring = ld_ringbuf_create(sizeof(int32_t), 8);
+    ld_ringbuf ring;
+    TEST_REQUIRE_OK(ld_ringbuf_init(&ring, sizeof(int32_t), 8));
     int32_t val = 5;
-    (void)ld_ringbuf_push(&ring, &val);
+    TEST_REQUIRE_OK(ld_ringbuf_push(&ring, &val));
     ld_ringbuf_destroy(&ring);
-    TEST_ASSERT_NULL(ring.data);
+    ring_check_none(&ring);
 }
 
-/* A ring with no buffer, as destroy leaves one, and as create makes one
- * of a capacity that cannot be sized, is full: push says LC_ERR_FULL, pop
- * false, peek NULL, and count 0; destroy again does nothing. */
-static void test_ringbuf_without_a_buffer_is_full(void) {
-    ld_ringbuf rings[3];
-    rings[0] = ld_ringbuf_create(sizeof(int32_t), 8);
-    TEST_REQUIRE_NOT_NULL(rings[0].data);
-    int32_t val = 5, out = 9;
-    TEST_REQUIRE_OK(ld_ringbuf_push(&rings[0], &val));
-    ld_ringbuf_destroy(&rings[0]);
-    rings[1] = ld_ringbuf_create(sizeof(int32_t), SIZE_MAX);          /* above SIZE_MAX / 2 + 1 */
-    rings[2] = ld_ringbuf_create(SIZE_MAX / 4, 8);                    /* 8 * element_size wraps */
-    for (size_t i = 0; i < 3; i++) {
-        TEST_ASSERT_NULL(rings[i].data);
-        TEST_ASSERT_EQ(ld_ringbuf_push(&rings[i], &val).error, (int32_t)LC_ERR_FULL);
-        TEST_ASSERT(!ld_ringbuf_pop(&rings[i], &out));
-        TEST_ASSERT_NULL(ld_ringbuf_peek(&rings[i]));
-        TEST_ASSERT_EQ(ld_ringbuf_count(&rings[i]), (size_t)0);
-        ld_ringbuf_destroy(&rings[i]);
-        ld_ringbuf_destroy(&rings[i]);
-        TEST_ASSERT_NULL(rings[i].data);
-    }
-    TEST_ASSERT_EQ(out, 9);
+/* A ring that is all zero, as in static storage, is one with no buffer. */
+static void test_ringbuf_zeroed_has_no_buffer(void) {
+    static ld_ringbuf in_static_storage;
+    ring_check_none(&in_static_storage);
+    ld_ringbuf zeroed;
+    ring_scribble(&zeroed, 0);
+    ring_check_none(&zeroed);
+}
+
+/* A push on a ring with no buffer stops the program with
+ * __builtin_trap(), as only a mistake of the program makes one: on a
+ * ring destroyed, on one whose init failed and the program went on, and on
+ * one that is all zero. Each scenario runs in a child of its own. */
+static int32_t push_after_destroy(void) {
+    ld_ringbuf ring;
+    if (lc_is_err(ld_ringbuf_init(&ring, sizeof(int64_t), 8))) return MISUSE_STEP_SETUP;
+    int64_t v = 1;
+    if (lc_is_err(ld_ringbuf_push(&ring, &v))) return MISUSE_STEP_SETUP;
+    ld_ringbuf_destroy(&ring);
+    (void)ld_ringbuf_push(&ring, &v);
+    return MISUSE_WENT_ON;
+}
+
+static int32_t push_after_init_failed_for_memory(void) {
+    ld_ringbuf ring;
+    if (ld_ringbuf_init(&ring, (size_t)1 << 20, (size_t)1 << 40).error != LC_ERR_NOMEM) return MISUSE_STEP_SETUP;
+    uint8_t element[64] = { 0 };
+    (void)ld_ringbuf_push(&ring, element);
+    return MISUSE_WENT_ON;
+}
+
+static int32_t push_after_init_failed_for_size(void) {
+    ld_ringbuf ring;
+    if (ld_ringbuf_init(&ring, 16, (size_t)1 << 60).error != LC_ERR_INVAL) return MISUSE_STEP_SETUP;
+    uint8_t element[16] = { 0 };
+    (void)ld_ringbuf_push(&ring, element);
+    return MISUSE_WENT_ON;
+}
+
+static int32_t push_after_init_refused_size_0(void) {
+    ld_ringbuf ring;
+    if (ld_ringbuf_init(&ring, 0, 8).error != LC_ERR_INVAL) return MISUSE_STEP_SETUP;
+    uint8_t element = 0;
+    (void)ld_ringbuf_push(&ring, &element);
+    return MISUSE_WENT_ON;
+}
+
+static int32_t push_on_a_zeroed_ring(void) {
+    static ld_ringbuf ring;
+    int64_t v = 1;
+    (void)ld_ringbuf_push(&ring, &v);
+    return MISUSE_WENT_ON;
+}
+
+static void test_ringbuf_a_push_without_a_buffer_traps(void) {
+    misuse_expect_trap(push_after_destroy, "ld_ringbuf_push");
+    misuse_expect_trap(push_after_init_failed_for_memory, "ld_ringbuf_push");
+    misuse_expect_trap(push_after_init_failed_for_size, "ld_ringbuf_push");
+    misuse_expect_trap(push_after_init_refused_size_0, "ld_ringbuf_push");
+    misuse_expect_trap(push_on_a_zeroed_ring, "ld_ringbuf_push");
 }
 
 /* ===== M5: single-producer / single-consumer across threads =====
@@ -1840,8 +2043,7 @@ static int32_t spsc_producer(void *arg) {
 }
 
 static void test_ringbuf_spsc_concurrent(void) {
-    spsc_ring = ld_ringbuf_create(sizeof(int32_t), 64);  /* small => many wraps */
-    TEST_ASSERT_NOT_NULL(spsc_ring.data);
+    TEST_REQUIRE_OK(ld_ringbuf_init(&spsc_ring, sizeof(int32_t), 64));  /* small => many wraps */
 
     lc_thread prod;
     TEST_ASSERT_OK(lc_thread_create(&prod, spsc_producer, NULL));
@@ -1862,9 +2064,10 @@ static void test_ringbuf_spsc_concurrent(void) {
 }
 
 static void test_ringbuf_fifo_order(void) {
-    ld_ringbuf ring = ld_ringbuf_create(sizeof(int32_t), 16);
+    ld_ringbuf ring;
+    TEST_REQUIRE_OK(ld_ringbuf_init(&ring, sizeof(int32_t), 16));
     for (int32_t i = 0; i < 10; i++) {
-        (void)ld_ringbuf_push(&ring, &i);
+        TEST_REQUIRE_OK(ld_ringbuf_push(&ring, &i));
     }
     for (int32_t i = 0; i < 10; i++) {
         int32_t out;
@@ -1979,8 +2182,8 @@ static void rb_obs_run(size_t floor) {
     /* Static, so that a TEST_REQUIRE that returns while a thread runs
      * leaves that thread with memory that is still there. */
     static rb_obs o;
-    o = (rb_obs){ .ring = ld_ringbuf_create(sizeof(uint64_t), RB_OBS_CAPACITY), .floor = floor };
-    TEST_REQUIRE_NOT_NULL(o.ring.data);
+    o = (rb_obs){ .floor = floor };
+    TEST_REQUIRE_OK(ld_ringbuf_init(&o.ring, sizeof(uint64_t), RB_OBS_CAPACITY));
     TEST_REQUIRE_EQ(o.ring.capacity, (size_t)RB_OBS_CAPACITY);
     for (uint64_t v = 0; v < floor; v++) TEST_REQUIRE_OK(ld_ringbuf_push(&o.ring, &v));
 
@@ -2464,7 +2667,12 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_hashmap_a_generation_moved_inside_a_pass_stops_the_program);
 
     /* RingBuffer tests */
-    TEST_RUN(test_ringbuf_create);
+    TEST_RUN(test_ringbuf_init);
+    TEST_RUN(test_ringbuf_init_rounds_up_to_a_power_of_2);
+    TEST_RUN(test_ringbuf_init_refuses_an_element_size_of_0);
+    TEST_RUN(test_ringbuf_init_refuses_a_capacity_that_cannot_be_sized);
+    TEST_RUN(test_ringbuf_init_says_no_memory);
+    TEST_RUN(test_ringbuf_init_again);
     TEST_RUN(test_ringbuf_push_pop);
     TEST_RUN(test_ringbuf_peek);
     TEST_RUN(test_ringbuf_peek_empty);
@@ -2473,7 +2681,8 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_ringbuf_wraparound);
     TEST_RUN(test_ringbuf_clear);
     TEST_RUN(test_ringbuf_destroy);
-    TEST_RUN(test_ringbuf_without_a_buffer_is_full);
+    TEST_RUN(test_ringbuf_zeroed_has_no_buffer);
+    TEST_RUN(test_ringbuf_a_push_without_a_buffer_traps);
     TEST_RUN(test_ringbuf_fifo_order);
     TEST_RUN(test_ringbuf_spsc_concurrent);
     TEST_RUN(test_ringbuf_observer_by_empty);

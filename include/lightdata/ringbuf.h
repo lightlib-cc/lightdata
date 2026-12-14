@@ -7,13 +7,27 @@
  * Ring buffer — fixed-size circular buffer.
  * Lock-free for single-producer single-consumer (SPSC).
  * Great for event queues, I/O buffers, producer-consumer patterns.
- * Capacity must be a power of 2 (for fast modulo via bitmask).
+ * Its capacity is a power of 2, min_capacity rounded up, so that an index
+ * is taken modulo the capacity with a mask.
  *
- *   ld_ringbuf ring = ld_ringbuf_create(sizeof(int32_t), 1024);
+ *   ld_ringbuf ring;
+ *   lc_result made = ld_ringbuf_init(&ring, sizeof(int32_t), 1000);
+ *   if (lc_is_err(made)) return made;   // LC_ERR_NOMEM, or LC_ERR_INVAL
+ *                                       // ring.capacity is now 1024
  *   int32_t val = 42;
- *   ld_ringbuf_push(&ring, &val);
- *   ld_ringbuf_pop(&ring, &val);  // val == 42
+ *   if (lc_is_err(ld_ringbuf_push(&ring, &val))) { ... }   // full
+ *   ld_ringbuf_pop(&ring, &val);        // val == 42
  *   ld_ringbuf_destroy(&ring);
+ *
+ * A ring with no buffer. ld_ringbuf_init makes a ring, and when it fails
+ * it leaves one with no buffer, as ld_ringbuf_destroy does; a ring that is
+ * all zero, as in static storage or memory from lc_heap_allocate_zeroed,
+ * is one too. Such a ring is not made: its capacity is 0, so pop says
+ * false, peek NULL and count 0, is_empty and is_full say true, and clear
+ * and destroy do nothing. A push on it stops the program, as only a
+ * mistake of the program makes one: LC_ERR_FULL, the answer of a ring of
+ * capacity 0, would have its producer wait for room that never comes.
+ * ld_ringbuf_init makes it a ring again.
  *
  * Threads. One thread is the producer, the only one that pushes, and one
  * is the consumer, the only one that pops or peeks; they may be the same
@@ -22,50 +36,59 @@
  * other threads may call count, is_empty and is_full, whose comments say
  * what each answer means to the producer, to the consumer and to another
  * thread. Clear needs the producer and the consumer quiet, as its comment
- * says, and destroy needs every other thread out of the buffer. Push, pop,
- * peek, count, is_empty, is_full and clear take no lock, allocate nothing
- * and make no system call.
+ * says, and init and destroy need every other thread out of the buffer,
+ * so something such as the start of a thread, a lock or a join must order
+ * init before another thread's first call. Push, pop, peek, count, is_empty, is_full and clear
+ * take no lock, allocate nothing and make no system call. Init allocates
+ * the buffer from lightc's heap, and destroy frees it, and both may make
+ * system calls.
  *
  * Misuse, and the answer each function gives it, the same in every build;
- * README.md's "Misuse" gives the rule. An error is an lc_result's .error.
- * An answer after "From 0.1.0" is one that a change before that release
- * makes, in place of the answer before it, which the code gives until
- * then.
+ * README.md's "Misuse" gives the rule. An error is an lc_result's .error;
+ * a trap is __builtin_trap(), which ends the process at once, by SIGILL on
+ * x86_64 and SIGTRAP on aarch64, prints nothing and makes no system call,
+ * as push promises.
  *
  *   A NULL ring, element or    Undefined: each is declared nonnull.
  *   out
- *   No memory, or a capacity   create: a ring with no buffer, as destroy
- *   that cannot be sized       leaves one, and no error. min_capacity
- *                              cannot be sized when it is above
- *                              SIZE_MAX / 2 + 1, or when the power of 2
- *                              it rounds up to, times element_size, does
- *                              not fit in a size_t. From 0.1.0,
- *                              ld_ringbuf_init returns LC_ERR_NOMEM or
- *                              LC_ERR_INVAL, and create is gone.
- *   A full ring                push: LC_ERR_FULL. A ring with no buffer is
- *                              full.
+ *   An element size of 0       init: LC_ERR_INVAL, and a ring with no
+ *                              buffer.
+ *   A capacity that cannot     init: LC_ERR_INVAL, and a ring with no
+ *   be sized                   buffer. min_capacity cannot be sized when
+ *                              it is above SIZE_MAX / 2 + 1, or when the
+ *                              power of 2 it rounds up to, times
+ *                              element_size, does not fit in a size_t.
+ *   No memory                  init: LC_ERR_NOMEM, and a ring with no
+ *                              buffer.
+ *   A full ring                push: LC_ERR_FULL; the ring is as it was.
  *   An empty ring              pop: false. peek: NULL.
+ *   A ring with no buffer      push: a trap. The rest answer as for a ring
+ *                              of capacity 0, as said above.
+ *   A ring made again while    init: the buffer is never freed, as init
+ *   it has a buffer            reads nothing of the ring it makes. Destroy
+ *                              it first.
  *   A broken count found       Not looked for: undefined.
  *   A change during a pass     The ring has no pass of its own. What peek
  *                              gives stays until the consumer's next pop.
  *   Threads                    As Threads above says. A push from a thread
  *                              that is not the producer, a pop or a peek
  *                              from one that is not the consumer, a clear
- *                              while either is in a call, and a destroy
- *                              while any other thread is in the buffer
- *                              are a data race: undefined, and not
+ *                              while either is in a call, and an init or
+ *                              a destroy while any other thread is in the
+ *                              buffer are a data race: undefined, and not
  *                              detected.
- *   After destroy              A ring with no buffer: push says
- *                              LC_ERR_FULL, pop false and peek NULL, and
- *                              count is 0. It may be destroyed again.
- *   Never made                 Undefined.
+ *   After destroy              A ring with no buffer, as said above: it
+ *                              may be destroyed again, and made again by
+ *                              init.
+ *   Never made                 Undefined, but for a ring that is all
+ *                              zero, which is one with no buffer.
  */
 
 typedef struct {
-    uint8_t *data;
+    uint8_t *data;          /* the buffer, or NULL when the ring has none */
     size_t   element_size;
-    size_t   capacity;      /* always power of 2 */
-    size_t   mask;           /* capacity - 1, for fast modulo */
+    size_t   capacity;      /* a power of 2, or 0 with no buffer */
+    size_t   mask;           /* capacity - 1, for fast modulo; 0 with no buffer */
     /* head/tail are atomic so the SPSC contract above actually holds: the
      * producer publishes a slot write with a release store to `tail`, and the
      * consumer observes it (and the data) with an acquire load — and vice versa
@@ -74,19 +97,36 @@ typedef struct {
     _Atomic(size_t) tail;    /* write position (owned by the producer) */
 } ld_ringbuf;
 
-/* Create ring buffer. Capacity is rounded up to next power of 2. When the
- * buffer cannot be allocated, or its size does not fit in a size_t, the
- * ring has no buffer, and its push says LC_ERR_FULL. */
-ld_ringbuf ld_ringbuf_create(size_t element_size, size_t min_capacity);
+/*
+ * Make an empty ring of at least min_capacity elements of element_size
+ * bytes. Its capacity is the smallest power of 2 no less than
+ * min_capacity, so 1 for a min_capacity of 0, and its buffer, which holds
+ * that many elements, comes from lightc's heap.
+ *
+ * error = LC_ERR_INVAL for an element_size of 0, or for a min_capacity
+ * that cannot be sized: above SIZE_MAX / 2 + 1, or rounded up to a power
+ * of 2 whose product with element_size does not fit in a size_t. These
+ * depend on the arguments alone, so the same call fails again. error =
+ * LC_ERR_NOMEM when the heap cannot give the buffer.
+ *
+ * It writes the whole of *ring and reads none of it. When it fails, the
+ * ring is one with no buffer, as the top comment says: destroy accepts
+ * it, and a push on it traps. A ring that has a buffer loses it to init,
+ * which cannot see it: destroy it first. No other thread may be in the
+ * ring while init runs. A NULL ring is undefined.
+ */
+[[nodiscard, gnu::nonnull(1)]]
+lc_result ld_ringbuf_init(ld_ringbuf *ring, size_t element_size, size_t min_capacity);
 
-/* Free the buffer. The ring then has none, as Misuse above says. A NULL
- * ring is undefined. */
+/* Free the buffer. The ring then has none, as the top comment says: it
+ * may be destroyed again, or made again by init. A NULL ring is
+ * undefined. */
 [[gnu::nonnull(1)]]
 void ld_ringbuf_destroy(ld_ringbuf *ring);
 
-/* Push element to tail. error = LC_ERR_FULL if full, or if the ring has no
- * buffer. Only the producer may call it. A NULL ring or element is
- * undefined. */
+/* Push element to tail. error = LC_ERR_FULL if full; the ring is then as
+ * it was. Only the producer may call it. On a ring with no buffer it
+ * traps, as the top comment says. A NULL ring or element is undefined. */
 [[nodiscard, gnu::nonnull(1, 2)]]
 lc_result ld_ringbuf_push(ld_ringbuf *ring, const void *element);
 
