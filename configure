@@ -202,14 +202,19 @@ WARN="-Wall -Wextra -Wpedantic"
 # of it as they did, and GCC may fold a read of a scalar that one path
 # leaves unwritten into the value another path writes. It changes nothing
 # a correct program sees. GCC 12 and clang 16 are the first to take it.
+# The hosted lane takes =pattern in its place, which fills such a local
+# with a repeated byte (0xFE for GCC, 0xAA for clang) that a model or an
+# assertion sees as a wrong value, so that the fuzzing finds a read of a
+# local never written, which neither ASan nor UBSan reports.
 #
-# hardening CC sets HARDEN to the flags for the compiler CC. Each is tried
+# hardening CC [INIT] sets HARDEN to the flags for the compiler CC, with
+# -ftrivial-auto-var-init=INIT, zero when INIT is not given. Each is tried
 # with -Werror, as a compiler may take with no more than a warning a flag
 # that it does not carry out for its target. A compiler that does not take
 # one so stops configure, which names the flag: nothing is built without
 # it.
 hardening() {
-    HARDEN="-fstack-clash-protection -ftrivial-auto-var-init=zero"
+    HARDEN="-fstack-clash-protection -ftrivial-auto-var-init=${2:-zero}"
     harden_target=$($1 -dumpmachine 2>/dev/null) || harden_target=""
     if [ "${harden_target%%-*}" = aarch64 ] &&
        ! printf '#ifdef __clang__\nclang\n#endif\n' | $1 -E -P -x c - 2>/dev/null | grep -qx clang; then
@@ -288,10 +293,11 @@ if [ "$MODE" = hosted ]; then
     # under every input the fuzzing makes; lightc's sources are not.
     HOSTED_PARANOID="-DLD_PARANOID"
     # And with the hardening flags, as in every mode; lightc's sources are
-    # not. Neither sanitizer conflicts with them. A read of a local that
-    # was never written, which neither sanitizer reports, reads 0 here as
-    # it does in the freestanding modes.
-    hardening "$HOSTED_CC"
+    # not. Neither sanitizer conflicts with them. A local that was never
+    # written is filled with a pattern here, not zeroed as in the
+    # freestanding modes, so that a read of one, which neither sanitizer
+    # reports, shows as a wrong value under the fuzzing.
+    hardening "$HOSTED_CC" pattern
 
     HOSTED_EDGES=""
     HOSTED_OBJECTS=""
