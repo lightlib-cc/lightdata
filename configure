@@ -9,7 +9,9 @@
 #   ./configure ubsan        — undefined behavior traps, debug symbols
 #   ./configure hosted       — the fuzz targets of tests/fuzz/, with clang
 #                              against the C library, under ASan, UBSan and
-#                              libFuzzer (see "The hosted lane" below)
+#                              libFuzzer, and the threaded tests of
+#                              tests/tsan/ under ThreadSanitizer (see "The
+#                              hosted lane" below)
 #   ./configure clean        — remove build artifacts, the submodule's too
 #
 # Then, in the tree root:
@@ -24,12 +26,18 @@
 #                              fail until they are, and list each
 #   ninja bench              — run the benchmark
 # and after ./configure hosted:
-#   ninja                    — build the fuzz targets, in build/fuzz/
-#   ninja hosted-test        — run each over its corpus (ci/fuzz.sh check)
+#   ninja                    — build the fuzz targets, in build/fuzz/, and
+#                              the threaded tests, in build/tsan/
+#   ninja hosted-test        — run both of these:
+#   ninja hosted-fuzz        — run each fuzz target over its corpus
+#                              (ci/fuzz.sh check)
+#   ninja hosted-tsan        — run the threaded tests under ThreadSanitizer
+#                              (ci/tsan.sh check)
 #
 # The modes are lightc's. debug, release, tiny and ubsan build freestanding
 # programs on lightc, as lightc builds its own; hosted builds the fuzz
-# targets against glibc, as lightc's hosted lane builds its own.
+# targets against glibc, as lightc's hosted lane builds its own, and the
+# threaded tests against glibc's threads.
 #
 # lightc is found in this order:
 #   1. LIGHTC=/path   in the environment
@@ -273,6 +281,23 @@ mkdir -p "$BUILDDIR"
 # below, with the link flags of any library it compares with. ci/fuzz.sh
 # reads the hosted_target lines for the list of targets, and says how to
 # fuzz one, how to make its corpus again and, step by step, how to add one.
+#
+# The lane also builds the threaded tests of tests/tsan/, each a program
+# that runs a structure's threads as its header allows, under clang's
+# ThreadSanitizer, which reports a data race: two accesses to the same
+# bytes from two threads, one a write and not both atomic, neither of
+# which happens before the other. lightc's threads are not in the lane, so
+# they start glibc's. ThreadSanitizer cannot share a program with ASan, so
+# the sources of the hosted_source and hosted_lightc_source lines are
+# compiled a second time for it, into build/tsan/lib/, with the lane's
+# flags but ThreadSanitizer's in place of ASan's, UBSan's and libFuzzer's;
+# and without LD_PARANOID, whose checks add loads with acquire after each
+# call that may change a structure, and so could order what the
+# structure's own code leaves unordered, and hide the race that a missing
+# acquire makes. A test is tests/tsan/NAME.c and a
+# hosted_tsan line below. ci/tsan.sh runs them, after tests/tsan/canary.c,
+# which races on purpose, so that a ThreadSanitizer that does not run, as
+# on a kernel whose address space it does not know, fails the lane.
 if [ "$MODE" = hosted ]; then
     # libFuzzer comes with clang: CC when it links a fuzz target, else
     # clang. GCC has no -fsanitize=fuzzer.
@@ -295,12 +320,29 @@ if [ "$MODE" = hosted ]; then
         echo "and its runtime, as in: apt-get install clang libclang-rt-18-dev"
         exit 1
     fi
+    # And ThreadSanitizer, of the same runtimes, for the threaded tests.
+    mkdir -p "$probe_dir"
+    printf '%s\n' '#include <pthread.h>' 'static void *run(void *arg) { return arg; }' \
+        'int main(void) { pthread_t t; if (pthread_create(&t, 0, run, 0) != 0) return 1; return pthread_join(t, 0); }' \
+        > "$probe_dir/tsan.c"
+    tsan_links=no
+    if $HOSTED_CC -fsanitize=thread -pthread "$probe_dir/tsan.c" -o "$probe_dir/tsan" >/dev/null 2>&1; then
+        tsan_links=yes
+    fi
+    rm -rf "$probe_dir"
+    if [ "$tsan_links" = no ]; then
+        echo "The hosted mode needs ThreadSanitizer, for the threaded tests of tests/tsan/,"
+        echo "and $HOSTED_CC does not link a program with -fsanitize=thread. On Ubuntu it is"
+        echo "in clang's runtime, as in: apt-get install libclang-rt-18-dev"
+        exit 1
+    fi
     if $HOSTED_CC -std=c23 -x c -E /dev/null >/dev/null 2>&1; then
         HOSTED_CSTD="-std=c23"
     else
         HOSTED_CSTD="-std=c2x"
     fi
     HOSTED_CFLAGS="$HOSTED_CSTD -O1 -g -fno-omit-frame-pointer $WARN -fsanitize=address,undefined -fno-sanitize-recover=all -fsanitize=fuzzer-no-link"
+    TSAN_CFLAGS="$HOSTED_CSTD -O1 -g -fno-omit-frame-pointer $WARN -fsanitize=thread"
     # The lane's sources of lightdata and its targets are built with
     # LD_PARANOID, so that each call of the library that may change a
     # structure checks it as it returns, with the structure's checker,
@@ -316,18 +358,24 @@ if [ "$MODE" = hosted ]; then
     HOSTED_EDGES=""
     HOSTED_OBJECTS=""
     HOSTED_TARGETS=""
-    # A source of lightdata's: src/$1.c.
+    TSAN_OBJECTS=""
+    TSAN_PROGRAMS=""
+    # A source of lightdata's: src/$1.c, for the fuzz targets and for the
+    # threaded tests.
     hosted_source() {
         if [ ! -f "src/$1.c" ]; then
             echo "configure: hosted_source $1: there is no src/$1.c"
             exit 1
         fi
         HOSTED_EDGES="${HOSTED_EDGES}build \$builddir/fuzz/lib/$1.o: hosted_cc src/$1.c
+build \$builddir/tsan/lib/$1.o: hosted_cc src/$1.c
+  cflags = \$tsan_cflags
 "
         HOSTED_OBJECTS="$HOSTED_OBJECTS \$builddir/fuzz/lib/$1.o"
+        TSAN_OBJECTS="$TSAN_OBJECTS \$builddir/tsan/lib/$1.o"
     }
     # A source of lightc's, by its path in lightc's tree, compiled with
-    # lightc's flags of the lane and none of CFLAGS.
+    # lightc's flags of the lane and none of CFLAGS, for both.
     hosted_lightc_source() {
         if [ ! -f "$LIGHTC/$1" ]; then
             echo "configure: hosted_lightc_source $1: there is no $LIGHTC/$1"
@@ -336,8 +384,11 @@ if [ "$MODE" = hosted ]; then
         object=lightc-$(basename "$1" .c).o
         HOSTED_EDGES="${HOSTED_EDGES}build \$builddir/fuzz/lib/$object: hosted_cc $LIGHTC/$1
   cflags = \$lightc_cflags
+build \$builddir/tsan/lib/$object: hosted_cc $LIGHTC/$1
+  cflags = \$tsan_lightc_cflags
 "
         HOSTED_OBJECTS="$HOSTED_OBJECTS \$builddir/fuzz/lib/$object"
+        TSAN_OBJECTS="$TSAN_OBJECTS \$builddir/tsan/lib/$object"
     }
     # A target: tests/fuzz/$1.c, linked with the link flags after it.
     hosted_target() {
@@ -361,6 +412,24 @@ build \$builddir/fuzz/$name: hosted_link \$builddir/fuzz/obj/$name.o \$builddir/
 ${*:+  libs = $*
 }"
         HOSTED_TARGETS="$HOSTED_TARGETS \$builddir/fuzz/$name"
+    }
+    # A threaded test: tests/tsan/$1.c, linked with the objects of the
+    # sources above built for ThreadSanitizer.
+    hosted_tsan() {
+        case "$1" in
+            canary|[!a-z]*|*[!a-z0-9_]*)
+                echo "configure: hosted_tsan $1: a threaded test's name is a word of lowercase letters, digits and underscores, and not canary, which ci/tsan.sh runs first"
+                exit 1 ;;
+        esac
+        if [ ! -f "tests/tsan/$1.c" ]; then
+            echo "configure: hosted_tsan $1: there is no tests/tsan/$1.c"
+            exit 1
+        fi
+        HOSTED_EDGES="${HOSTED_EDGES}build \$builddir/tsan/obj/$1.o: hosted_cc tests/tsan/$1.c
+  cflags = \$tsan_cflags
+build \$builddir/tsan/$1: tsan_link \$builddir/tsan/obj/$1.o \$builddir/tsan/liblightdata-tsan.a
+"
+        TSAN_PROGRAMS="$TSAN_PROGRAMS \$builddir/tsan/$1"
     }
 
     # The sources the lane compiles, one line each: lightdata's, then the
@@ -393,14 +462,22 @@ ${*:+  libs = $*
     hosted_target weak_hashmap -Wl,--wrap=ld_siphash13 -Wl,--wrap=ld_hashmap_destroy
     hosted_target diff_siphash
 
+    # The threaded tests, one line each. tests/tsan/<name>.c says what each
+    # runs and checks, and what ThreadSanitizer cannot see there.
+    hosted_tsan ringbuf
+
     cat > build.ninja << EOF
 # lightdata ${VERSION} — generated by ./configure hosted
 # Compiler: ${HOSTED_CC}
 # lightc: ${LIGHTC}, ${LIGHTC_VERSION} (${LIGHTC_HOW})
 #
 # Usage:
-#   ninja              — build the fuzz targets, in \$builddir/fuzz/
-#   ninja hosted-test  — build them and run each over its corpus
+#   ninja              — build the fuzz targets, in \$builddir/fuzz/, and the
+#                        threaded tests, in \$builddir/tsan/
+#   ninja hosted-test  — build them, run each fuzz target over its corpus
+#                        and each threaded test under ThreadSanitizer
+#   ninja hosted-fuzz  — the fuzz targets alone
+#   ninja hosted-tsan  — the threaded tests alone
 #   ninja clean        — remove build artifacts
 
 cc = ${HOSTED_CC}
@@ -418,6 +495,12 @@ lightc_cflags = ${HOSTED_CFLAGS} -fno-math-errno -ffp-contract=off -I${LIGHTC}/i
 fuzz_cflags = ${HOSTED_CFLAGS} ${HARDEN} ${HOSTED_PARANOID} -Iinclude -I${LIGHTC}/include -I${LIGHTC}/tests/fuzz${CFLAGS:+ ${CFLAGS}}
 ldflags = -fsanitize=fuzzer,address,undefined -Wl,--defsym=${ABI_TAG}=0${LDFLAGS:+ ${LDFLAGS}}
 libs =
+# The same for the threaded tests, under ThreadSanitizer: tsan_cflags
+# compiles lightdata's sources and the tests, with the hardening flags and
+# without LD_PARANOID, tsan_lightc_cflags lightc's.
+tsan_cflags = ${TSAN_CFLAGS} ${HARDEN} -fno-math-errno -ffp-contract=off -Iinclude -I${LIGHTC}/include${CFLAGS:+ ${CFLAGS}}
+tsan_lightc_cflags = ${TSAN_CFLAGS} -fno-math-errno -ffp-contract=off -I${LIGHTC}/include
+tsan_ldflags = -fsanitize=thread -pthread -Wl,--defsym=${ABI_TAG}=0${LDFLAGS:+ ${LDFLAGS}}
 
 rule hosted_cc
   command = \$cc \$cflags -MMD -MF \$out.d -c \$in -o \$out
@@ -432,6 +515,10 @@ rule hosted_link
   command = \$cc \$ldflags \$in \$libs -o \$out
   description = LINK \$out (hosted)
 
+rule tsan_link
+  command = \$cc \$tsan_ldflags \$in -o \$out
+  description = LINK \$out (ThreadSanitizer)
+
 # ci/fuzz.sh check runs each target over the files of its corpus, once
 # each, and fails when one of them crashes, trips a sanitizer or makes the
 # target report a difference.
@@ -440,15 +527,29 @@ rule fuzz_check
   description = Running the fuzz targets over their corpora
   pool = console
 
+# ci/tsan.sh check runs the canary, which must make ThreadSanitizer report
+# its race, then each threaded test, and fails when the canary's race went
+# unreported or a test failed a check or raced.
+rule tsan_check
+  command = sh ci/tsan.sh check \$in
+  description = Running the threaded tests under ThreadSanitizer
+  pool = console
+
 rule clean_cmd
   command = rm -rf \$builddir
   description = CLEAN
 
 ${HOSTED_EDGES}build \$builddir/fuzz/liblightdata-hosted.a: hosted_ar${HOSTED_OBJECTS}
+build \$builddir/tsan/liblightdata-tsan.a: hosted_ar${TSAN_OBJECTS}
+build \$builddir/tsan/obj/canary.o: hosted_cc tests/tsan/canary.c
+  cflags = \$tsan_cflags
+build \$builddir/tsan/canary: tsan_link \$builddir/tsan/obj/canary.o
 
-build hosted: phony${HOSTED_TARGETS}
+build hosted: phony${HOSTED_TARGETS}${TSAN_PROGRAMS} \$builddir/tsan/canary
 build all: phony hosted
-build hosted-test: fuzz_check${HOSTED_TARGETS} | ci/fuzz.sh
+build hosted-fuzz: fuzz_check${HOSTED_TARGETS} | ci/fuzz.sh
+build hosted-tsan: tsan_check${TSAN_PROGRAMS} | \$builddir/tsan/canary ci/tsan.sh
+build hosted-test: phony hosted-fuzz hosted-tsan
 default hosted
 
 build clean: clean_cmd
@@ -458,7 +559,8 @@ EOF
     echo "  CC      $HOSTED_CC"
     echo "  harden  $HARDEN"
     echo "  lightc  $LIGHTC, $LIGHTC_VERSION ($LIGHTC_HOW)"
-    echo "Run ninja hosted-test to build the targets and run them over their corpora."
+    echo "Run ninja hosted-test to build the targets and run them over their corpora,"
+    echo "and the threaded tests, without LD_PARANOID, under ThreadSanitizer."
     exit 0
 fi
 

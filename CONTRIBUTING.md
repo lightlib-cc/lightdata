@@ -6,7 +6,7 @@ lightdata is the container library for programs built on lightc, a freestanding 
 
 A program on lightc has no C library: lightc starts it, and its system calls are lightc's own. So the library, its suites, its regress programs, the example and the benchmark include no libc header and call no libc function. They use lightc's headers and the compiler's own freestanding ones, such as `<stdint.h>`, `<stddef.h>` and `<stdatomic.h>`. `configure` compiles each with `-ffreestanding`, with `-fstack-protector-strong`, whose canary lightc seeds, and with the hardening flags below, and links each program statically with `-nostdlib`, lightc's linker script, `liblightdata.a` and then `liblightc.a`.
 
-The one exception is the hosted lane, `./configure hosted`, which builds nothing but the fuzz targets of `tests/fuzz/`, with clang against glibc, under ASan, UBSan and libFuzzer, and with `LD_PARANOID`, so that each change a target makes checks the structure. It compiles the sources of lightdata that its `hosted_source` lines in `configure` name, unchanged, with the sources of lightc's that they call, `src/string.c` and `src/random.c`, and lightc's `tests/fuzz/shim.c`, which makes lightc's heap glibc's malloc and its system calls syscall(2). There a fuzz target may use glibc, for its oracle, as `tests/fuzz/model_hashmap.c` uses malloc and snprintf; a source of the library still may not.
+The one exception is the hosted lane, `./configure hosted`, which builds nothing but the fuzz targets of `tests/fuzz/`, with clang against glibc, under ASan, UBSan and libFuzzer, and with `LD_PARANOID`, so that each change a target makes checks the structure; and the threaded tests of `tests/tsan/`, under ThreadSanitizer. It compiles the sources of lightdata that its `hosted_source` lines in `configure` name, unchanged, with the sources of lightc's that they call, `src/string.c` and `src/random.c`, and lightc's `tests/fuzz/shim.c`, which makes lightc's heap glibc's malloc and its system calls syscall(2), once for each sanitizer. There a fuzz target may use glibc, for its oracle, as `tests/fuzz/model_hashmap.c` uses malloc and snprintf, and a threaded test glibc's threads, as lightc's are not in the lane; a source of the library still may not.
 
 ## Hardening flags
 
@@ -61,6 +61,16 @@ ninja hosted-test                                      # every target over its c
 
 `ci/fuzz.sh` says what each command does, and `configure`, under "The hosted lane", how the lane is built.
 
+## Adding a threaded test
+
+A structure that threads may share, such as the ring buffer, has a threaded test, `tests/tsan/NAME.c`, which the hosted lane builds with clang's `-fsanitize=thread` against glibc, and `ninja hosted-tsan` runs under ThreadSanitizer, as CI does on both arches. ThreadSanitizer reports a data race: two accesses to the same bytes from two threads, at least one a write and not both atomic, neither of which happens before the other, by the C11 model rather than the machine's. It cannot see an order too weak between atomics alone, with no plain access to race; a test's comment says what that leaves unseen there.
+
+1. Write `tests/tsan/NAME.c` with glibc's threads and stdio: threads that call the structure only as its header allows, as `tests/tsan/ringbuf.c` does for each rule of `ringbuf.h`'s "Threads", and checks of what each gets. A failure prints `FAIL: NAME: ...` and ends the process with status 1, the last line of a pass is `PASS: NAME`, and every wait is bounded, as by `alarm()`. It defines `lc_panic_at` when it links a structure that may panic, as the lane links no lightc library.
+2. Add `hosted_tsan NAME` beside the `hosted_tsan` lines of `configure`, and a `hosted_source` line for each source of lightdata's it needs that the lane does not compile yet.
+3. Show that it finds a race: in a copy of the source outside the tree, weaken one of the structure's releases or acquires to relaxed, build the test against it, and see ThreadSanitizer report the race. Keep the mutant out of the tree.
+
+`ci/tsan.sh` first runs `tests/tsan/canary.c`, which races on purpose, and fails the lane, without running the tests, unless ThreadSanitizer reports that race: so a ThreadSanitizer that cannot start, as on an aarch64 kernel whose address space it does not know, fails rather than passes. The lane builds lightdata's sources for it without `LD_PARANOID`, whose checks add loads with acquire after each call that may change a structure and could hide the race that a missing acquire makes.
+
 ## The programs' helpers come from lightc
 
 The programs here use helpers of the lightc tree that `configure` finds, as `LIGHTC=`, the submodule or a sibling `../lightc/`: the suites and regress programs its `tests/test.h` and its runner, `tests/run.sh`; the example its `examples/checks.h`; the benchmark its `bench/bench.h`; and the fuzz targets its `tests/fuzz/fuzz.h` and `tests/fuzz/shim.c`. `configure` adds their directories to the include path of the programs that use them, and `compile_flags.txt` gives them to an editor. They are lightc's, so a change to one is a change of lightc's.
@@ -82,12 +92,12 @@ ninja                      # build/liblightdata.a, the suites, the regress progr
 ninja test                 # the suites, the regress programs of fixed defects and the example
 ninja regress              # the regress programs of fixed defects alone
 ninja bench                # the benchmark
-./configure hosted && ninja hosted-test   # the fuzz targets over their corpora
+./configure hosted && ninja hosted-test   # the fuzz targets over their corpora, and the threaded tests under TSan
 sh ci/headers.sh gcc clang # each public header alone, as C23 and as C17
 CFLAGS="-Werror -DLD_PARANOID" ./configure ubsan && ninja test   # the paranoid build, as CI's paranoid cell
 ```
 
-When lightc is the submodule, `configure` configures it in the same mode, with the same compiler and none of `CFLAGS` or `LDFLAGS`, and `ninja` builds its library as a step of lightdata's build. CI runs `ninja test` in the four modes on both arches and `ninja hosted-test` on both, each built with `CFLAGS=-Werror`, and `ci/headers.sh`, which compiles with `-Werror` itself, with each compiler it has. Build with `CFLAGS=-Werror` to see what CI will.
+When lightc is the submodule, `configure` configures it in the same mode, with the same compiler and none of `CFLAGS` or `LDFLAGS`, and `ninja` builds its library as a step of lightdata's build. CI runs `ninja test` in the four modes on both arches and the hosted lane's two parts, `ninja hosted-fuzz` and `ninja hosted-tsan`, on both, each built with `CFLAGS=-Werror`, and `ci/headers.sh`, which compiles with `-Werror` itself, with each compiler it has. Build with `CFLAGS=-Werror` to see what CI will.
 
 ### The paranoid build
 

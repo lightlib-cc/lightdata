@@ -60,7 +60,7 @@ git submodule update --init
 ninja                      # build/liblightdata.a, the suites, the regress programs, the example and the benchmark
 ninja test                 # the suites, the regress programs of fixed defects and the example
 ninja bench                # the benchmark
-./configure hosted && ninja hosted-test   # the fuzz targets, with clang against glibc, over their corpora
+./configure hosted && ninja hosted-test   # the fuzz targets, with clang against glibc, over their corpora, and the threaded tests under ThreadSanitizer
 sh ci/headers.sh gcc clang # each public header alone, as C23 and as C17
 CFLAGS=-DLD_PARANOID ./configure ubsan && ninja test   # the paranoid build, below
 ```
