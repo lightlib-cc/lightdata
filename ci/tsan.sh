@@ -101,7 +101,10 @@ annotate() {
 # it stops; the kernel's configuration gives the size, where it can be
 # read.
 machine() {
-    echo "The machine: $(uname -m), Linux $(uname -r)"
+    echo "The machine: $(uname -m), Linux $(uname -r), $(ldd --version 2>/dev/null | head -n 1)"
+    va=$(cat /proc/sys/kernel/randomize_va_space 2>/dev/null)
+    rnd=$(cat /proc/sys/vm/mmap_rnd_bits 2>/dev/null)
+    echo "Its randomization: randomize_va_space ${va:-unreadable}, mmap_rnd_bits ${rnd:-unreadable}"
     if [ "$(uname -m)" = aarch64 ]; then
         bits=$(grep -h '^CONFIG_ARM64_VA_BITS=' "/boot/config-$(uname -r)" 2>/dev/null)
         echo "Its address space: ${bits:-not in /boot/config-$(uname -r)}"
@@ -131,8 +134,29 @@ canary() {
     echo "FAIL: $why"
     tail -n 20 "$log"
     machine
+    [ -n "$line" ] || canary_again "$bin" "$log"
     annotate "ThreadSanitizer does not run" "$why"
     return 1
+}
+
+# For a canary that ran and reported nothing: run it again without
+# address-space randomization, which tells a layout ThreadSanitizer
+# mistakes from a cause that holds whatever the layout; then once more
+# with ThreadSanitizer's own account of how it started, verbosity=2. Each
+# log is kept beside the canary's.
+canary_again() {
+    if command -v setarch > /dev/null 2>&1; then
+        setarch "$(uname -m)" -R "$1" > "$2.norandom" 2>&1
+        again=$?
+        if grep -q 'WARNING: ThreadSanitizer: data race' "$2.norandom"; then
+            echo "Without address-space randomization (setarch -R), it reports the race (status $again)."
+        else
+            echo "Without address-space randomization (setarch -R), it reports no race either (status $again)."
+        fi
+    fi
+    TSAN_OPTIONS="$TSAN_OPTIONS:verbosity=2" "$1" > "$2.verbose" 2>&1
+    echo "Its run with verbosity=2 (status $?), first 40 lines:"
+    head -n 40 "$2.verbose"
 }
 
 check() {
