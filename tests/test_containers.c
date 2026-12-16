@@ -1135,13 +1135,24 @@ static void test_hashmap_a_probe_compares_the_entry_length(void) {
 /* A build with LD_PARANOID checks a map as each set returns, in time in
  * proportion to its table, so that 2^16 keys would take minutes there:
  * it sets 2^11 keys, which end in a table of 4,096 slots, where 2^16 end
- * in one of 131,072. */
+ * in one of 131,072.
+ *
+ * The probes of two maps of random keys differ by chance, and with fewer
+ * keys by more: the ratio of the colliding keys' probes to the random
+ * keys', under the kernel's key, had a mean of 1.00 and a standard
+ * deviation of 0.093 in 300 runs with 2^11 keys (2026-12-16), so that a
+ * margin of a quarter failed one run in a hundred. With 2^11 keys the
+ * margin is a half: 5.4 deviations.
+ * Keys that all fell in one slot would take some 2 million probes, where
+ * these take about 7,000. */
 #ifdef LD_PARANOID
 #define FNV_KEYS     2048
 #define FNV_SLOTS    4096
+#define FNV_MARGIN   2         /* within a half */
 #else
 #define FNV_KEYS     65536
 #define FNV_SLOTS    131072
+#define FNV_MARGIN   4         /* within a quarter */
 #endif
 #define FNV_LOW_BITS 12        /* the home slot is the same in tables of up to 4,096 slots */
 #define FNV_DIGITS   6         /* a key found: "u" and 6 digits */
@@ -1216,8 +1227,8 @@ static size_t insert_probes(ld_hashmap *map, char (*keys)[FNV_KEY_SIZE]) {
  * 3.3 probes each. Under FNV-1a they would share their home slot in every
  * table up to 4,096 slots, and fall in 32 slots of the 131,072 the map
  * ends with. With LD_PARANOID, 2^11 keys of each, which would all fall in
- * one slot of the 4,096 the map ends with. Neither comes near the probe
- * bound: no rekey, and none skipped. */
+ * one slot of the 4,096 the map ends with, within a half (FNV_MARGIN).
+ * Neither comes near the probe bound: no rekey, and none skipped. */
 static void test_hashmap_keys_colliding_under_fnv1a_insert_as_fast_as_random_keys(void) {
     TEST_REQUIRE(find_fnv_keys());
     TEST_REQUIRE(make_random_keys());
@@ -1228,12 +1239,12 @@ static void test_hashmap_keys_colliding_under_fnv1a_insert_as_fast_as_random_key
         size_t random = insert_probes(&random_map, random_keys);
         TEST_REQUIRE(colliding != 0 && random != 0);
         TEST_ASSERT_EQ(colliding_map.capacity, (size_t)FNV_SLOTS);
-        if (4 * colliding > 5 * random) {
+        if (FNV_MARGIN * colliding > (FNV_MARGIN + 1) * random) {
             print_probes(kind == 0 ? "keys of FNV-1a's home slots, kernel's key" : "keys of FNV-1a's home slots, caller's key",
                          colliding, FNV_KEYS);
             print_probes("random keys", random, FNV_KEYS);
         }
-        TEST_ASSERT(4 * colliding <= 5 * random);
+        TEST_ASSERT(FNV_MARGIN * colliding <= (FNV_MARGIN + 1) * random);
         TEST_ASSERT_EQ(rekeys_and_skips(&colliding_map) + rekeys_and_skips(&random_map), (size_t)0);
         ld_hashmap_destroy(&random_map);
         ld_hashmap_destroy(&colliding_map);
