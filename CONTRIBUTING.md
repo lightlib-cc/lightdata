@@ -52,6 +52,8 @@ A target is `tests/fuzz/NAME.c`, NAME being a word, an underscore and what it te
 3. Add `hosted_target NAME` beside the `hosted_target` lines of `configure`, with the link flags of any library it compares with, such as `-lz` after the name of a target that compares with zlib; a `hosted_source` line for each source of lightdata's it needs that the lane does not compile yet; and a `hosted_lightc_source` line for each source of lightc's that those call.
 4. When its oracle is a library that CI's runner lacks, install its package in the step of `.github/workflows/ci.yml` that installs the hosted cells' toolchain, and in the one of `.github/workflows/fuzz.yml`.
 
+Each structure has a model target, `model_WHAT`: `model_hashmap`, `model_array`, `model_list`, `model_ringbuf` and `model_sort`. It holds a model of the structure, or an oracle, that shares no code with lightdata, and reads its input as a list of operations, each a byte that picks a case of one switch, then its arguments. Each case makes one call as the header allows it, or a few in a row, makes the same change to the model, and compares every answer, error and pointer the call gives. After every operation the target calls the structure's checker, `ld_WHAT_check`, and compares the whole structure with the model; the sort, which has no checker, is checked for the same elements, in order, within its bound. A new operation is one more case, and one more block of seeds. A misuse that the header answers with a trap is not driven, as the target cannot survive it: the comment at the target's top names each one left out. `tests/fuzz/heap.h` wraps lightc's heap, through `-Wl,--wrap` on the target's `hosted_target` line, so that a model counts the heap calls each function's Promises allow and has an allocation refused when it says, for the `LC_ERR_NOMEM` paths.
+
 ```sh
 ./configure hosted && ninja
 sh ci/fuzz.sh fuzz NAME 600 build/fuzz-run/NAME        # fuzz it for ten minutes
@@ -105,12 +107,35 @@ When lightc is the submodule, `configure` configures it in the same mode, with t
 
 ### The nightly fuzzing
 
-Each night `.github/workflows/fuzz.yml` fuzzes every target of the hosted lane for an hour on x86_64, one job a target, taking the targets from the `hosted_target` lines of the commit it fuzzes. A job fails when an input, of the committed corpus or one the fuzzing made, crashes, trips ASan or UBSan, or makes the target report a difference from its oracle, and its annotation names the target and the failure's first line. Each job leaves an artifact, `fuzz-NAME`, for 30 days: `fuzz-run/NAME/crashes/` holds the inputs that failed, which `build/fuzz/NAME FILE` runs again here, `fuzz-run/NAME/fuzz.log` and `merge.log` the logs, `fuzz/NAME.check.log` the run over the corpus, and `fuzz-run/NAME/merged/` the corpus with what the night found, minimized. The workflow commits nothing: to keep a night's inputs, fold the corpus of a run that passed into the committed one, and commit what the merge leaves. When other targets share the corpus, as `weak_hashmap` shares `model_hashmap`'s, the merge keeps what each of them reaches. A failure's input joins a corpus only once its defect is fixed.
+Each night `.github/workflows/fuzz.yml` fuzzes every target of the hosted lane for an hour on x86_64, one job a target, taking the targets from the `hosted_target` lines of the commit it fuzzes. A job fails when an input, of the committed corpus or one the fuzzing made, crashes, trips ASan or UBSan, or makes the target report a difference from its oracle, and also when the fuzzing leaves any input in its `crashes/`, as one that ran 10 s or more. A job that passed leaves the corpus with what the night found, minimized, as the artifact `fuzz-NAME`, for 30 days. The workflow commits nothing: to keep a night's inputs, fold that corpus into the committed one, and commit what the merge leaves. When other targets share the corpus, as `weak_hashmap` shares `model_hashmap`'s, the merge keeps what each of them reaches. A failure's input joins a corpus only once its defect is fixed.
 
 ```sh
 ./configure hosted && ninja
-sh ci/fuzz.sh merge NAME DIR/fuzz-run/NAME/merged   # DIR: where the artifact was unpacked
+gh run download RUN -n fuzz-NAME -D DIR   # RUN: the run's id, from gh run list -w fuzz.yml
+sh ci/fuzz.sh merge NAME DIR
 ninja hosted-fuzz
 ```
+
+A failure stays private until its fix is released: a failing target is a possible security defect, and the repository is public, with its runs' logs, annotations and artifacts. So a failing job says only that its target failed. Its log shows nothing of what `ci/fuzz.sh`, libFuzzer or the sanitizers printed, and its one annotation names the target and says where the details are. The details, each input that failed, `fuzz.log`, `merge.log`, the run over the corpus, what `ci/fuzz.sh` printed and the night's corpus, go only into the artifact `fuzz-NAME.tar.gpg`, for 30 days: one tar, encrypted on the runner to the OpenPGP public key in the repository variable `FUZZ_KEY`, which only the holder of its secret key can read. Without that variable, or with a key gpg cannot encrypt to, a failing job uploads nothing of its failure, and its annotation says why: the details are lost, not exposed. A failure over the committed corpus comes back when the workflow is run again by hand once the key is set; one the fuzzing found may not. So each job that passes warns while the key is missing or unusable.
+
+To set the key, make a key pair for it, as below, or use an encryption key you have. The runner's gpg is Ubuntu 24.04's, 2.4, so the key must be one gpg 2.4 can use: an ed25519 key with a cv25519 subkey, as below, or RSA, but not a post-quantum key of gpg 2.5. Put the public key, ASCII-armored, in `FUZZ_KEY` (Settings, Secrets and variables, Actions, Variables, New repository variable). A public key is no secret, and a variable, unlike a secret, is not given to the workflows of forks. Never put the secret key there: a job that finds a private key block refuses it, and that key is then to be replaced.
+
+```sh
+gpg --quick-gen-key 'lightdata nightly fuzzing' ed25519 cert never   # asks for a passphrase, and prints the key's fingerprint, FPR
+gpg --quick-add-key FPR cv25519 encr never                             # the subkey the runner encrypts to
+gpg --armor --export FPR                                               # the value of FUZZ_KEY
+```
+
+To read a failure, download its artifact, decrypt it and unpack it in a directory outside the tree, then run an input that failed again in a hosted build of the commit fuzzed, which the run's notice "Commit fuzzed" names:
+
+```sh
+gh run download RUN -n fuzz-NAME.tar.gpg -D DIR
+gpg --decrypt DIR/fuzz-NAME.tar.gpg | tar -x -C DIR
+build/fuzz/NAME DIR/fuzz-run/NAME/crashes/FILE
+```
+
+The file names no recipient, and the log no fingerprint, so that nothing public says whose key it is: gpg tries each of your secret keys until one opens it.
+
+The tar holds `fuzz-run/NAME/crashes/`, the inputs that failed, `fuzz-run/NAME/fuzz.log` and `merge.log`, the logs, `fuzz/NAME.check.log`, the run over the corpus, `fuzz-run/NAME.check.out` and `fuzz-run/NAME.fuzz.out`, what `ci/fuzz.sh` printed, and `fuzz-run/NAME/merged/`, the night's corpus. Keep them, and anything that describes the defect, out of the repository and every public place until its fix is released; then the fix's regress program describes it as [Fixing a defect](#fixing-a-defect) says.
 
 GitHub runs a schedule only from the default branch, so the copy of the workflow on `main` runs each night, and its first job picks the commit: the newest branch named for a version and `-pre`, as `v0.0.1-pre`, that has `tests/fuzz/`. To fuzz another branch, a tag or a commit each night, set the repository variable `FUZZ_REF` to it (Settings, Secrets and variables, Actions, Variables), and delete it to go back. To fuzz one once, run the workflow by hand with its `ref` input, and its `seconds` and `targets` inputs for how long and which. A push to `main` or a `-pre` branch that changes `tests/fuzz/`, `ci/fuzz.sh` or the workflow fuzzes the pushed commit for ten minutes a target. The comment at the top of the workflow says the rest.

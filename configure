@@ -442,10 +442,15 @@ build \$builddir/tsan/$1: tsan_link \$builddir/tsan/obj/$1.o \$builddir/tsan/lib
     # forbids and for an invariant its checker finds broken, whose source,
     # lightc's src/assert.c, needs lightc's signal code: so a target that
     # links the map defines lc_panic_at itself, as a failure, as
-    # tests/fuzz/model_hashmap.c does. src/version.c defines lightdata's
-    # ABI tag, which each object compiled with its headers refers to.
+    # tests/fuzz/model_hashmap.c does. The array, the list and the ring
+    # buffer are in the same source, so a target of theirs defines it too;
+    # they copy with lightc's lc_bytes_copy and lc_bytes_move, and the
+    # array and the ring allocate. The sort calls nothing. src/version.c
+    # defines lightdata's ABI tag, which each object compiled with its
+    # headers refers to.
     hosted_source containers
     hosted_source siphash
+    hosted_source sort
     hosted_source wipe
     hosted_source version
     hosted_lightc_source src/random.c
@@ -457,9 +462,18 @@ build \$builddir/tsan/$1: tsan_link \$builddir/tsan/obj/$1.o \$builddir/tsan/lib
     # model_hashmap again, over its corpus, with the map's hash wrapped by
     # one that piles keys up or lays them out along a run, so the map
     # passes its probe bound or its shift bound and rekeys; and
-    # ld_hashmap_destroy wrapped, to count the rekeys.
+    # ld_hashmap_destroy wrapped, to count the rekeys. model_array and
+    # model_ringbuf have lightc's heap wrapped, by tests/fuzz/heap.h, so
+    # that it counts each call and refuses the ones the model says;
+    # model_sort's bound takes log2, of libm.
+    heap_wrap="-Wl,--wrap=lc_heap_allocate -Wl,--wrap=lc_heap_allocate_zeroed"
+    heap_wrap="$heap_wrap -Wl,--wrap=lc_heap_reallocate -Wl,--wrap=lc_heap_free"
     hosted_target model_hashmap
     hosted_target weak_hashmap -Wl,--wrap=ld_siphash13 -Wl,--wrap=ld_hashmap_destroy
+    hosted_target model_array $heap_wrap
+    hosted_target model_list
+    hosted_target model_ringbuf $heap_wrap
+    hosted_target model_sort -lm
     hosted_target diff_siphash
 
     # The threaded tests, one line each. tests/tsan/<name>.c says what each
