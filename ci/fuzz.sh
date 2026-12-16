@@ -32,8 +32,11 @@
 #
 #   sh ci/fuzz.sh merge NAME [DIR...]
 #       Make the corpus of NAME again: its seeds, its corpus and the inputs
-#       of each DIR, such as the merged corpus of an earlier run, minimized
-#       with -merge=1 into tests/fuzz/corpus/WHAT/.
+#       of each DIR, such as the merged corpus of a nightly run, minimized
+#       with -merge=1 into tests/fuzz/corpus/WHAT/. When other targets
+#       share the corpus, as weak_hashmap shares model_hashmap's, each of
+#       them then adds what it needs that the inputs kept so far lack, so
+#       that the corpus keeps what every one of them reaches.
 #
 # A failure's first line is the first line of the log that is a target's
 # "FUZZ-FAIL: ", a sanitizer's "ERROR: " or UBSan's "runtime error: ". In
@@ -49,6 +52,8 @@
 #   ./configure hosted && ninja
 #   sh ci/fuzz.sh fuzz model_hashmap 600 build/fuzz-run/model_hashmap
 #   sh ci/fuzz.sh merge model_hashmap build/fuzz-run/model_hashmap/merged
+# The nightly workflow, .github/workflows/fuzz.yml, leaves such a merged
+# corpus in each target's artifact, as fuzz-run/NAME/merged/.
 #
 # To add a target, tests/fuzz/NAME.c, NAME being a word, an underscore and
 # what it tests, as model_hashmap, which checks lightdata against a model:
@@ -67,10 +72,11 @@
 #      "hosted_target fuzz_inflate -lz", and a hosted_source line for each
 #      source of lightdata's it needs that the lane does not compile yet.
 #   4. When its oracle is a library the runner lacks, install its package
-#      in the step of .github/workflows/ci.yml that installs the hosted
-#      cells' toolchain, as zlib1g-dev.
-# ninja hosted-test, which CI runs on every push, then runs it with the
-# others.
+#      in the steps that install the toolchain, in the hosted job of
+#      .github/workflows/ci.yml and in .github/workflows/fuzz.yml, as
+#      zlib1g-dev.
+# ninja hosted-fuzz, which CI runs on every push, then runs it over its
+# corpus with the others, and the nightly workflow fuzzes it.
 
 set -u
 CDPATH= cd -- "$(dirname -- "$0")/.." || exit 1
@@ -193,25 +199,42 @@ fuzz() {
     fi
 }
 
+# The targets whose corpus is that of the target $1: $1, then the others
+# in the order of configure, one a line.
+sharing() {
+    echo "$1"
+    for other in $(targets); do
+        if [ "$other" != "$1" ] && [ "${other#*_}" = "${1#*_}" ]; then
+            echo "$other"
+        fi
+    done
+}
+
 merge() {
     [ $# -ge 1 ] || { echo "usage: sh ci/fuzz.sh merge NAME [DIR...]" >&2; return 2; }
     name=$1
     shift
-    bin=build/fuzz/$name
     corpus=$(corpus_of "$name")
-    [ -x "$bin" ] || { echo "$bin is not built: run ./configure hosted and ninja" >&2; return 2; }
+    names=$(sharing "$name")
+    for each in $names; do
+        [ -x "build/fuzz/$each" ] || { echo "build/fuzz/$each is not built: run ./configure hosted and ninja" >&2; return 2; }
+    done
     work=$(mktemp -d "${TMPDIR:-/tmp}/fuzz-merge.XXXXXX") || return 1
     sh tests/fuzz/seeds.sh "$work/seeds"
     mkdir -p "$work/new" "$work/seeds/${name#*_}" "$corpus"
-    if ! "$bin" -merge=1 "$work/new" "$work/seeds/${name#*_}" "$corpus" "$@" > "$work/merge.log" 2>&1; then
-        tail -n 40 "$work/merge.log"
-        echo "The merge failed: an input crashed, or a directory is missing."
-        rm -rf "$work"
-        return 1
-    fi
+    # The first target minimizes into the empty new/; each one after it
+    # adds only the inputs that reach, in it, what new/ does not yet.
+    for each in $names; do
+        if ! "build/fuzz/$each" -merge=1 "$work/new" "$work/seeds/${name#*_}" "$corpus" "$@" > "$work/merge.log" 2>&1; then
+            tail -n 40 "$work/merge.log"
+            echo "The merge with $each failed: an input crashed, or a directory is missing."
+            rm -rf "$work"
+            return 1
+        fi
+    done
     find "$corpus" -type f -exec rm -f {} +
     cp "$work/new"/* "$corpus"/
-    echo "$corpus: $(find "$corpus" -type f | grep -c .) inputs, $(cat "$corpus"/* | wc -c) bytes"
+    echo "$corpus: $(find "$corpus" -type f | grep -c .) inputs, $(cat "$corpus"/* | wc -c) bytes, for $(echo $names)"
     rm -rf "$work"
 }
 

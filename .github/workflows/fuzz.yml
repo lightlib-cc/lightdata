@@ -1,0 +1,279 @@
+name: Nightly fuzzing
+
+# Each night, each fuzz target of the hosted lane for an hour, on x86_64.
+# ./configure hosted builds the targets of tests/fuzz/ with clang against
+# glibc, under ASan, UBSan and libFuzzer, and with LD_PARANOID, so that
+# each call that may change a structure checks it with its checker as it
+# returns. Each target holds lightdata to an oracle, as the comment at its
+# top says. A job fails when an input, of the committed corpus or one the
+# fuzzing makes, crashes, trips ASan or UBSan, or makes its target report
+# a difference from its oracle: its annotation names the target and the
+# failure's first line, and the job's artifact, fuzz-NAME, holds the
+# inputs that failed, the logs, and the corpus grown by the night,
+# minimized, which `sh ci/fuzz.sh merge NAME DIR` folds into the committed
+# one by hand. Nothing here commits or pushes, and the token can only
+# read. ci/fuzz.sh says how a target is fuzzed and added; the jobs take
+# the targets from the hosted_target lines of the tested commit's
+# configure, so a target added there is fuzzed the next night.
+#
+# Only x86_64: the lane's sources, lightdata's and the few of lightc's it
+# compiles, are C with nothing of the arch, and the hosted job of ci.yml
+# runs every corpus on aarch64 too, on each push, so an hour there would
+# find what an hour here does. The threaded tests of tests/tsan/ are not
+# fuzzing, and stay in ci.yml, on both arches.
+#
+# Which commit it fuzzes. GitHub runs a scheduled workflow, and offers
+# workflow_dispatch, only from the default branch, main, and what is worth
+# fuzzing is the code being written, on the development branch, not the
+# newest release. So a copy of this file on main runs each night, and its
+# first job picks the commit, which the other jobs check out and fuzz:
+#
+#   - a push: the pushed commit, when it has tests/fuzz/; a push to main or
+#     a *-pre branch that changes the targets, their corpora, ci/fuzz.sh or
+#     this file runs this. A pushed commit without tests/fuzz/, such as the
+#     commit that lands this copy on main before a release merges, is
+#     fuzzed as a scheduled run is;
+#   - workflow_dispatch: the run's ref input, when it is given;
+#   - otherwise the repository variable FUZZ_REF, when it is set: a branch,
+#     a tag or a commit, such as v0.0.1-pre;
+#   - otherwise the newest branch named for a version and -pre, as
+#     v0.0.1-pre or 0.1.0-pre, which has tests/fuzz/: the release being
+#     made. Newest by the version, a leading v left out, so that 0.1.0-pre
+#     comes after v0.0.1-pre;
+#   - otherwise main, when it has tests/fuzz/.
+#
+# A commit picked that has no tests/fuzz/ fails the run, saying so. The
+# jobs build the picked commit's tree, with its lightc submodule, and run
+# its ci/fuzz.sh, so the steps below use only what every tree with
+# tests/fuzz/ has.
+#
+# A scheduled run fuzzes each target for an hour; a dispatched or pushed
+# one for ten minutes, unless a dispatch's seconds input says otherwise.
+on:
+  schedule:
+    - cron: '29 1 * * *'
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'The branch, tag or commit to fuzz; empty for FUZZ_REF, or the newest X.Y.Z-pre branch with tests/fuzz/'
+        required: false
+        default: ''
+      seconds:
+        description: 'Seconds of fuzzing for each target, from 1 to 4800'
+        required: false
+        default: '600'
+      targets:
+        description: 'The targets to fuzz, separated by spaces; empty for every one'
+        required: false
+        default: ''
+  push:
+    branches: [main, '*-pre']
+    paths:
+      - '.github/workflows/fuzz.yml'
+      - 'ci/fuzz.sh'
+      - 'tests/fuzz/**'
+
+permissions:
+  contents: read
+
+# A newer run of the same event and branch takes the place of one still
+# going, but a push never takes the place of the night's.
+concurrency:
+  group: fuzz-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # The commit to fuzz, as the comment at the top says, from the
+  # repository's whole history and branches, and its targets.
+  pick:
+    name: pick the commit to fuzz
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.pick.outputs.sha }}
+      targets: ${{ steps.targets.outputs.targets }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # A dispatch's seconds: libFuzzer reads a word that is not a number
+      # as 0, no limit, and a job's limit of 100 minutes must hold the
+      # fuzzing with its build and its merge.
+      - name: Check the seconds input
+        env:
+          INPUT_SECONDS: ${{ inputs.seconds }}
+        run: |
+          case "$INPUT_SECONDS" in
+            '') ;;
+            *[!0-9]*|0*)
+              echo "::error title=Bad seconds::The seconds input, $INPUT_SECONDS, is not a whole number from 1 to 4800."
+              exit 1 ;;
+            *)
+              if [ "${#INPUT_SECONDS}" -gt 4 ] || [ "$INPUT_SECONDS" -gt 4800 ]; then
+                echo "::error title=Bad seconds::The seconds input, $INPUT_SECONDS, is more than 4800, which a job's limit of 100 minutes cannot hold."
+                exit 1
+              fi ;;
+          esac
+      - name: Pick the commit
+        id: pick
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_REF: ${{ inputs.ref }}
+          VAR_REF: ${{ vars.FUZZ_REF }}
+        run: |
+          # A commit, a tag or a branch of origin.
+          resolve() {
+            git rev-parse --verify -q "$1^{commit}" || git rev-parse --verify -q "refs/remotes/origin/$1^{commit}"
+          }
+          has_fuzz() {
+            [ "$(git cat-file -t "$1:tests/fuzz" 2>/dev/null)" = tree ]
+          }
+          # The branches of origin named for a version and -pre, as
+          # v0.0.1-pre or 0.1.0-pre, the newest first, by the version with
+          # a leading v left out.
+          pre_branches() {
+            git for-each-ref --format='%(refname:lstrip=3)' 'refs/remotes/origin/*-pre' |
+              grep -E '^v?[0-9]+(\.[0-9]+)*-pre$' |
+              sed 's/^v\{0,1\}\(.*\)$/\1 &/' | sort -r -V -k 1,1 | cut -d ' ' -f 2
+          }
+          ref= why=
+          if [ "$EVENT" = push ]; then
+            if has_fuzz "$GITHUB_SHA"; then
+              ref=$GITHUB_SHA why="the pushed commit"
+            else
+              echo "The pushed commit has no tests/fuzz/: picking as a scheduled run does."
+            fi
+          fi
+          if [ -z "$ref" ] && [ -n "$INPUT_REF" ]; then
+            ref=$INPUT_REF why="the ref input of the run"
+          fi
+          if [ -z "$ref" ] && [ -n "$VAR_REF" ]; then
+            ref=$VAR_REF why="the repository variable FUZZ_REF"
+          fi
+          if [ -z "$ref" ]; then
+            for branch in $(pre_branches); do
+              if has_fuzz "refs/remotes/origin/$branch"; then
+                ref=$branch why="the newest X.Y.Z-pre branch with tests/fuzz/"
+                break
+              fi
+            done
+          fi
+          if [ -z "$ref" ] && has_fuzz refs/remotes/origin/main; then
+            ref=main why="main, as no X.Y.Z-pre branch has tests/fuzz/"
+          fi
+          if [ -z "$ref" ]; then
+            echo "::error title=No commit to fuzz::No X.Y.Z-pre branch and not main has tests/fuzz/, and neither the ref input nor FUZZ_REF is set."
+            exit 1
+          fi
+          if ! sha=$(resolve "$ref"); then
+            echo "::error title=No commit to fuzz::$ref ($why) is no commit, tag or branch of this repository."
+            exit 1
+          fi
+          if ! has_fuzz "$sha"; then
+            echo "::error title=No fuzz targets::$ref ($why), commit $sha, has no tests/fuzz/."
+            exit 1
+          fi
+          echo "Fuzzing $ref ($why): $(git log -1 --format='%H %s' "$sha")"
+          echo "::notice title=Commit fuzzed::$ref ($why), $sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      # The targets of the picked commit, from its configure, as a JSON
+      # list for the matrix, or those of the targets input.
+      - name: List the targets
+        id: targets
+        env:
+          SHA: ${{ steps.pick.outputs.sha }}
+          INPUT_TARGETS: ${{ inputs.targets }}
+        run: |
+          git checkout -q "$SHA"
+          all=$(sh ci/fuzz.sh targets)
+          chosen=$all
+          if [ -n "$INPUT_TARGETS" ]; then
+            chosen=
+            for target in $INPUT_TARGETS; do
+              if ! printf '%s\n' "$all" | grep -qx -- "$target"; then
+                echo "::error title=No such target::$target is no target of $SHA, whose targets are: $(echo $all)"
+                exit 1
+              fi
+              chosen="$chosen $target"
+            done
+          fi
+          if [ -z "$(echo $chosen)" ]; then
+            echo "::error title=No fuzz targets::configure of $SHA has no hosted_target line."
+            exit 1
+          fi
+          json=$(printf '"%s",' $chosen | sed 's/,$//')
+          echo "Targets: $(echo $chosen)"
+          echo "targets=[$json]" >> "$GITHUB_OUTPUT"
+
+  # Each target, one worker each, from its committed corpus and its seeds.
+  # The limit leaves room for the build, the merge of a grown corpus, and a
+  # runner half as fast.
+  fuzz:
+    name: fuzz ${{ matrix.target }}
+    needs: pick
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.pick.outputs.targets) }}
+    env:
+      CC: clang
+      TARGET: ${{ matrix.target }}
+      FUZZ_SECONDS: ${{ inputs.seconds || (github.event_name == 'schedule' && '3600' || '600') }}
+      OUT: build/fuzz-run/${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.pick.outputs.sha }}
+          submodules: true
+          persist-credentials: false
+      # As ci.yml's hosted job: clang, and compiler-rt's runtimes, which
+      # hold libFuzzer and the sanitizers. apt asks a mirror that doesn't
+      # answer for 30 s three times, unless told otherwise.
+      - name: Install the toolchain
+        run: |
+          echo 'Acquire::Retries "3"; Acquire::http::Timeout "30"; Acquire::https::Timeout "30";' |
+            sudo tee /etc/apt/apt.conf.d/80-lightdata-ci > /dev/null
+          sudo apt-get update
+          sudo apt-get install -y ninja-build clang libclang-rt-18-dev
+      # As ci.yml's hosted job: AddressSanitizer's runtime has trouble when
+      # the kernel places mappings with more than 28 random bits. This
+      # prints how many there are, then lowers them. The runners let only
+      # root read the setting.
+      - name: Fewer random bits for the sanitizers
+        run: |
+          sudo sysctl vm.mmap_rnd_bits
+          sudo sysctl -w vm.mmap_rnd_bits=28
+      - name: Describe the runner
+        run: |
+          uname -a
+          clang --version | head -n 1
+          echo "online CPUs: $(nproc)"
+          git log -1 --format='Fuzzing %H %s'
+      # The target alone: configure prints the compiler and its flags.
+      - name: Build
+        run: |
+          ./configure hosted
+          ninja "build/fuzz/$TARGET"
+      # A failure here is of an input that passed when it was committed.
+      - name: Run the target over its corpus
+        run: sh ci/fuzz.sh check "build/fuzz/$TARGET"
+      - name: Fuzz
+        run: sh ci/fuzz.sh fuzz "$TARGET" "$FUZZ_SECONDS" "$OUT"
+      # The artifact's root is build/, the paths' common directory: it
+      # holds fuzz-run/NAME/ and fuzz/NAME.check.log.
+      - name: Upload the inputs that failed, the grown corpus and the logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: |
+            ${{ env.OUT }}/crashes/
+            ${{ env.OUT }}/merged/
+            ${{ env.OUT }}/fuzz.log
+            ${{ env.OUT }}/merge.log
+            build/fuzz/${{ matrix.target }}.check.log
+          if-no-files-found: warn
+          retention-days: 30

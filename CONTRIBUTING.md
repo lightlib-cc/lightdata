@@ -50,7 +50,7 @@ A target is `tests/fuzz/NAME.c`, NAME being a word, an underscore and what it te
 1. Write `tests/fuzz/NAME.c`: `LLVMFuzzerTestOneInput`, which reads its input with lightc's `tests/fuzz/fuzz.h`, runs lightdata, compares it with its oracle and calls `fuzz_fail` on a difference. A comment at its top says what it compares and lists each difference it allows, deliberate or a known defect by its id, each marked in the code with its name. It includes the headers it tests, and never `<lightc/syscall.h>`, whose names clash with glibc's.
 2. Make its corpus, `tests/fuzz/corpus/WHAT/`, WHAT being NAME after its first underscore, as `hashmap`: a block of seeds in `tests/fuzz/seeds.sh`, or a few files of the format. Then fuzz it and merge, as below, and commit what the merge leaves.
 3. Add `hosted_target NAME` beside the `hosted_target` lines of `configure`, with the link flags of any library it compares with, such as `-lz` after the name of a target that compares with zlib; a `hosted_source` line for each source of lightdata's it needs that the lane does not compile yet; and a `hosted_lightc_source` line for each source of lightc's that those call.
-4. When its oracle is a library that CI's runner lacks, install its package in the step of `.github/workflows/ci.yml` that installs the hosted cells' toolchain.
+4. When its oracle is a library that CI's runner lacks, install its package in the step of `.github/workflows/ci.yml` that installs the hosted cells' toolchain, and in the one of `.github/workflows/fuzz.yml`.
 
 ```sh
 ./configure hosted && ninja
@@ -102,3 +102,15 @@ When lightc is the submodule, `configure` configures it in the same mode, with t
 ### The paranoid build
 
 `LD_PARANOID` asks the library to check each structure as each call that may change it returns: a build gets it from `CFLAGS`, in any freestanding mode, and `configure` prints `with LD_PARANOID` when it sees it there. The hosted lane builds the library and its fuzz targets with it always. CI's `paranoid` cell builds the ubsan mode with `CFLAGS="-Werror -DLD_PARANOID"` on x86_64 and runs `ninja test` and `ninja regress` in it. A check walks the whole structure, so a test or a regress program that makes many changes to a large structure is slow there; such a program may make fewer under `#ifdef LD_PARANOID`, at the same load and with the same assertion, and its comment must say so, as the probe tests of `tests/test_containers.c` and `DS-hashmap-copy-quadratic` do. A test that sees the paranoid check itself, as the wiring tests of `tests/test_check.c` do, says what each build does.
+
+### The nightly fuzzing
+
+Each night `.github/workflows/fuzz.yml` fuzzes every target of the hosted lane for an hour on x86_64, one job a target, taking the targets from the `hosted_target` lines of the commit it fuzzes. A job fails when an input, of the committed corpus or one the fuzzing made, crashes, trips ASan or UBSan, or makes the target report a difference from its oracle, and its annotation names the target and the failure's first line. Each job leaves an artifact, `fuzz-NAME`, for 30 days: `fuzz-run/NAME/crashes/` holds the inputs that failed, which `build/fuzz/NAME FILE` runs again here, `fuzz-run/NAME/fuzz.log` and `merge.log` the logs, `fuzz/NAME.check.log` the run over the corpus, and `fuzz-run/NAME/merged/` the corpus with what the night found, minimized. The workflow commits nothing: to keep a night's inputs, fold the corpus of a run that passed into the committed one, and commit what the merge leaves. When other targets share the corpus, as `weak_hashmap` shares `model_hashmap`'s, the merge keeps what each of them reaches. A failure's input joins a corpus only once its defect is fixed.
+
+```sh
+./configure hosted && ninja
+sh ci/fuzz.sh merge NAME DIR/fuzz-run/NAME/merged   # DIR: where the artifact was unpacked
+ninja hosted-fuzz
+```
+
+GitHub runs a schedule only from the default branch, so the copy of the workflow on `main` runs each night, and its first job picks the commit: the newest branch named for a version and `-pre`, as `v0.0.1-pre`, that has `tests/fuzz/`. To fuzz another branch, a tag or a commit each night, set the repository variable `FUZZ_REF` to it (Settings, Secrets and variables, Actions, Variables), and delete it to go back. To fuzz one once, run the workflow by hand with its `ref` input, and its `seconds` and `targets` inputs for how long and which. A push to `main` or a `-pre` branch that changes `tests/fuzz/`, `ci/fuzz.sh` or the workflow fuzzes the pushed commit for ten minutes a target. The comment at the top of the workflow says the rest.
