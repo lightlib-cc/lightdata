@@ -11,9 +11,10 @@
  *                   must succeed, allocate nothing, free nothing, and
  *                   leave the table, the count and the generation as they
  *                   were (overwrite)
- *   GET, CONTAINS   ld_hashmap_get, ld_hashmap_find and
- *                   ld_hashmap_contains: the model's value, with true; or
- *                   NULL, false and false for a key it lacks
+ *   FIND, CONTAINS  ld_hashmap_find and ld_hashmap_contains: for a key
+ *                   the model holds, find true and the model's value,
+ *                   NULL or not, and contains true; for a key it lacks,
+ *                   find false and NULL, and contains false
  *   REMOVE          ld_hashmap_remove: true and the value removed, or
  *                   false and NULL; for a key of odd length, with no
  *                   pointer for the value
@@ -21,8 +22,8 @@
  *                   many entries as the input says, or none: each key it
  *                   is given is in the model with its value, and is given
  *                   once, and a whole pass gives every key; inside the
- *                   pass, ld_hashmap_get and ld_hashmap_find of the key
- *                   give its value
+ *                   pass, ld_hashmap_find of the key gives true and its
+ *                   value, and ld_hashmap_contains true
  *   ITERATE_REMOVE  ld_hashmap_iterate whose function removes the key it
  *                   is given when the input says so, with
  *                   ld_hashmap_remove, which must give true and its value,
@@ -162,7 +163,7 @@ static void count_free(const volatile void *ptr) {
 }
 
 enum kind {
-    MAP_SET, MAP_GET, MAP_CONTAINS, MAP_REMOVE, MAP_ITERATE,
+    MAP_SET, MAP_FIND, MAP_CONTAINS, MAP_REMOVE, MAP_ITERATE,
     MAP_ITERATE_REMOVE, MAP_FILL, MAP_DESTROY, MAP_REMOVE_IF, MAP_CLEAR,
     MAP_KINDS
 };
@@ -310,8 +311,8 @@ static void check_contents(const ld_hashmap *map, const char *after) {
     for (int i = 0; i < model_top; i++) {
         if (!model[i].live) continue;
         void *value = (void *)1;
-        if (!ld_hashmap_contains(map, model[i].key) || ld_hashmap_get(map, model[i].key) != model[i].value ||
-            !ld_hashmap_find(map, model[i].key, &value) || value != model[i].value)
+        if (!ld_hashmap_contains(map, model[i].key) || !ld_hashmap_find(map, model[i].key, &value) ||
+            value != model[i].value)
             fuzz_fail(TARGET, "after %s: key \"%s\" is not found with its value", after, model[i].key);
     }
 }
@@ -400,8 +401,7 @@ static model_entry *given(pass *p, const char *what, const char *key, void *valu
     if (e->value != value)
         fuzz_fail(TARGET, "%s gave key \"%s\" with value %p, not %p", what, key, value, e->value);
     void *found = (void *)1;
-    if (ld_hashmap_get(p->map, key) != value || !ld_hashmap_contains(p->map, key) ||
-        !ld_hashmap_find(p->map, key, &found) || found != value)
+    if (!ld_hashmap_contains(p->map, key) || !ld_hashmap_find(p->map, key, &found) || found != value)
         fuzz_fail(TARGET, "inside %s, key \"%s\" is not found with its value", what, key);
     e->visits++;
     p->given++;
@@ -584,7 +584,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     ld_hashmap map = ld_hashmap_create_keyed(first_key);
     int fills = 0;
     static const char *const names[MAP_KINDS] = {
-        "SET", "GET", "CONTAINS", "REMOVE", "ITERATE", "ITERATE_REMOVE", "FILL", "DESTROY",
+        "SET", "FIND", "CONTAINS", "REMOVE", "ITERATE", "ITERATE_REMOVE", "FILL", "DESTROY",
         "REMOVE_IF", "CLEAR",
     };
 
@@ -599,12 +599,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             free(key);
             break;
         }
-        case MAP_GET: {
+        case MAP_FIND: {
             char *key = take_key(&in);
             model_entry *e = model_find(key);
-            void *got = ld_hashmap_get(&map, key);
-            if (got != (e ? e->value : NULL))
-                fuzz_fail(TARGET, "ld_hashmap_get of \"%s\" gave %p, not %p", key, got, e ? e->value : NULL);
             void *found = (void *)1;
             bool held = ld_hashmap_find(&map, key, &found);
             if (held != (e != NULL) || found != (e ? e->value : NULL))

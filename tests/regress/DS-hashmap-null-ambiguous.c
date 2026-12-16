@@ -3,15 +3,19 @@
  * map holds with a NULL value from a key the map does not hold, both when
  * it looks the key up and when it removes it.
  *
- * A value may be NULL, and ld_hashmap_get and ld_hashmap_remove gave NULL
- * for a key the map did not hold too: a lookup could not say which of the
- * two it found, nor a removal whether it removed anything, without a
- * second lookup by ld_hashmap_contains. ld_hashmap_find(map, key, &value)
- * now says whether the map holds key, and gives its value apart from that.
- * ld_hashmap_remove(map, key, &value) says whether it removed key, and
- * gives the value it held the same way; value may be NULL, when the
- * caller wants none. ld_hashmap_get stays, for maps whose values are never
- * NULL, and its comment says that NULL is its answer for both.
+ * A value may be NULL, and the map's lookup, get, and ld_hashmap_remove
+ * gave NULL for a key the map did not hold too: a lookup could not say
+ * which of the two it found, nor a removal whether it removed anything,
+ * without a second lookup by ld_hashmap_contains. ld_hashmap_find(map,
+ * key, &value) now says whether the map holds key, and gives its value
+ * apart from that. ld_hashmap_remove(map, key, &value) says whether it
+ * removed key, and gives the value it held the same way; value may be
+ * NULL, when the caller wants none. get, whose NULL answered both, was
+ * dropped before the first release for that reason, so that no lookup of
+ * the map gives a value without saying whether the map holds the key: a
+ * program reads a value with ld_hashmap_find, and asks whether the map
+ * holds a key with ld_hashmap_contains, which this program checks agrees
+ * with find.
  *
  * The program builds against a tree with no ld_hashmap_find, and with the
  * remove that returned the value. It declares find weak, so that the link
@@ -50,7 +54,8 @@ static bool make_map(ld_hashmap *map) {
 }
 
 /* find says true, with NULL, for "null", and false, with NULL, for a key
- * the map does not hold, in a map with a table and in one with none. */
+ * the map does not hold, in a map with a table and in one with none; and
+ * contains says what find says of each. */
 static void test_find_tells_a_null_value_from_a_missing_key(void) {
     find_fn *find = find_that_tells();
     TEST_REQUIRE(find != NULL);
@@ -60,16 +65,20 @@ static void test_find_tells_a_null_value_from_a_missing_key(void) {
     void *value = (void *)7;
     TEST_ASSERT(find(&map, "null", &value));
     TEST_ASSERT_NULL(value);
+    TEST_ASSERT(ld_hashmap_contains(&map, "null"));
     TEST_ASSERT(find(&map, "one", &value));
     TEST_ASSERT_EQ((uintptr_t)value, (uintptr_t)1);
+    TEST_ASSERT(ld_hashmap_contains(&map, "one"));
     value = (void *)7;
     TEST_ASSERT(!find(&map, "missing", &value));
     TEST_ASSERT_NULL(value);
+    TEST_ASSERT(!ld_hashmap_contains(&map, "missing"));
     ld_hashmap_destroy(&map);
 
     value = (void *)7;
     TEST_ASSERT(!find(&map, "null", &value));
     TEST_ASSERT_NULL(value);
+    TEST_ASSERT(!ld_hashmap_contains(&map, "null"));
 }
 
 /* remove says true, with NULL, when it removes "null", and false, with

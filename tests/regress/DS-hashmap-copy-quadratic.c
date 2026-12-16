@@ -169,9 +169,13 @@ static void test_a_copy_by_iteration_costs_what_random_order_does(void) {
     }
     TEST_ASSERT(copied <= 2 * random_order);
 
-    /* The copy holds each key with its value. */
+    /* The copy holds each key with its value, as the first map does. */
     size_t right = 0;
-    for (uintptr_t i = 0; i < KEYS; i++) right += ld_hashmap_get(&second, keys[i]) == ld_hashmap_get(&first, keys[i]);
+    for (uintptr_t i = 0; i < KEYS; i++) {
+        void *in_first = NULL, *in_second = NULL;
+        right += ld_hashmap_find(&first, keys[i], &in_first) && ld_hashmap_find(&second, keys[i], &in_second) &&
+                 in_first == (void *)(i + 1) && in_second == in_first;
+    }
     TEST_ASSERT_EQ(right, (size_t)KEYS);
 
     ld_hashmap_destroy(&second);

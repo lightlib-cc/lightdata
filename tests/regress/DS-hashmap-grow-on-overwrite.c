@@ -116,12 +116,15 @@ static size_t overwrite_all(ld_hashmap *map, uint32_t count, uint32_t shift) {
     return failed;
 }
 
-/* The keys of map, of the count, that do not hold the value n + 1 + shift. */
+/* The keys of map, of the count, that ld_hashmap_find does not find with
+ * the value n + 1 + shift. */
 static size_t wrong_values(const ld_hashmap *map, uint32_t count, uint32_t shift) {
     char key[KEY_SIZE];
     size_t wrong = 0;
-    for (uint32_t n = 0; n < count; n++)
-        wrong += ld_hashmap_get(map, numbered_key(key, n)) != (void *)(uintptr_t)(n + 1 + shift);
+    for (uint32_t n = 0; n < count; n++) {
+        void *value = NULL;
+        wrong += !ld_hashmap_find(map, numbered_key(key, n), &value) || value != (void *)(uintptr_t)(n + 1 + shift);
+    }
     return wrong;
 }
 

@@ -944,11 +944,6 @@ lc_result ld_hashmap_set(ld_hashmap *map, const char *key, void *value) {
     return lc_ok(0);
 }
 
-void *ld_hashmap_get(const ld_hashmap *map, const char *key) {
-    size_t slot = hashmap_slot_of(map, key);
-    return slot == SIZE_MAX ? NULL : map->entries[slot].value;
-}
-
 bool ld_hashmap_find(const ld_hashmap *map, const char *key, void **value) {
     size_t slot = hashmap_slot_of(map, key);
     *value = slot == SIZE_MAX ? NULL : map->entries[slot].value;

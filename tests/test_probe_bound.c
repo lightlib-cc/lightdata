@@ -740,7 +740,7 @@ static void test_a_run_of_known_keys_makes_the_map_rekey(void) {
     TEST_ASSERT(table_stretch(&map) <= LD_HASHMAP_SHIFT_BOUND / 2);
     TEST_ASSERT_EQ(map.longest, table_longest(&map));
     TEST_ASSERT_EQ(keys_not_found(&map, "h", RUN), (size_t)0);
-    TEST_ASSERT(ld_hashmap_get(&map, "x000000") == (void *)1);
+    TEST_ASSERT_EQ(keys_not_found(&map, "x", 1), (size_t)0);
     ld_hashmap_check(&map);
     ld_hashmap_destroy(&map);
 }

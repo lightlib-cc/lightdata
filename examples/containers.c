@@ -163,19 +163,18 @@ static void test_hashmap(void) {
     ld_hashmap map = ld_hashmap_create();
     say_pass_fail(ld_hashmap_count(&map) == 0);
 
-    /* set and get */
-    lc_print_string(STDOUT, S("hashmap_set_get"));
+    /* set and find */
+    lc_print_string(STDOUT, S("hashmap_set_find"));
     int32_t v1 = 100;
     (void)ld_hashmap_set(&map, "alpha", &v1);
-    int32_t *got = ld_hashmap_get(&map, "alpha");
-    say_pass_fail(got != NULL && *got == 100 && ld_hashmap_count(&map) == 1);
+    void *got = NULL;
+    say_pass_fail(ld_hashmap_find(&map, "alpha", &got) && got == &v1 && ld_hashmap_count(&map) == 1);
 
     /* overwrite */
     lc_print_string(STDOUT, S("hashmap_overwrite"));
     int32_t v2 = 200;
     (void)ld_hashmap_set(&map, "alpha", &v2);
-    got = ld_hashmap_get(&map, "alpha");
-    say_pass_fail(got != NULL && *got == 200 && ld_hashmap_count(&map) == 1);
+    say_pass_fail(ld_hashmap_find(&map, "alpha", &got) && got == &v2 && ld_hashmap_count(&map) == 1);
 
     /* multiple keys */
     lc_print_string(STDOUT, S("hashmap_multiple_keys"));
@@ -183,10 +182,11 @@ static void test_hashmap(void) {
     (void)ld_hashmap_set(&map, "beta", &v3);
     (void)ld_hashmap_set(&map, "gamma", &v4);
     (void)ld_hashmap_set(&map, "delta", &v5);
+    void *beta = NULL, *gamma = NULL, *delta = NULL;
     say_pass_fail(ld_hashmap_count(&map) == 4 &&
-                  *(int32_t *)ld_hashmap_get(&map, "beta") == 300 &&
-                  *(int32_t *)ld_hashmap_get(&map, "gamma") == 400 &&
-                  *(int32_t *)ld_hashmap_get(&map, "delta") == 500);
+                  ld_hashmap_find(&map, "beta", &beta) && beta == &v3 &&
+                  ld_hashmap_find(&map, "gamma", &gamma) && gamma == &v4 &&
+                  ld_hashmap_find(&map, "delta", &delta) && delta == &v5);
 
     /* contains */
     lc_print_string(STDOUT, S("hashmap_contains"));
@@ -194,9 +194,10 @@ static void test_hashmap(void) {
                   ld_hashmap_contains(&map, "beta") &&
                   !ld_hashmap_contains(&map, "nonexistent"));
 
-    /* get nonexistent */
-    lc_print_string(STDOUT, S("hashmap_get_nonexistent"));
-    say_pass_fail(ld_hashmap_get(&map, "nonexistent") == NULL);
+    /* find nonexistent: false, and NULL for the value */
+    lc_print_string(STDOUT, S("hashmap_find_nonexistent"));
+    got = &v1;
+    say_pass_fail(!ld_hashmap_find(&map, "nonexistent", &got) && got == NULL);
 
     /* remove */
     lc_print_string(STDOUT, S("hashmap_remove"));
@@ -245,8 +246,8 @@ static void test_hashmap(void) {
     lc_print_string(STDOUT, S("hashmap_verify_all"));
     ok = true;
     for (int32_t i = 0; i < 200; i++) {
-        int32_t *val = ld_hashmap_get(&map, keys[i]);
-        if (val == NULL || *val != i * 7) { ok = false; break; }
+        void *val = NULL;
+        if (!ld_hashmap_find(&map, keys[i], &val) || val != &values[i]) { ok = false; break; }
     }
     say_pass_fail(ok);
 
@@ -262,11 +263,12 @@ static void test_hashmap(void) {
     lc_print_string(STDOUT, S("hashmap_verify_remaining"));
     ok = true;
     for (int32_t i = 0; i < 200; i++) {
-        int32_t *val = ld_hashmap_get(&map, keys[i]);
+        void *val = NULL;
+        bool held = ld_hashmap_find(&map, keys[i], &val);
         if (i % 2 == 0) {
-            if (val != NULL) { ok = false; break; }
+            if (held || val != NULL) { ok = false; break; }
         } else {
-            if (val == NULL || *val != i * 7) { ok = false; break; }
+            if (!held || val != &values[i]) { ok = false; break; }
         }
     }
     say_pass_fail(ok);
@@ -277,9 +279,9 @@ static void test_hashmap(void) {
     map = ld_hashmap_create();
     (void)ld_hashmap_set(&map, "name", (void *)"lightc");
     (void)ld_hashmap_set(&map, "lang", (void *)"c23");
-    char *name = ld_hashmap_get(&map, "name");
-    char *lang = ld_hashmap_get(&map, "lang");
-    say_pass_fail(lc_string_equal(name, 6, "lightc", 6) &&
+    void *name = NULL, *lang = NULL;
+    say_pass_fail(ld_hashmap_find(&map, "name", &name) && ld_hashmap_find(&map, "lang", &lang) &&
+                  lc_string_equal(name, 6, "lightc", 6) &&
                   lc_string_equal(lang, 3, "c23", 3));
 
     ld_hashmap_destroy(&map);

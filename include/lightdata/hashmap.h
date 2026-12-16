@@ -12,16 +12,18 @@
  *   ld_hashmap map = ld_hashmap_create();
  *   if (lc_is_err(ld_hashmap_set(&map, "name", "lightc"))) { ... }
  *                                       // LC_ERR_NOMEM, or getrandom's
- *   void *val = ld_hashmap_get(&map, "name");  // → "lightc"
- *   if (ld_hashmap_find(&map, "name", &val)) { ... }  // a NULL value too
+ *   void *val;
+ *   if (ld_hashmap_find(&map, "name", &val)) { ... }  // val → "lightc"
  *   ld_hashmap_destroy(&map);
  *
  * A key the map holds keeps its entry: ld_hashmap_set of it replaces the
  * value in place, so it copies nothing, allocates nothing, grows nothing
  * and cannot fail. Only a key the map does not hold is copied, and only it
  * may grow the table. A value may be NULL: ld_hashmap_find and
- * ld_hashmap_remove say whether the map held the key, apart from the
- * value, where ld_hashmap_get gives NULL for both.
+ * ld_hashmap_remove say whether the map held the key apart from the
+ * value, so a key held with a NULL value is never taken for one the map
+ * does not hold; ld_hashmap_contains says whether it holds a key, without
+ * its value.
  *
  * Hostile input. Each map hashes its keys with SipHash-1-3 under a 16-byte
  * key of its own: one from the kernel's random pool, which a map of
@@ -39,9 +41,9 @@
  * caller's key, which it never replaces. For a table of c slots, and a
  * key of L bytes:
  *
- *   get, find, contains,   O(L), to hash the key, and the slots of its
- *   and set of a key the   probe. A probe compares a slot's 64-bit hash
- *   map holds              and length with the key's before it compares
+ *   find, contains, and    O(L), to hash the key, and the slots of its
+ *   set of a key the map   probe. A probe compares a slot's 64-bit hash
+ *   holds                  and length with the key's before it compares
  *                          any of its bytes.
  *   set of a new key       That, O(L) to copy the key, and a walk of the
  *                          slots from its own to the next empty one,
@@ -130,10 +132,9 @@
  * Passes. ld_hashmap_iterate, ld_hashmap_remove_if and ld_hashmap_clear
  * each call a function of the caller's for the map's entries: while one
  * of them runs, a pass is going on over the map. Inside a pass, the
- * caller's function may read the map, with ld_hashmap_get,
- * ld_hashmap_find, ld_hashmap_contains, ld_hashmap_count, ld_hashmap_check
- * and a pass of ld_hashmap_iterate of its own, and it may make two
- * changes. In a pass
+ * caller's function may read the map, with ld_hashmap_find,
+ * ld_hashmap_contains, ld_hashmap_count, ld_hashmap_check and a pass of
+ * ld_hashmap_iterate of its own, and it may make two changes. In a pass
  * of ld_hashmap_iterate or ld_hashmap_remove_if, it may give a key the
  * map holds a new value, with ld_hashmap_set, which moves no entry. And
  * ld_hashmap_iterate's function may remove the key it was given, with
@@ -200,9 +201,9 @@
  *                                succeeds.
  *   A full map                   None: a set of a key the map does not
  *                                hold grows it, or fails as above.
- *   A key the map does not hold  find and remove: false, with *value NULL.
- *                                contains: false. get: NULL, as for a key
- *                                it holds with a NULL value.
+ *   A key the map does not hold  find and remove: false, with *value NULL,
+ *                                where a key it holds with a NULL value
+ *                                gives true. contains: false.
  *   A change during a pass       A trap, before the call changes anything,
  *                                naming it: set of a key the map does not
  *                                hold, remove of any key but the one
@@ -220,10 +221,10 @@
  *                                map checks it as it returns, and traps
  *                                so.
  *   Threads                      One thread at a time, or any number that
- *                                only read, with get, find, contains,
- *                                count and check; iterate is no read, as
- *                                it records its pass in the map. Calls
- *                                that overlap otherwise are a data race:
+ *                                only read, with find, contains, count
+ *                                and check; iterate is no read, as it
+ *                                records its pass in the map. Calls that
+ *                                overlap otherwise are a data race:
  *                                undefined, and not detected.
  *   After destroy                Empty, as ld_hashmap_create makes it: it
  *                                may be used, and destroyed, again.
@@ -239,7 +240,6 @@
  *   destroy        frees         heap, trap        no              one
  *   set            copies,       heap, getrandom,  no              one
  *                  grows, rekeys trap
- *   get            no            none              yes             readers
  *   find           no            none              yes             readers
  *   remove         frees         heap, trap        no              one
  *   contains       no            none              yes             readers
@@ -426,19 +426,11 @@ void ld_hashmap_destroy(ld_hashmap *map);
 lc_result ld_hashmap_set(ld_hashmap *map, const char *key, void *value);
 
 /*
- * The value the map holds for key, or NULL when it does not hold key. A
- * key held with a NULL value gives NULL too: a map whose values may be
- * NULL tells the two apart with ld_hashmap_find. It allocates nothing and
- * makes no system call. A NULL map or key is undefined.
- */
-[[gnu::nonnull(1, 2)]]
-void *ld_hashmap_get(const ld_hashmap *map, const char *key);
-
-/*
  * Look key up: true, with the value the map holds for it, NULL or not, in
  * *value, when the map holds key; false, with NULL in *value, when it does
- * not. It allocates nothing and makes no system call. A NULL map, key or
- * value is undefined.
+ * not. So the return, not the value, says whether the map holds key, as a
+ * value may be NULL. It allocates nothing and makes no system call. A NULL
+ * map, key or value is undefined.
  */
 [[nodiscard, gnu::nonnull(1, 2, 3)]]
 bool ld_hashmap_find(const ld_hashmap *map, const char *key, void **value);

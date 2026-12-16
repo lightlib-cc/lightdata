@@ -1,7 +1,7 @@
 /*
  * bench_containers.c — data structure benchmarks.
  *
- * Measures: array push/pop, hashmap set/get, ringbuf push/pop, list ops,
+ * Measures: array push/pop, hashmap set/find, ringbuf push/pop, list ops,
  * and ld_sort of arrays of three sizes in four orders.
  */
 
@@ -85,16 +85,26 @@ static void bench_hashmap_set(bench_state *b) {
     ld_hashmap_destroy(&map);
 }
 
-static void bench_hashmap_get(bench_state *b) {
+static bool hmap_failed = false;
+
+/* A find of a key the map holds, one of 10,000: a find that misses, as
+ * where a set of the fill failed, fails the benchmark, as the row would
+ * time something else. */
+static void bench_hashmap_find(bench_state *b) {
     ensure_hmap_keys();
     ld_hashmap map = ld_hashmap_create();
     /* Pre-fill */
     for (int i = 0; i < HMAP_KEYS; i++)
         (void)ld_hashmap_set(&map, hmap_keys[i], (void *)(int64_t)i);
+    int64_t missed = 0;
     for (int64_t i = 0; i < b->iterations; i++) {
-        volatile void *v = ld_hashmap_get(&map, hmap_keys[i % HMAP_KEYS]);
+        void *value;
+        missed += !ld_hashmap_find(&map, hmap_keys[i % HMAP_KEYS], &value);
+        volatile void *v = value;
         (void)v;
     }
+    if (missed != 0 && !hmap_failed) _bench_print("  FAIL: hashmap: a find missed a key the map holds\n");
+    hmap_failed |= missed != 0;
     ld_hashmap_destroy(&map);
 }
 
@@ -283,7 +293,7 @@ int main(int argc, char **argv, char **envp) {
 
     BENCH_SUITE("hashmap");
     BENCH_RUN("set",         bench_hashmap_set);
-    BENCH_RUN("get (10K)",   bench_hashmap_get);
+    BENCH_RUN("find (10K)",  bench_hashmap_find);
     BENCH_RUN("set+remove",  bench_hashmap_set_remove);
 
     BENCH_SUITE("ringbuffer");
@@ -297,5 +307,5 @@ int main(int argc, char **argv, char **envp) {
     for (size_t i = 0; i < sizeof sort_cases / sizeof sort_cases[0]; i++)
         run_sort(sort_cases[i].label, sort_cases[i].order, sort_cases[i].count);
 
-    return sort_failed || ring_failed ? 1 : 0;
+    return sort_failed || ring_failed || hmap_failed ? 1 : 0;
 }

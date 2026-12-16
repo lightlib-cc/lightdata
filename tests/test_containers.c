@@ -448,25 +448,43 @@ static void test_array_push_and_insert_of_every_offset_of_the_buffer(void) {
  * ld_hashmap tests
  * ======================================================================== */
 
+/* Whether the map holds key with value, NULL or not, as ld_hashmap_find
+ * says it: true, and value written to its *value. That starts as the
+ * variable's own address, which no map here holds, so a find that writes
+ * nothing is seen. */
+static bool holds(const ld_hashmap *map, const char *key, void *value) {
+    void *found = &found;
+    return ld_hashmap_find(map, key, &found) && found == value;
+}
+
+/* Whether the map does not hold key, as ld_hashmap_find says it: false,
+ * and NULL written to its *value. */
+static bool lacks(const ld_hashmap *map, const char *key) {
+    void *found = &found;
+    return !ld_hashmap_find(map, key, &found) && found == NULL;
+}
+
 static void test_hashmap_create(void) {
     ld_hashmap map = ld_hashmap_create();
     TEST_ASSERT_EQ(ld_hashmap_count(&map), 0);
     ld_hashmap_destroy(&map);
 }
 
-static void test_hashmap_set_and_get(void) {
+static void test_hashmap_set_and_find(void) {
     ld_hashmap map = ld_hashmap_create();
     TEST_ASSERT_OK(ld_hashmap_set(&map, "key1", (void *)100));
     TEST_ASSERT_EQ(ld_hashmap_count(&map), 1);
 
-    void *val = ld_hashmap_get(&map, "key1");
+    void *val = NULL;
+    TEST_ASSERT(ld_hashmap_find(&map, "key1", &val));
     TEST_ASSERT_EQ((uintptr_t)val, 100);
     ld_hashmap_destroy(&map);
 }
 
-static void test_hashmap_get_missing(void) {
+static void test_hashmap_find_missing(void) {
     ld_hashmap map = ld_hashmap_create();
-    void *val = ld_hashmap_get(&map, "nonexistent");
+    void *val = (void *)1;
+    TEST_ASSERT(!ld_hashmap_find(&map, "nonexistent", &val));
     TEST_ASSERT_NULL(val);
     ld_hashmap_destroy(&map);
 }
@@ -476,7 +494,9 @@ static void test_hashmap_overwrite(void) {
     (void)ld_hashmap_set(&map, "key", (void *)1);
     (void)ld_hashmap_set(&map, "key", (void *)2);
     TEST_ASSERT_EQ(ld_hashmap_count(&map), 1);
-    TEST_ASSERT_EQ((uintptr_t)ld_hashmap_get(&map, "key"), 2);
+    void *val = NULL;
+    TEST_ASSERT(ld_hashmap_find(&map, "key", &val));
+    TEST_ASSERT_EQ((uintptr_t)val, 2);
     ld_hashmap_destroy(&map);
 }
 
@@ -487,7 +507,9 @@ static void test_hashmap_remove(void) {
     TEST_ASSERT(ld_hashmap_remove(&map, "key", &removed));
     TEST_ASSERT_EQ((uintptr_t)removed, 42);
     TEST_ASSERT_EQ(ld_hashmap_count(&map), 0);
-    TEST_ASSERT_NULL(ld_hashmap_get(&map, "key"));
+    void *val = (void *)1;
+    TEST_ASSERT(!ld_hashmap_find(&map, "key", &val));
+    TEST_ASSERT_NULL(val);
     ld_hashmap_destroy(&map);
 }
 
@@ -564,8 +586,7 @@ static void test_hashmap_many_keys(void) {
         lc_format_add_unsigned_padded(&fmt, i, 3, '0');
         lc_format_finish(&fmt);
 
-        void *val = ld_hashmap_get(&map, keybuf);
-        TEST_ASSERT_EQ((uintptr_t)val, i);
+        TEST_ASSERT(holds(&map, keybuf, (void *)i));
     }
 
     ld_hashmap_destroy(&map);
@@ -717,7 +738,6 @@ static void test_hashmap_create_takes_its_key_at_its_first_set(void) {
     TEST_ASSERT_EQ(map.capacity, (size_t)0);
     TEST_ASSERT(!map.keyed);
     TEST_ASSERT(all_zero(map.hash_key, sizeof map.hash_key));
-    TEST_ASSERT_NULL(ld_hashmap_get(&map, "a"));
     TEST_ASSERT(!ld_hashmap_contains(&map, "a"));
     void *value = (void *)1;
     TEST_ASSERT(!ld_hashmap_find(&map, "a", &value));
@@ -850,7 +870,7 @@ static void test_hashmap_destroy_wipes_the_key(void) {
 
     TEST_REQUIRE_OK(ld_hashmap_set(&map, "a", (void *)3));
     TEST_ASSERT(!same_bytes(map.hash_key, taken, 16));   /* once in 2^128 runs */
-    TEST_ASSERT_EQ((uintptr_t)ld_hashmap_get(&map, "a"), (uintptr_t)3);
+    TEST_ASSERT(holds(&map, "a", (void *)3));
     ld_hashmap_destroy(&map);
 }
 
@@ -954,7 +974,7 @@ static void test_hashmap_set_without_getrandom(void) {
     for (uintptr_t i = 0; i < 100; i++)
         TEST_REQUIRE_OK(ld_hashmap_set(&keyed, numbered_key(buf, sizeof buf, "k", i), (void *)(i + 1)));
     TEST_ASSERT_EQ(ld_hashmap_count(&keyed), (size_t)100);
-    TEST_ASSERT_EQ((uintptr_t)ld_hashmap_get(&keyed, numbered_key(buf, sizeof buf, "k", 42)), (uintptr_t)43);
+    TEST_ASSERT(holds(&keyed, numbered_key(buf, sizeof buf, "k", 42), (void *)43));
     ld_hashmap_destroy(&keyed);
 }
 
@@ -998,8 +1018,9 @@ static void test_hashmap_growth_that_does_not_fit_fails(void) {
 /* --- A key the map holds, and NULL values --- */
 
 /* find and remove tell a key held with a NULL value from a key the map
- * does not hold, where get gives NULL for both; each writes NULL to its
- * value for a key the map does not hold, in a map with a table or none. */
+ * does not hold, by what they return, as contains does; each writes NULL
+ * to its value for a key the map does not hold, in a map with a table or
+ * none. */
 static void test_hashmap_find_and_remove_tell_a_null_value_from_a_missing_key(void) {
     ld_hashmap map = ld_hashmap_create_keyed(reference_key());
     void *value = (void *)1;
@@ -1016,9 +1037,6 @@ static void test_hashmap_find_and_remove_tell_a_null_value_from_a_missing_key(vo
     value = (void *)7;
     TEST_ASSERT(!ld_hashmap_find(&map, "missing", &value));
     TEST_ASSERT_NULL(value);
-    /* get cannot tell the two apart; contains can. */
-    TEST_ASSERT_NULL(ld_hashmap_get(&map, "null"));
-    TEST_ASSERT_NULL(ld_hashmap_get(&map, "missing"));
     TEST_ASSERT(ld_hashmap_contains(&map, "null"));
     TEST_ASSERT(!ld_hashmap_contains(&map, "missing"));
 
@@ -1094,7 +1112,7 @@ static void test_hashmap_a_probe_compares_the_entry_length(void) {
     for (uintptr_t k = 0; k < 6; k++) TEST_REQUIRE_OK(ld_hashmap_set(&map, keys[k], (void *)(k + 1)));
     TEST_ASSERT_EQ(ld_hashmap_count(&map), (size_t)6);
     TEST_ASSERT_EQ(entries_not_placed_by_their_hash(&map), (size_t)0);
-    for (uintptr_t k = 0; k < 6; k++) TEST_ASSERT_EQ((uintptr_t)ld_hashmap_get(&map, keys[k]), k + 1);
+    for (uintptr_t k = 0; k < 6; k++) TEST_ASSERT(holds(&map, keys[k], (void *)(k + 1)));
 
     size_t slot = SIZE_MAX;
     for (size_t i = 0; i < map.capacity; i++) {
@@ -1106,7 +1124,7 @@ static void test_hashmap_a_probe_compares_the_entry_length(void) {
     static char longer[] = "abcXYZ";
     char *copy = map.entries[slot].key;
     map.entries[slot].key = longer;
-    TEST_ASSERT_EQ((uintptr_t)ld_hashmap_get(&map, "abc"), (uintptr_t)4);
+    TEST_ASSERT(holds(&map, "abc", (void *)4));
     TEST_ASSERT(!ld_hashmap_contains(&map, "abcXYZ"));
     map.entries[slot].key = copy;
     ld_hashmap_destroy(&map);
@@ -1288,7 +1306,7 @@ static void test_hashmap_copy_by_iterating_costs_what_random_order_does(void) {
     char buf[16];
     size_t right = 0;
     for (uintptr_t i = 0; i < COPY_KEYS; i++)
-        right += (uintptr_t)ld_hashmap_get(&second, numbered_key(buf, sizeof buf, "c", i)) == i + 1;
+        right += holds(&second, numbered_key(buf, sizeof buf, "c", i), (void *)(i + 1));
     TEST_ASSERT_EQ(right, (size_t)COPY_KEYS);
     ld_hashmap_destroy(&second);
     ld_hashmap_destroy(&first);
@@ -1337,7 +1355,7 @@ static void test_hashmap_copy_between_maps_of_one_key_piles_up(void) {
 #define PASS_KEYS 1000
 
 /* Entries further from their home slot than one past the entry before
- * them, which Robin Hood's order and ld_hashmap_get's early stop forbid,
+ * them, which Robin Hood's order and a probe's early stop forbid,
  * and entries not placed by their hash. */
 static size_t entries_out_of_order(const ld_hashmap *map) {
     size_t wrong = entries_not_placed_by_their_hash(map), mask = map->capacity - 1;
@@ -1405,7 +1423,7 @@ static bool record_and_remove(const char *key, void *value, void *user_data) {
     r->given[n]++;
     r->calls++;
     if (value != (void *)(uintptr_t)(n + 1)) r->wrong++;
-    if (ld_hashmap_get(r->map, key) != value || !ld_hashmap_contains(r->map, key)) r->wrong++;
+    if (!holds(r->map, key, value) || !ld_hashmap_contains(r->map, key)) r->wrong++;
     if (r->remove_every != 0 && n % r->remove_every == 0) {
         char copy[16];
         lc_bytes_copy(copy, key, lc_string_length(key) + 1);
@@ -1462,9 +1480,9 @@ static void test_hashmap_iterate_removing_the_key_given_gives_every_key_once(voi
         char buf[16];
         size_t right = 0;
         for (uintptr_t n = 0; n < PASS_KEYS; n++) {
+            const char *key = numbered_key(buf, sizeof buf, "p", n);
             bool kept = every == 0 || n % every != 0;
-            void *want = kept ? (void *)(n + 1) : NULL;
-            right += ld_hashmap_get(&map, numbered_key(buf, sizeof buf, "p", n)) == want;
+            right += kept ? holds(&map, key, (void *)(n + 1)) : lacks(&map, key);
         }
         TEST_ASSERT_EQ(right, (size_t)PASS_KEYS);
         for (uintptr_t n = PASS_KEYS; n < 4 * PASS_KEYS; n++)
@@ -1507,7 +1525,7 @@ typedef struct {
 
 static bool count_inner(const char *key, void *value, void *user_data) {
     nested_passes *n = user_data;
-    if (ld_hashmap_get(n->map, key) != value) n->wrong++;
+    if (!holds(n->map, key, value)) n->wrong++;
     n->inner++;
     return true;
 }
@@ -1659,7 +1677,7 @@ static void test_hashmap_a_new_value_inside_a_pass_goes_ahead(void) {
     TEST_ASSERT_EQ(map.pass_slot, SIZE_MAX);
     size_t right = 0;
     for (size_t n = 0; n < NEW_VALUE_KEYS; n++)
-        right += ld_hashmap_get(&map, numbered_key(buf, sizeof buf, "p", n)) == v.value[n];
+        right += holds(&map, numbered_key(buf, sizeof buf, "p", n), v.value[n]);
     TEST_ASSERT_EQ(right, (size_t)NEW_VALUE_KEYS);
 
     new_values_pass(&v);
@@ -1691,7 +1709,7 @@ static bool record_and_choose(const char *key, void *value, void *context) {
     r->given[n]++;
     r->calls++;
     if (value != (void *)(uintptr_t)(n + 1)) r->wrong++;
-    if (ld_hashmap_get(r->map, key) != value || ld_hashmap_count(r->map) == 0) r->wrong++;
+    if (!holds(r->map, key, value) || ld_hashmap_count(r->map) == 0) r->wrong++;
     if (ld_hashmap_remove(r->map, "not there", NULL)) r->wrong++;   /* no change */
     return r->remove_every != 0 && n % r->remove_every == 0;
 }
@@ -1719,8 +1737,9 @@ static void test_hashmap_remove_if_removes_what_its_predicate_says(void) {
         char buf[16];
         size_t right = 0;
         for (uintptr_t n = 0; n < PASS_KEYS; n++) {
+            const char *key = numbered_key(buf, sizeof buf, "p", n);
             bool kept = every == 0 || n % every != 0;
-            right += ld_hashmap_get(&map, numbered_key(buf, sizeof buf, "p", n)) == (kept ? (void *)(n + 1) : NULL);
+            right += kept ? holds(&map, key, (void *)(n + 1)) : lacks(&map, key);
         }
         TEST_ASSERT_EQ(right, (size_t)PASS_KEYS);
         ld_hashmap_destroy(&map);
@@ -1783,7 +1802,7 @@ static void test_hashmap_clear_frees_each_value_and_keeps_the_table_and_the_key(
     size_t occupied = 0;
     for (size_t i = 0; i < map.capacity; i++) occupied += map.entries[i].key != NULL;
     TEST_ASSERT_EQ(occupied, (size_t)0);
-    TEST_ASSERT_NULL(ld_hashmap_get(&map, "p000000"));
+    TEST_ASSERT(lacks(&map, "p000000"));
 
     char buf[16];
     for (uintptr_t n = 0; n < PASS_KEYS; n++)
@@ -3009,8 +3028,8 @@ int main(int argc, char **argv, char **envp) {
 
     /* HashMap tests */
     TEST_RUN(test_hashmap_create);
-    TEST_RUN(test_hashmap_set_and_get);
-    TEST_RUN(test_hashmap_get_missing);
+    TEST_RUN(test_hashmap_set_and_find);
+    TEST_RUN(test_hashmap_find_missing);
     TEST_RUN(test_hashmap_overwrite);
     TEST_RUN(test_hashmap_remove);
     TEST_RUN(test_hashmap_remove_missing);

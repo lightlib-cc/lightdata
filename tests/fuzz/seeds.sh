@@ -39,7 +39,7 @@ seed() {
 
 # --- model_hashmap: operations (see model_hashmap.c) ---
 #
-# Kinds: 0 SET (a key, a value byte, NULL when 0 modulo 8), 1 GET,
+# Kinds: 0 SET (a key, a value byte, NULL when 0 modulo 8), 1 FIND,
 # 2 CONTAINS, 3 REMOVE (a key each), 4 ITERATE (a byte, where to stop),
 # 5 ITERATE_REMOVE (8 bytes, which keys to remove; the others get new
 # values), 6 FILL (a base and a count), 7 DESTROY (a byte, even for a map
@@ -55,19 +55,19 @@ seed hashmap basics
     b 0 1 1 1          # SET k1
     b 0 1 2 8          # SET k2 to NULL
     b 0 6; t abc; b 1  # SET "abc"
-    b 1 1 1            # GET k1
-    b 1 1 2            # GET k2: NULL, but there
+    b 1 1 1            # FIND k1
+    b 1 1 2            # FIND k2: NULL, but there
     b 2 1 2            # CONTAINS k2
     b 2 1 3            # CONTAINS k3
     b 0 1 1 1          # SET k1 again
     b 3 1 1            # REMOVE k1
     b 3 1 1            # REMOVE k1 again
-    b 1 6; t abc       # GET "abc"
+    b 1 6; t abc       # FIND "abc"
     b 0 0 1            # SET ""
-    b 1 0              # GET ""
+    b 1 0              # FIND ""
     b 4 0              # ITERATE
     b 7 0              # DESTROY, to a map of ld_hashmap_create
-    b 1 1 2            # GET k2 after DESTROY
+    b 1 1 2            # FIND k2 after DESTROY
 } >> "$file"
 
 seed hashmap growth
@@ -158,10 +158,10 @@ seed hashmap overwrites
     b 6 0 11           # FILL f0 to f10
     b 0 1 5 0          # SET k5 to NULL: 12 keys
     b 0 1 5 1          # SET k5 again: an overwrite
-    b 1 1 5            # GET k5
+    b 1 1 5            # FIND k5
     b 6 0 11           # FILL f0 to f10 again: each an overwrite
     b 0 1 5 0          # SET k5 to NULL again
-    b 1 1 5            # GET k5: NULL, but there
+    b 1 1 5            # FIND k5: NULL, but there
     b 5; u64 0 0       # ITERATE_REMOVE none: every key gets new values
     b 8; u64 0x00000001 0   # REMOVE_IF the first given; the others get new values
     b 3 1 5            # REMOVE k5
@@ -193,7 +193,7 @@ seed hashmap shift-run
     b 0 10; run 0; t zz; b 1   # SET another key of home slot 0
     b 3 10; run 0; t zz        # REMOVE it
     b 0 10; run 0; t zz; b 1   # SET it again
-    b 1 6; run 650             # GET one of the run
+    b 1 6; run 650             # FIND one of the run
     b 8; u64 0x11111111 0x11111111   # REMOVE_IF some
     b 4 0                      # ITERATE
 } >> "$file"
