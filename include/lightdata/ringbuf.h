@@ -2,6 +2,7 @@
 #define LIGHTDATA_RINGBUF_H
 
 #include <lightc/types.h>
+#include <lightdata/version.h>
 
 /*
  * Ring buffer — fixed-size circular buffer.

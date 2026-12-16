@@ -2,6 +2,7 @@
 #define LIGHTDATA_LIST_H
 
 #include <lightc/types.h>
+#include <lightdata/version.h>
 
 /*
  * Intrusive doubly-linked list — zero allocation for list operations.

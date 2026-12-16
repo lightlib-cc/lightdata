@@ -2,6 +2,7 @@
 #define LIGHTDATA_HASHMAP_H
 
 #include <lightc/types.h>
+#include <lightdata/version.h>
 
 /*
  * Hash map — open addressing with Robin Hood hashing.

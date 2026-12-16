@@ -14,6 +14,8 @@ Only `ld_sort` is ready for use. The array, the hash map, the list and the ring 
 
 A function that can fail returns lightc's `lc_result` or `lc_result_ptr`, whose `.error` is 0 on success, and each result that must be checked is `[[nodiscard]]`.
 
+`<lightdata/version.h>`, which every header includes, gives the version, `LD_VERSION_MAJOR`, `_MINOR`, `_PATCH`, `LD_VERSION_STRING` and `ld_version()`, and a feature macro for each header, such as `LD_HAS_SORT`, which a program may test with `#ifdef` or `#if`. Each object compiled with it refers to the ABI tag `ld_abi_MAJOR_MINOR`, which `liblightdata.a` defines, so a program built with the headers of one minor version does not link with the library of another.
+
 ## Misuse
 
 Each kind of misuse has one answer, the same in every build, but for what `LD_PARANOID` adds (see "The paranoid build" below). What input can bring about is an error. What only a bug or a corruption can bring about, where a container finds it, stops the program, so that it does not go on with a broken structure. Each header's top comment lists the answer of each of its functions.

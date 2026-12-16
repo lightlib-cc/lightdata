@@ -2,6 +2,7 @@
 #define LIGHTDATA_ARRAY_H
 
 #include <lightc/types.h>
+#include <lightdata/version.h>
 
 /*
  * Dynamic array — contiguous growable buffer.

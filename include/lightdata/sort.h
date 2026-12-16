@@ -2,6 +2,7 @@
 #define LIGHTDATA_SORT_H
 
 #include <lightc/types.h>
+#include <lightdata/version.h>
 
 /*
  * Sorting in place.
