@@ -91,8 +91,9 @@
  * fixes one deletes its allowance: none.
  *
  * tests/fuzz/weak_hashmap.c is this target again, over the same corpus,
- * with a hash that piles keys up, so that its maps pass the probe bound
- * and rekey; it changes nothing here but the name its failures give.
+ * with a hash that piles keys up or lays them out along a run, so that
+ * its maps pass the probe bound or the shift bound and rekey; it changes
+ * nothing here but the name its failures give.
  *
  * Input, read with tests/fuzz/fuzz.h: operations until the input ends,
  * each a byte whose value modulo MAP_KINDS is its kind, then its

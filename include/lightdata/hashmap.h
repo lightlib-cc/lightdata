@@ -32,8 +32,11 @@
  * the map's load, at most 3/4, and not on the keys it is given; and two
  * maps place the same keys differently, so copying one map into another by
  * iterating it costs what inserting its keys in random order does. One
- * who knows the key can choose keys that make an operation cost up to the
- * whole table. For a table of c slots, and a key of L bytes:
+ * who knows the key can choose keys that make an operation cost more, up
+ * to the bounds of "The probe bound, and the shift bound", below, until
+ * the map takes a new key; and up to the whole table in a map of the
+ * caller's key, which it never replaces. For a table of c slots, and a
+ * key of L bytes:
  *
  *   get, find, contains,   O(L), to hash the key, and the slots of its
  *   and set of a key the   probe. A probe compares a slot's 64-bit hash
@@ -42,16 +45,23 @@
  *   set of a new key       That, O(L) to copy the key, and a walk of the
  *                          slots from its own to the next empty one,
  *                          along which it moves entries on a slot, as
- *                          Robin Hood places them. When one more entry
- *                          would fill more than 3/4 of the slots, a
- *                          growth first, to 2c slots: O(c), as every
- *                          entry moves, with no key hashed again. At the
- *                          probe bound, below, a rekey: O(c), and every
- *                          key's bytes hashed again.
+ *                          Robin Hood places them: at most 1,152 of them,
+ *                          but in the one set that passes the shift
+ *                          bound, below, and in a table whose rekey is
+ *                          spent. In a map of more than 1,152 entries, a
+ *                          walk back from its home slot over the entries
+ *                          past their own, of at most 1,152 slots. When
+ *                          one more entry would fill more than 3/4 of the
+ *                          slots, a growth first, to 2c slots: O(c), as
+ *                          every entry moves, with no key hashed again.
+ *                          At the probe bound or the shift bound, a
+ *                          rekey: O(c), and every key's bytes hashed
+ *                          again.
  *   remove                 A probe, the free of the key's copy, and the
  *                          entries after its slot, up to an empty one or
  *                          one in its home slot, which each move back a
- *                          slot.
+ *                          slot: at most 1,152 of them but in a table
+ *                          whose rekey is spent.
  *   iterate, remove_if,    O(c), as each reads every slot, and the
  *   clear                  caller's function for each entry; remove_if
  *                          and clear free the copy of each key removed.
@@ -60,20 +70,37 @@
  *   create, create_keyed,  O(1).
  *   count
  *
- * The probe bound. Should the key become known to whoever chooses the
- * keys, as through the time the map's operations take, that one could
- * pile keys up in a few slots. So when a set of a new key leaves an entry
- * more than 2 log2(c) + 64 slots past its home slot, which keys placed at
- * random do with a chance below 2^-50 a set (src/containers.c gives the
- * reason), the map takes its key as known: a map of ld_hashmap_create
- * takes a new one from the kernel's random pool, wipes the old, and
- * places every entry anew in a table of c slots; one of
+ * The probe bound, and the shift bound. Should the key become known to
+ * whoever chooses the keys, as through the time the map's operations
+ * take, that one could pile keys up in a few slots, or lay them out one
+ * to a slot along a long run, each in its home slot or near it. So the
+ * map holds two bounds. The probe bound: no entry more than 2 log2(c) + 64
+ * slots past its home slot. The shift bound: no stretch of more than
+ * 1,152 entries, a stretch being entries in consecutive slots, each past
+ * its home slot. When a set of a new key passes either, which keys placed
+ * at random do with a chance below 2^-50 a set (src/containers.c gives
+ * the reasons), the map takes its key as known: a map of
+ * ld_hashmap_create takes a new one from the kernel's random pool, wipes
+ * the old, and places every entry anew in a table of c slots; one of
  * ld_hashmap_create_keyed, whose key is its caller's, only notes it. Each
- * table does so once at most, from the growth that made it to the next,
- * so that no keys can make the map rehash again and again. A rekey that
- * cannot have its table or its key is skipped, and spends the table's
- * turn all the same; the set succeeds either way. While no entry lies past
- * the bound, a probe reads at most the bound and 2 more slots.
+ * table does so once at most, for either bound, from the growth that made
+ * it to the next, so that no keys can make the map rehash again and
+ * again. A rekey that cannot have its table or its key is skipped, and
+ * spends the table's turn all the same; the set succeeds either way.
+ *
+ * While no entry lies past the probe bound, a probe reads at most the
+ * bound and 2 more slots. While no stretch passes the shift bound, a
+ * remove moves at most 1,152 entries, as it moves back those of one
+ * stretch, and a set of a new key moves on at most as many, into one. So
+ * one who knows the map's key can make a probe read up to the probe bound,
+ * some 100 slots in a table of 2^20, and a set or a remove move up to
+ * 1,152 entries, where keys placed at random make each a few; then the
+ * one set that passes a bound costs up to the table, as its rekey does,
+ * and the map has a key that one does not know. Should the new key become
+ * known too, the table has had its rekey, and an operation may cost up to
+ * the whole table until a growth makes a table with a rekey of its own;
+ * in a map of ld_hashmap_create_keyed, so may each one, as it never takes
+ * a new key.
  *
  * Memory, and limits. The table is c slots of 32 bytes, c a power of two
  * of at least 16, no more than 3/4 full, and more than 3/8 full just after
@@ -231,8 +258,8 @@
  *              16, and frees the old, when one more entry would fill more
  *              than 3/4 of the slots.
  *   rekeys     a map of ld_hashmap_create allocates a second table of its
- *              size, and frees the old, at the probe bound (Hostile input,
- *              above).
+ *              size, and frees the old, at the probe bound or the shift
+ *              bound (Hostile input, above).
  *   heap       the heap's, as it maps and unmaps memory, when the function
  *              calls it. Neither a signal handler nor the child of a raw
  *              clone may make a heap call (<lightc/heap.h>), so neither
@@ -283,12 +310,12 @@ typedef struct {
     bool              clearing;     /* ld_hashmap_clear's pass is going on: no change at all */
     bool              callers_key;  /* hash_key is the caller's, of ld_hashmap_create_keyed,
                                        which the map never replaces */
-    bool              rekey_spent;  /* the table passed the probe bound, and had its one rekey,
-                                       made or skipped */
+    bool              rekey_spent;  /* the table passed the probe bound or the shift bound, and
+                                       had its one rekey, made or skipped */
     uint8_t           rekeys;       /* rekeys made since the map was made or destroyed */
-    uint8_t           rekeys_skipped; /* rekeys the probe bound called for and the map did not
-                                       make: their table or key could not be had, or the key
-                                       is the caller's */
+    uint8_t           rekeys_skipped; /* rekeys the bounds called for and the map did not make:
+                                       their table or key could not be had, or the key is the
+                                       caller's */
 } ld_hashmap;
 
 /*
@@ -298,15 +325,15 @@ typedef struct {
  *
  * Its sets call getrandom, through lc_random_bytes: the set that allocates
  * its first table, for its key, and, at any time after, the set of a key
- * it does not hold that takes it past the probe bound, for a new key
- * (Hostile input, above). So a program that installs a seccomp filter
- * after making such maps must let them call getrandom. Where the filter
- * refuses it with an error, a set that needs the map's first key fails
- * with that error, and a rekey is skipped: the map goes on under its old
- * key, and its sets succeed. Where the filter kills the process for it,
- * such a set kills it. ld_hashmap_create_keyed makes a map whose sets
- * never call getrandom, until ld_hashmap_destroy makes it one of
- * ld_hashmap_create.
+ * it does not hold that takes it past the probe bound or the shift bound,
+ * for a new key (Hostile input, above). So a program that installs a
+ * seccomp filter after making such maps must let them call getrandom.
+ * Where the filter refuses it with an error, a set that needs the map's
+ * first key fails with that error, and a rekey is skipped: the map goes on
+ * under its old key, and its sets succeed. Where the filter kills the
+ * process for it, such a set kills it. ld_hashmap_create_keyed makes a map
+ * whose sets never call getrandom, until ld_hashmap_destroy makes it one
+ * of ld_hashmap_create.
  */
 ld_hashmap ld_hashmap_create(void);
 
@@ -318,12 +345,14 @@ ld_hashmap ld_hashmap_create(void);
  * fail. A NULL key is undefined.
  *
  * The map never replaces the key: where a map of ld_hashmap_create would
- * take a new one, when a probe passes the bound (see "The probe bound"
- * above), it only notes that it passed, so its keys stay where the
- * caller's key places them, and its sets never call getrandom. Once
- * ld_hashmap_destroy has made it empty, it is a map of ld_hashmap_create,
- * whose next set takes a key from the kernel's random pool: make it again
- * with ld_hashmap_create_keyed to use it again with a key of the caller's.
+ * take a new one, when an entry or a stretch passes its bound (see "The
+ * probe bound" above), it only notes that it passed, so its keys stay
+ * where the caller's key places them, and its sets never call getrandom.
+ * So one who knows the key can make each of its operations cost up to the
+ * whole table. Once ld_hashmap_destroy has made it empty, it is a map of
+ * ld_hashmap_create, whose next set takes a key from the kernel's random
+ * pool: make it again with ld_hashmap_create_keyed to use it again with a
+ * key of the caller's.
  *
  * Give each map a key of its own, as secret and as random as one of
  * lc_random_bytes. The cost of the map's operations stays near its
@@ -365,11 +394,12 @@ void ld_hashmap_destroy(ld_hashmap *map);
  * also takes its key from the kernel's random pool, with lc_random_bytes.
  *
  * When the new entry, or one it moves on, then lies further past its home
- * slot than the probe bound, for the first time since the table was made,
- * a map of ld_hashmap_create rekeys, after the key is added (see "The
- * probe bound" above): it allocates a second table of the same size, takes
- * a new key with lc_random_bytes, so a set may call getrandom at any time,
- * and takes time in proportion to the capacity and to the keys' lengths.
+ * slot than the probe bound, or in a stretch longer than the shift bound,
+ * for the first time since the table was made, a map of
+ * ld_hashmap_create rekeys, after the key is added (see "The probe bound"
+ * above): it allocates a second table of the same size, takes a new key
+ * with lc_random_bytes, so a set may call getrandom at any time, and takes
+ * time in proportion to the capacity and to the keys' lengths.
  * Keys chosen by one who does not know the map's key make a set do so with
  * a chance below 2^-50. A rekey that cannot be done is skipped, and
  * changes nothing; the set returns error 0 all the same. A program that a
@@ -540,10 +570,11 @@ void ld_hashmap_clear(ld_hashmap *map, void (*value_free)(void *value));
  *     size_t; the count is at most 3/4 of it; and the longest distance is
  *     below it.
  *   - The probe bound (see above): a longest distance past it only once
- *     the table's rekey is spent; and the rekeys made and skipped count
- *     one for each table that spent its rekey, so at least 1 when this
- *     one has, and at most one for each table the map has had since it
- *     was made or destroyed, of 16 slots up to its capacity.
+ *     the table's rekey is spent; and the rekeys made and skipped, for it
+ *     or for the shift bound, count one for each table that spent its
+ *     rekey, so at least 1 when this one has, and at most one for each
+ *     table the map has had since it was made or destroyed, of 16 slots up
+ *     to its capacity.
  *   - A map with no key has 16 zeros for one, as made and as destroy
  *     wipes it. A map with the caller's key has a key, and made no rekey.
  *   - The passes' marks (see Passes above): the slot of the entry
@@ -558,6 +589,9 @@ void ld_hashmap_clear(ld_hashmap *map, void (*value_free)(void *value));
  *     empty slot: Robin Hood's order, by which a probe for a key stops
  *     early.
  *   - The count is the number of entries.
+ *   - The shift bound (see above): no stretch longer than it, of entries
+ *     in consecutive slots each past its home slot, but once the table's
+ *     rekey is spent.
  *
  * It does not look for two entries of one key, which takes more than time
  * in proportion to the table in the worst case, with no memory of its

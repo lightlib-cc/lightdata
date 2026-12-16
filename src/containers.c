@@ -332,6 +332,38 @@ void ld_array_check(const ld_array *arr) {
  * entry, as a growth does, and comes, as a growth does, only in a set of
  * a key the map does not hold, which no pass allows: never inside a pass.
  *
+ * The stretches. A stretch is a run of entries in consecutive slots, each
+ * past its home slot, with an entry in its home slot or an empty slot on
+ * either side. A removal moves back the entries after its slot up to an
+ * empty slot or one in its home slot: those of one stretch. A set of a new
+ * key moves on the entries from where its probe stopped up to the next
+ * empty slot, and leaves each of them, and itself unless it lies in its
+ * home slot, past its home, in the one stretch that ends at that empty
+ * slot. So the work of each is that of a stretch, and the stretches are
+ * held to the shift bound, LD_HASHMAP_SHIFT_BOUND, as distances are to the
+ * probe bound: a set of a new key that leaves a stretch longer than it
+ * takes the map's key as known (hashmap_stretch_past), and calls for the
+ * table's rekey, the same one the probe bound calls for. Only a set of a
+ * new key makes a stretch longer, as a removal splits or shortens the one
+ * it moves, and a clear leaves none. A growth places every entry anew, and
+ * needs no look at its new table's stretches while the old table's rekey
+ * was not spent. An entry lies past its home slot just when an entry of a
+ * home slot before its own is carried into its slot, and how many are
+ * carried into each slot of a run, which starts after an empty slot,
+ * depends only on how many entries have each slot of it for their home.
+ * Under the same hash, slot j of the old table, of c slots, is home to the
+ * entries of slots j and j + c of the new one; so along a stretch of the
+ * new table, folded onto the old, each slot is home to as many entries or
+ * more, as many or more are carried into each, and the old table had a
+ * stretch at least as long there. A run of the new table is shorter than
+ * c, as it holds at most 3c/4 entries, so no slot is folded onto twice.
+ * When the old table's rekey was spent, a growth walks the new table for
+ * a stretch past the bound (hashmap_move_to). A rekey spends the table's
+ * turn, whatever stretches it leaves. So, until a table's rekey is spent,
+ * a removal moves, and a set of a new key moves on, at most the bound's
+ * entries; the one set that passes the bound may have moved up to the
+ * table's, as its rekey then moves every entry anyway.
+ *
  * A pass, <lightdata/hashmap.h> says, is ld_hashmap_iterate,
  * ld_hashmap_remove_if or ld_hashmap_clear while it calls the caller's
  * function. passes counts those going on, one inside another, and each
@@ -362,7 +394,8 @@ void ld_array_check(const ld_array *arr) {
  * that is removed; clearing is set only in ld_hashmap_clear's pass,
  * which leaves pass_slot SIZE_MAX, as ld_hashmap_remove_if's does; no
  * entry lies further from its home slot than longest, which is below the
- * capacity, and passes the probe bound only once rekey_spent is set; and
+ * capacity, and passes the probe bound only once rekey_spent is set; no
+ * stretch is longer than the shift bound but once rekey_spent is set; and
  * rekeys and rekeys_skipped count one for each table that spent its
  * rekey, none for a map with no table, and no rekey made with the
  * caller's key.
@@ -448,6 +481,60 @@ static size_t hashmap_probe_bound(size_t capacity) {
     return 2 * (size_t)__builtin_ctzll((unsigned long long)capacity) + 64;
 }
 
+/*
+ * The shift bound, LD_HASHMAP_SHIFT_BOUND of src/internal.h: no stretch of
+ * more than 1,152 entries, at every capacity (see "The stretches" above).
+ * A set of a new key that leaves a longer one takes the map's key as
+ * known, as at the probe bound, and calls for the same rekey.
+ *
+ * Why this bound, and not the probe bound. A run of slots between two
+ * empty ones is long far more often than an entry lies far past its home:
+ * a run of w slots needs only w keys of home slots among them, where an
+ * entry d past its home needs d more than that. Under a key that whoever
+ * chooses the keys does not know, a stretch of m entries or more, left by
+ * a set of a key whose home slot is h, lies in a run that starts after an
+ * empty slot, at t, and ends at the slot e the set filled, of w = e - t + 1
+ * slots, w > m, as the stretch starts after an entry in its home slot.
+ * Every entry of slots t to e has its home slot among them, as none goes
+ * past an empty slot; so w keys have their home slots in those w slots,
+ * the set's own among them, at h. Of the n - 1 others, n at most 3c/4,
+ * those of a window of w slots are Binomial(n - 1, w / c), whose tail at
+ * w - 1 is at most that of a Poisson of mean 3w/4 (Anderson and Samuels,
+ * 1967). Summed over w and over the w windows of w slots that hold h, the
+ * chance is at most T(m), the sum for w past m of w P(Poisson(3w/4) >=
+ * w - 1), where log2 T(m) falls by some 0.054 a slot, a halving of the
+ * odds every 18 slots: far slower than a distance's 0.794. It is one
+ * set's chance, which the table's size does not change. At 1,152, T is
+ * 2^-51.7, and with the probe bound's chance a set passes either below
+ * 2^-50: a billion sets pass one with a chance below 2^-20. A removal only
+ * shortens or splits a stretch, and a growth from a table whose rekey is
+ * not spent makes none longer than the old table had, so neither needs a
+ * chance of its own. Tables of up to 1,024 slots hold at most 768 entries,
+ * so they never pass it.
+ *
+ * Measured on 2026-12-15, in 3.73 million maps of ld_hashmap_create of 16
+ * to 2^22 slots, each filled to 3/4 and then churned there, a removal and
+ * a new key at a time, half as many again, 644 million sets in all: the
+ * longest stretch a set left was 410 entries, in a table of 2^17 slots,
+ * and the most a removal moved 361; none rekeyed. A set left a stretch of
+ * 100 or more once in 730 sets, of 200 or more once in 2^15.7, of 300 once
+ * in 2^21.2, and of 400 four times: about 2^-6 for each 100 entries more,
+ * near the sum's own slope, which is far from tight in its constant.
+ *
+ * What the margin costs: should the key be known, keys laid out one to a
+ * slot along a run, each in its home slot or one past it, make a set or a
+ * removal move up to 1,152 entries of 32 bytes, against a few under a
+ * secret key, before the rekey. And the bound has a cost of its own: a
+ * set of a new key that lies past its home slot, in a map of more than
+ * 1,152 entries, also reads back from its home slot over the entries past
+ * theirs, to find where its stretch starts, at most 1,152 slots. Under a
+ * secret key at a load near 3/4, that is some 6 slots, 4 for each set of
+ * a new key, against the 8 or 9 its walk on to an empty slot reads: on a
+ * laptop of 2018, a removal and a set of a new key took some 8 per cent
+ * longer for it, 192 ns against 178, in a map of 12,000 entries, and a
+ * fill of 100,000 keys some 3 per cent.
+ */
+
 size_t ld_hashmap_probe_bound(size_t capacity) {
     return hashmap_probe_bound(capacity);
 }
@@ -527,16 +614,23 @@ static inline size_t hashmap_slot_of(const ld_hashmap *map, const char *key) {
     return at.found ? at.slot : SIZE_MAX;
 }
 
+/* What hashmap_place did: the most slots past its home of any entry it
+ * wrote, and the slot it wrote last, the empty one its walk stopped at. */
+typedef struct {
+    size_t reach;
+    size_t end;
+} hashmap_placed;
+
 /* Put incoming, which no entry of the table has the key of, in slot i,
  * where its distance is distance: its home slot with 0, or where a probe
  * for its key stopped. Each entry from there on that lies nearer its home
  * than the one carried does gives its slot up to it and is carried on, as
- * Robin Hood places them, up to the first empty slot. Returns the most
- * slots past its home of any entry it wrote: the distance carried grows by
- * one a slot and drops only at a write, so that is the most of the
- * distances at each write and at the last. */
-static size_t hashmap_place(ld_hashmap_entry *entries, size_t capacity, size_t i,
-                            size_t distance, ld_hashmap_entry incoming) {
+ * Robin Hood places them, up to the first empty slot. Returns that slot,
+ * and the most slots past its home of any entry it wrote: the distance
+ * carried grows by one a slot and drops only at a write, so that is the
+ * most of the distances at each write and at the last. */
+static hashmap_placed hashmap_place(ld_hashmap_entry *entries, size_t capacity, size_t i,
+                                    size_t distance, ld_hashmap_entry incoming) {
     size_t reach = 0;
     while (entries[i].key != NULL) {
         size_t resident = hashmap_distance(entries, i, capacity);
@@ -551,7 +645,63 @@ static size_t hashmap_place(ld_hashmap_entry *entries, size_t capacity, size_t i
         i = hashmap_next(i, capacity);
     }
     entries[i] = incoming;
-    return distance > reach ? distance : reach;
+    return (hashmap_placed){ .reach = distance > reach ? distance : reach, .end = i };
+}
+
+/* The first empty slot of a table that holds an entry. There is one, as
+ * count stays below capacity. */
+static size_t hashmap_first_empty(const ld_hashmap *map) {
+    size_t slot = 0;
+    while (map->entries[slot].key != NULL) slot++;
+    return slot;
+}
+
+/* Whether the entry in slot i lies past its home slot: an entry, and not
+ * in its home slot. */
+static bool hashmap_displaced(const ld_hashmap_entry *entries, size_t i, size_t capacity) {
+    return entries[i].key != NULL && hashmap_distance(entries, i, capacity) != 0;
+}
+
+/*
+ * Whether the stretch that a set of a new key left is longer than the
+ * shift bound. The set placed a key of home slot home, and wrote last into
+ * slot end, the empty slot its walk stopped at. A table of no more entries
+ * than the bound has no such stretch. When the key lies in its home slot,
+ * it found that slot empty, end is that slot, and the set made no stretch.
+ * Otherwise every slot from the one after home on to end holds an entry
+ * past its home, the key's among them: those up to the key's slot, as its
+ * probe went on past them, and the rest, as each was carried on a slot or
+ * passed over. The stretch is those, and the entries before them, back
+ * from home, that lie past their own home slots. The walk back reads a
+ * slot at a time and stops as soon as the stretch is known to pass the
+ * bound, so it reads no more slots than the bound.
+ */
+static bool hashmap_stretch_past(const ld_hashmap *map, size_t home, size_t end) {
+    if (map->count <= LD_HASHMAP_SHIFT_BOUND) return false;
+    const ld_hashmap_entry *entries = map->entries;
+    size_t capacity = map->capacity;
+    if (hashmap_distance(entries, end, capacity) == 0) return false;
+    size_t length = (end - home) & (capacity - 1);
+    for (size_t i = home; length <= LD_HASHMAP_SHIFT_BOUND; i = (i - 1) & (capacity - 1)) {
+        if (!hashmap_displaced(entries, i, capacity)) return false;
+        length++;
+    }
+    return true;
+}
+
+/* Whether any stretch of the map's table is longer than the shift bound:
+ * a walk of every slot, from the one after an empty slot round to it, as
+ * no stretch goes past an empty slot. For a growth from a table whose
+ * rekey was spent, so it is rare. */
+[[gnu::noinline, gnu::cold]]
+static bool hashmap_has_stretch_past(const ld_hashmap *map) {
+    if (map->count <= LD_HASHMAP_SHIFT_BOUND) return false;
+    size_t capacity = map->capacity, start = hashmap_first_empty(map), length = 0;
+    for (size_t i = hashmap_next(start, capacity); i != start; i = hashmap_next(i, capacity)) {
+        if (!hashmap_displaced(map->entries, i, capacity)) length = 0;
+        else if (++length > LD_HASHMAP_SHIFT_BOUND) return true;
+    }
+    return false;
 }
 
 bool ld_hashmap_grown_size(size_t capacity, size_t *slots, size_t *bytes) {
@@ -585,7 +735,7 @@ static size_t hashmap_place_all(const ld_hashmap *map, ld_hashmap_entry *table, 
         ld_hashmap_entry entry = map->entries[i];
         if (entry.key == NULL) continue;
         if (key != NULL) entry.hash = ld_siphash13(key, entry.key, entry.length);
-        size_t reach = hashmap_place(table, slots, hashmap_home(entry.hash, slots), 0, entry);
+        size_t reach = hashmap_place(table, slots, hashmap_home(entry.hash, slots), 0, entry).reach;
         if (reach > longest) longest = reach;
     }
     return longest;
@@ -593,15 +743,19 @@ static size_t hashmap_place_all(const ld_hashmap *map, ld_hashmap_entry *table, 
 
 /* Move each entry of the map to its place in table, of slots slots, which
  * hashmap_new_table made for it, then free the old table. The new table
- * has a longest distance of its own, and a rekey not spent. It cannot
- * fail. */
-static void hashmap_move_to(ld_hashmap *map, ld_hashmap_entry *table, size_t slots) {
+ * has a longest distance of its own, and a rekey not spent. Returns
+ * whether it has a stretch past the shift bound, which only a table whose
+ * rekey was spent can leave it (see "The stretches" above), so only then
+ * is it looked for. It cannot fail. */
+static bool hashmap_move_to(ld_hashmap *map, ld_hashmap_entry *table, size_t slots) {
+    bool spent = map->rekey_spent;
     size_t longest = hashmap_place_all(map, table, slots, NULL);
     lc_heap_free(map->entries);
     map->entries     = table;
     map->capacity    = slots;
     map->longest     = longest;
     map->rekey_spent = false;
+    return spent && hashmap_has_stretch_past(map);
 }
 
 /*
@@ -642,7 +796,9 @@ static bool hashmap_rehash_under_a_new_key(ld_hashmap *map) {
 }
 
 /* A set of a new key took the map's longest distance past the probe bound,
- * and the table's rekey is not spent: spend it, by a rekey, or by a skip
+ * or left a stretch past the shift bound, or grew the table into one that
+ * has such a stretch, and the table's rekey is not spent: spend it, by a
+ * rekey, which places every entry anew under the new key, or by a skip
  * when the key is the caller's, which the map never replaces, or the rekey
  * cannot be done. Each count stays below 2^8, at most one for each table
  * since the map was made or destroyed: a capacity is a power of two from
@@ -771,17 +927,20 @@ lc_result ld_hashmap_set(ld_hashmap *map, const char *key, void *value) {
     /* Nothing fails from here: a rekey that cannot be done is skipped. */
     if (!hashed) hash = hashmap_hash(map, key, length);
     ld_hashmap_entry incoming = { .key = copy, .value = value, .hash = hash, .length = length };
-    size_t reach;
+    hashmap_placed placed;
+    bool inherited = false;   /* a stretch past the shift bound, from a growth */
     if (table != NULL) {
-        hashmap_move_to(map, table, slots);
-        reach = hashmap_place(map->entries, map->capacity, hashmap_home(hash, map->capacity), 0, incoming);
+        inherited = hashmap_move_to(map, table, slots);
+        placed = hashmap_place(map->entries, map->capacity, hashmap_home(hash, map->capacity), 0, incoming);
     } else {
-        reach = hashmap_place(map->entries, map->capacity, at.slot, at.distance, incoming);
+        placed = hashmap_place(map->entries, map->capacity, at.slot, at.distance, incoming);
     }
     map->count++;
     map->generation++;
-    if (reach > map->longest) map->longest = reach;
-    if (map->longest > hashmap_probe_bound(map->capacity) && !map->rekey_spent) hashmap_bound_passed(map);
+    if (placed.reach > map->longest) map->longest = placed.reach;
+    if (!map->rekey_spent && (map->longest > hashmap_probe_bound(map->capacity) || inherited ||
+                              hashmap_stretch_past(map, hashmap_home(hash, map->capacity), placed.end)))
+        hashmap_bound_passed(map);
     return lc_ok(0);
 }
 
@@ -800,8 +959,10 @@ bool ld_hashmap_find(const ld_hashmap *map, const char *key, void **value) {
  * The entries after it, up to an empty slot or one in its home slot, move
  * back a slot each, as Robin Hood keeps them, each one slot nearer its
  * home: so none moves past an empty slot, and no empty slot is filled.
- * longest stays as it was, an upper bound still, as no entry moves further
- * from its home. */
+ * They are those of one stretch, so at most the shift bound's entries
+ * while the table's rekey is not spent, and that stretch only shortens, or
+ * splits where an entry comes to its home slot. longest stays as it was,
+ * an upper bound still, as no entry moves further from its home. */
 [[gnu::always_inline]]
 static inline void *hashmap_remove_slot(ld_hashmap *map, size_t idx) {
     void *removed_value = map->entries[idx].value;
@@ -852,14 +1013,6 @@ bool ld_hashmap_contains(const ld_hashmap *map, const char *key) {
 
 size_t ld_hashmap_count(const ld_hashmap *map) {
     return map->count;
-}
-
-/* The first empty slot of a table that holds an entry. There is one, as
- * count stays below capacity. */
-static size_t hashmap_first_empty(const ld_hashmap *map) {
-    size_t slot = 0;
-    while (map->entries[slot].key != NULL) slot++;
-    return slot;
 }
 
 /*
@@ -1046,13 +1199,18 @@ void ld_hashmap_check(const ld_hashmap *map) {
      * hash are its key's; and it lies no further from its home slot than
      * longest, nor than one past the entry before it, which with the empty
      * slot before each run gives Robin Hood's order, on which a probe's
-     * early stop relies. */
-    size_t occupied = 0;
+     * early stop relies. stretch counts the entries past their home slots
+     * up to slot i, longest_stretch the most it has counted, and leading
+     * those from slot 0 on, set at the first slot that ends a stretch: a
+     * stretch at the end of the table goes on into the one at its start. */
+    size_t occupied = 0, stretch = 0, longest_stretch = 0, leading = SIZE_MAX;
     for (size_t i = 0; i < capacity; i++) {
         const ld_hashmap_entry *entry = &map->entries[i];
         if (entry->key == NULL) {
             if (entry->value != NULL || entry->hash != 0 || entry->length != 0)
                 ld_trap("ld_hashmap_check", "an empty slot that is not all zero");
+            if (leading == SIZE_MAX) leading = stretch;
+            stretch = 0;
             continue;
         }
         occupied++;
@@ -1065,15 +1223,29 @@ void ld_hashmap_check(const ld_hashmap *map) {
         size_t distance = hashmap_distance(map->entries, i, capacity);
         if (distance > map->longest)
             ld_trap("ld_hashmap_check", "an entry further from its home slot than the map's longest distance");
-        if (distance == 0) continue;
+        if (distance == 0) {
+            if (leading == SIZE_MAX) leading = stretch;
+            stretch = 0;
+            continue;
+        }
         size_t before = (i - 1) & (capacity - 1);
         if (map->entries[before].key == NULL)
             ld_trap("ld_hashmap_check", "an entry past its home slot, after an empty slot, where a probe for its key stops");
         if (distance > hashmap_distance(map->entries, before, capacity) + 1)
             ld_trap("ld_hashmap_check", "an entry further from its home slot than one past the entry before it, "
                                         "where a probe for its key stops");
+        if (++stretch > longest_stretch) longest_stretch = stretch;
     }
     if (occupied != map->count) ld_trap("ld_hashmap_check", "a count that is not the number of entries");
+
+    /* The shift bound: a set of a new key that leaves a stretch past it
+     * spends the table's rekey, and a removal or a growth from a table
+     * whose rekey is not spent never makes one. The count holds, so some
+     * slot ended a stretch, and leading is set. */
+    if (capacity != 0 && stretch + leading > longest_stretch) longest_stretch = stretch + leading;
+    if (longest_stretch > LD_HASHMAP_SHIFT_BOUND && !map->rekey_spent)
+        ld_trap("ld_hashmap_check", "a stretch of entries past their home slots longer than the shift bound, "
+                                    "with the table's rekey not spent");
 }
 
 /* ========================================================================

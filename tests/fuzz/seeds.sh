@@ -169,6 +169,70 @@ seed hashmap overwrites
     b 4 0              # ITERATE
 } >> "$file"
 
+# run N: the 3 bytes of the key "r" and N, below 2^14, as 7 bits a byte,
+# each with its high bit set, so no byte is 0. Under weak_hashmap's hash
+# (tests/fuzz/weak_hashmap.c), in a map whose key's first byte is even, as
+# the first map's is, its home slot is N in every table of more slots;
+# under model_hashmap's, it is a key like any other. With more bytes after
+# it, to an odd length, it is another key of the same home slot.
+run() { b 114 $((128 | ($1 >> 7 & 127))) $((128 | ($1 & 127))); }
+
+seed hashmap shift-run
+{
+    # 1,300 keys, of home slots 0 to 1,299 under weak_hashmap's hash, each
+    # in its home slot in a table of 2,048 slots; then one more of home
+    # slot 0, which moves the 1,299 after slot 0 on a slot, into a stretch
+    # past the shift bound, and the first map, of the caller's key, notes
+    # its rekey skipped. Then that key removed, which moves them back, and
+    # set again.
+    i=0
+    while [ $i -lt 1300 ]; do
+        b 0 6; run $i; b 1     # SET "r" and i
+        i=$((i + 1))
+    done
+    b 0 10; run 0; t zz; b 1   # SET another key of home slot 0
+    b 3 10; run 0; t zz        # REMOVE it
+    b 0 10; run 0; t zz; b 1   # SET it again
+    b 1 6; run 650             # GET one of the run
+    b 8; u64 0x11111111 0x11111111   # REMOVE_IF some
+    b 4 0                      # ITERATE
+} >> "$file"
+
+seed hashmap shift-run-random-key
+{
+    # As shift-run, in a map of ld_hashmap_create, whose key from the
+    # kernel lays out the run, or not, as its first byte is even or odd:
+    # where it does, the map rekeys at the key that passes the shift bound.
+    b 7 0                      # DESTROY, to a map of ld_hashmap_create
+    i=0
+    while [ $i -lt 1300 ]; do
+        b 0 6; run $i; b 1
+        i=$((i + 1))
+    done
+    b 0 10; run 0; t zz; b 1
+    b 3 10; run 0; t zz
+    b 4 0
+} >> "$file"
+
+seed hashmap shift-stretch
+{
+    # Keys of home slots 0, 0, 1, 2 and on, set in that order: each lies a
+    # slot past its home but the first, in one stretch, and no set moves an
+    # entry; the set that makes the stretch longer than the shift bound
+    # notes the rekey skipped. Then the first key removed, which moves the
+    # stretch back, each entry to its home slot.
+    b 0 6; run 0; b 1          # SET "r" and 0
+    b 0 10; run 0; t zz; b 1   # SET another key of home slot 0
+    i=1
+    while [ $i -lt 1200 ]; do
+        b 0 6; run $i; b 1
+        i=$((i + 1))
+    done
+    b 3 6; run 0               # REMOVE the first
+    b 0 6; run 0; b 1          # SET it again
+    b 4 0
+} >> "$file"
+
 # --- diff_siphash: a key, an offset and a message (see diff_siphash.c) ---
 #
 # 16 bytes of key, a byte whose low 3 bits are the offset of the key and

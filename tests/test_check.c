@@ -18,6 +18,7 @@
 
 #include "test.h"
 #include "regress/misuse.h"
+#include "../src/internal.h"   /* ld_siphash13, ld_hashmap_rekeys and the shift bound, for the stretch maps */
 #include <lightc/format.h>
 #include <lightc/string.h>
 #include <lightc/thread.h>
@@ -293,13 +294,59 @@ static void test_hashmap_check_returns_through_its_life(void) {
 /* --- Each invariant broken --- */
 
 /* Where a case breaks the map: a map of ld_hashmap_create with no table;
- * one of 90 keys in 128 slots; or that one inside a pass, of iterate or
- * of clear. */
-enum map_start { MAP_NONE, MAP_FULL, MAP_IN_ITERATE, MAP_IN_CLEAR };
+ * one of 90 keys in 128 slots; that one inside a pass, of iterate or of
+ * clear; or a map of make_stretch_map below, its stretch from slot 1 or
+ * round the end of the table. */
+enum map_start { MAP_NONE, MAP_FULL, MAP_IN_ITERATE, MAP_IN_CLEAR, MAP_STRETCH, MAP_STRETCH_ROUND };
 
 #define MAP_KEYS 90
 
 static ld_hashmap broken_map;
+
+/* A map of the caller's key, in 2,048 slots: STRETCH_RUN keys of the home
+ * slots from first on, one each, set in that order so each lies in its
+ * home slot; then another of home slot first, whose set moves every one
+ * after it on a slot, into a stretch of STRETCH_RUN entries past their
+ * home slots, past the shift bound. The map notes a rekey skipped, and
+ * its table's rekey is spent. MAP_STRETCH's starts at slot 0, and
+ * MAP_STRETCH_ROUND's half its run before the end of the table, so its
+ * stretch goes on round into slot 0. Each is made once, in the test, as
+ * its keys take some 16,000 hashes to find, and each case's child starts
+ * from a copy of it. */
+#define STRETCH_SLOTS 2048
+#define STRETCH_RUN   1200
+
+static ld_hashmap stretch_maps[2];
+static const size_t stretch_first[2] = { 0, STRETCH_SLOTS - STRETCH_RUN / 2 };
+
+static bool make_stretch_map(ld_hashmap *map, size_t first) {
+    static char keys[STRETCH_RUN + 1][12];
+    bool have[STRETCH_RUN] = {};
+    size_t found = 0;
+    bool second = false;
+    char buf[12];
+    for (uintptr_t n = 0; n < 1000000 && (found < STRETCH_RUN || !second); n++) {
+        numbered_key(buf, sizeof buf, "s", n);
+        size_t home = (size_t)ld_siphash13(reference_key, buf, lc_string_length(buf)) & (STRETCH_SLOTS - 1);
+        size_t place = (home - first) & (STRETCH_SLOTS - 1);
+        if (place >= STRETCH_RUN) continue;
+        if (!have[place]) {
+            lc_bytes_copy(keys[place], buf, sizeof buf);
+            have[place] = true;
+            found++;
+        } else if (place == 0 && !second) {
+            lc_bytes_copy(keys[STRETCH_RUN], buf, sizeof buf);
+            second = true;
+        }
+    }
+    if (found < STRETCH_RUN || !second) return false;
+    *map = ld_hashmap_create_keyed(reference_key);
+    for (size_t i = 0; i <= STRETCH_RUN; i++)
+        if (lc_is_err(ld_hashmap_set(map, keys[i], NULL))) return false;
+    size_t skipped;
+    return map->capacity == STRETCH_SLOTS && ld_hashmap_rekeys(map, &skipped) == 0 && skipped == 1 &&
+           map->rekey_spent && map->longest == 1 && STRETCH_RUN > LD_HASHMAP_SHIFT_BOUND;
+}
 
 /* How far the entry in slot i lies past its home slot. */
 static size_t slot_distance(const ld_hashmap *map, size_t i) {
@@ -363,6 +410,9 @@ static void map_past_unspent(ld_hashmap *map)  { map->longest = 100; }
 static void map_spent(ld_hashmap *map)         { map->rekey_spent = true; }
 static void map_skipped_4(ld_hashmap *map)     { map->rekeys_skipped = 4; }
 static void map_callers_key(ld_hashmap *map)   { map->callers_key = true; }
+/* A stretch map, its stretch past the shift bound, as if no set had spent
+ * the table's rekey for it. */
+static void map_unspent(ld_hashmap *map)       { map->rekey_spent = false; }
 
 /* The longest distance of the map's entries, one less than any entry's:
  * the entry furthest from its home slot, of 1 slot or more in MAP_FULL's
@@ -428,6 +478,10 @@ static const struct {
     { MAP_FULL,       map_swapped,       "an entry further from its home slot than one past the entry before it, "
                                          "where a probe for its key stops" },
     { MAP_FULL,       map_count_less,    "a count that is not the number of entries" },
+    { MAP_STRETCH,    map_unspent,       "a stretch of entries past their home slots longer than the shift bound, "
+                                         "with the table's rekey not spent" },
+    { MAP_STRETCH_ROUND, map_unspent,    "a stretch of entries past their home slots longer than the shift bound, "
+                                         "with the table's rekey not spent" },
 };
 static size_t map_case;
 
@@ -456,6 +510,9 @@ static int32_t map_broken(void) {
     enum map_start start = map_cases[map_case].start;
     if (start == MAP_NONE) {
         broken_map = ld_hashmap_create();
+    } else if (start == MAP_STRETCH || start == MAP_STRETCH_ROUND) {
+        broken_map = stretch_maps[start == MAP_STRETCH_ROUND];
+        if (broken_map.capacity != STRETCH_SLOTS) return MISUSE_STEP_SETUP;
     } else {
         broken_map = ld_hashmap_create_keyed(reference_key);
         if (!map_fill(&broken_map, "k", MAP_KEYS) || broken_map.capacity != 128) return MISUSE_STEP_SETUP;
@@ -485,8 +542,14 @@ static void test_hashmap_check_cases_find_their_slots(void) {
 }
 
 static void test_hashmap_check_traps_on_each_invariant_broken(void) {
+    for (size_t i = 0; i < 2; i++) {
+        TEST_REQUIRE(make_stretch_map(&stretch_maps[i], stretch_first[i]));
+        ld_hashmap_check(&stretch_maps[i]);
+    }
+    TEST_REQUIRE(stretch_maps[1].entries[STRETCH_SLOTS - 1].key != NULL && stretch_maps[1].entries[0].key != NULL);
     for (map_case = 0; map_case < sizeof map_cases / sizeof map_cases[0]; map_case++)
         expect_broken(map_broken, "ld_hashmap_check", map_cases[map_case].why);
+    for (size_t i = 0; i < 2; i++) ld_hashmap_destroy(&stretch_maps[i]);
 }
 
 /* ========================================================================

@@ -370,8 +370,9 @@ ${*:+  libs = $*
     # The targets, one line each. tests/fuzz/<name>.c says what each
     # compares, with what, and the differences it allows. weak_hashmap is
     # model_hashmap again, over its corpus, with the map's hash wrapped by
-    # one that piles keys up, so the map passes its probe bound and
-    # rekeys; and ld_hashmap_destroy wrapped, to count the rekeys.
+    # one that piles keys up or lays them out along a run, so the map
+    # passes its probe bound or its shift bound and rekeys; and
+    # ld_hashmap_destroy wrapped, to count the rekeys.
     hosted_target model_hashmap
     hosted_target weak_hashmap -Wl,--wrap=ld_siphash13 -Wl,--wrap=ld_hashmap_destroy
     hosted_target diff_siphash

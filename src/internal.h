@@ -114,14 +114,28 @@ bool ld_hashmap_grown_size(size_t capacity, size_t *slots, size_t *bytes);
 size_t ld_hashmap_probe_bound(size_t capacity);
 
 /*
+ * The shift bound: 1,152, the most entries a stretch of a map's table may
+ * hold, entries in consecutive slots each past its home slot, before
+ * ld_hashmap_set takes the map's key as known, and rekeys the map, with
+ * the same once for each table as the probe bound. A removal moves the
+ * entries of one stretch, and a set of a new key moves on entries into
+ * one, so while the table's rekey is not spent, neither moves more. It is
+ * the same at every capacity, and above the 768 entries a table of 1,024
+ * slots holds, so no smaller table reaches it. src/containers.c gives the
+ * reason for it, beside its use. It is here so that the tests compare a
+ * map's stretches with the bound the map uses.
+ */
+#define LD_HASHMAP_SHIFT_BOUND ((size_t)1152)
+
+/*
  * The rekeys ld_hashmap_set made in map since ld_hashmap_create,
  * ld_hashmap_create_keyed or ld_hashmap_destroy last left it empty, and,
- * in *skipped, those that the probe bound called for and the map did not
- * make: its table or its key could not be had, or the key is the
- * caller's. Each table of the map spends at most one, made or skipped, so
- * the two together are at most the tables it has had, of 16 slots up to
- * its capacity. They are for the tests: the program's own concern is only
- * that the map works, rekeyed or not.
+ * in *skipped, those that the probe bound or the shift bound called for
+ * and the map did not make: its table or its key could not be had, or the
+ * key is the caller's. Each table of the map spends at most one, made or
+ * skipped, so the two together are at most the tables it has had, of 16
+ * slots up to its capacity. They are for the tests: the program's own
+ * concern is only that the map works, rekeyed or not.
  *
  * It reads the map and nothing else, allocates nothing and makes no
  * system call. A NULL map or skipped is undefined.

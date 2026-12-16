@@ -1,13 +1,16 @@
 /*
- * test_probe_bound.c — the hash map's probe bound, and the rekey it calls
- * for (<lightdata/hashmap.h>, "The probe bound").
+ * test_probe_bound.c — the hash map's probe bound and shift bound, and
+ * the rekey they call for (<lightdata/hashmap.h>, "The probe bound, and
+ * the shift bound").
  *
  * A map keeps the longest distance of its entries past their home slots.
- * When a set of a new key takes it past the probe bound, a map of
- * ld_hashmap_create takes a new key and moves every entry under it, once
- * for each table; a map of ld_hashmap_create_keyed only counts it. These
- * check that random keys stay far below the bound; that the longest
- * distance is kept as the map says; and, with a hash that piles keys up,
+ * When a set of a new key takes it past the probe bound, or leaves a
+ * stretch, entries in consecutive slots each past its home slot, longer
+ * than the shift bound, a map of ld_hashmap_create takes a new key and
+ * moves every entry under it, once for each table; a map of
+ * ld_hashmap_create_keyed only counts it. These check that random keys
+ * stay far below both bounds; that the longest distance is kept as the map
+ * says; and, with a hash that piles keys up or lays them out along a run,
  * that a map whose key is known rekeys and its keys spread out, that it
  * rekeys once for each table and no more, that it never replaces a
  * caller's key, that a rekey that cannot have its table or its key is
@@ -67,10 +70,13 @@ static bool same_key(const uint8_t *a, const uint8_t *b) {
 
 /* Under HASH_KNOWN_KEYS, keys that begin with 'x' pile up under
  * known_keys[0], and keys that begin with 'y' under known_keys[1], as keys
- * chosen by one who knows that key could; every other key, and those keys
- * under every other key, hash as SipHash-1-3 does. So the hash is one
- * function of the key and the string, all through a test, as a map needs
- * it to be, and keys chosen for one key spread out under the next. */
+ * chosen by one who knows that key could; and the key "h<n>", n in 6
+ * digits, has home slot n under known_keys[0] in each table of more than
+ * n slots, up to 2^PILE_BITS, so such keys lay out a run. Every other key,
+ * and those keys under every other key, hash as SipHash-1-3 does. So the
+ * hash is one function of the key and the string, all through a test, as
+ * a map needs it to be, and keys chosen for one key spread out under the
+ * next. */
 static enum {
     HASH_SIPHASH,      /* SipHash-1-3, as the library has it */
     HASH_KNOWN_KEYS,   /* piled as above */
@@ -78,14 +84,29 @@ static enum {
 } hash_kind;
 static uint8_t known_keys[2][16];
 
+/* The number of "h<n>", n in 6 digits, or -1 for any other string. */
+static int64_t home_key_number(const char *string, size_t length) {
+    if (length != 7 || string[0] != 'h') return -1;
+    int64_t n = 0;
+    for (size_t i = 1; i < 7; i++) {
+        if (string[i] < '0' || string[i] > '9') return -1;
+        n = n * 10 + (string[i] - '0');
+    }
+    return n;
+}
+
 uint64_t __wrap_ld_siphash13(const uint8_t key[16], const void *data, size_t length) {
     uint64_t hash = __real_ld_siphash13(key, data, length);
     const char *string = data;
-    bool chosen = hash_kind == HASH_KNOWN_KEYS && length > 0 &&
+    uint64_t low = ((uint64_t)1 << PILE_BITS) - 1;
+    bool known = hash_kind == HASH_KNOWN_KEYS;
+    bool chosen = known && length > 0 &&
                   ((string[0] == 'x' && same_key(key, known_keys[0])) ||
                    (string[0] == 'y' && same_key(key, known_keys[1])));
     bool piled = hash_kind == HASH_PILED || chosen;
-    return piled ? hash & ~(((uint64_t)1 << PILE_BITS) - 1) : hash;
+    int64_t home = known && same_key(key, known_keys[0]) ? home_key_number(string, length) : -1;
+    if (home >= 0) return (hash & ~low) | (uint64_t)home;
+    return piled ? hash & ~low : hash;
 }
 
 /* --- The key from the kernel --- */
@@ -223,6 +244,21 @@ static size_t table_longest(const ld_hashmap *map) {
     return longest;
 }
 
+/* The most entries of map in consecutive slots each past its home slot:
+ * its longest stretch, from the slot after an empty one round the table. */
+static size_t table_stretch(const ld_hashmap *map) {
+    size_t capacity = map->capacity, start = 0, run = 0, most = 0;
+    if (capacity == 0) return 0;
+    while (map->entries[start].key != NULL) start++;
+    for (size_t k = 1; k <= capacity; k++) {
+        size_t i = (start + k) & (capacity - 1);
+        bool past = map->entries[i].key != NULL && ((i - (size_t)map->entries[i].hash) & (capacity - 1)) != 0;
+        run = past ? run + 1 : 0;
+        if (run > most) most = run;
+    }
+    return most;
+}
+
 static size_t rekeys_of(const ld_hashmap *map) {
     size_t skipped;
     return ld_hashmap_rekeys(map, &skipped);
@@ -265,6 +301,14 @@ static void test_the_bound_grows_by_two_with_each_doubling(void) {
     TEST_ASSERT(ld_hashmap_probe_bound(64) > 64 - 64 / 4);
 }
 
+/* The shift bound is 1,152 entries at every capacity, above the 768 that a
+ * table of 1,024 slots holds, so no smaller table passes it. */
+static void test_the_shift_bound_is_the_same_at_every_capacity(void) {
+    TEST_ASSERT_EQ(LD_HASHMAP_SHIFT_BOUND, (size_t)1152);
+    TEST_ASSERT(LD_HASHMAP_SHIFT_BOUND > 1024 - 1024 / 4);
+    TEST_ASSERT(LD_HASHMAP_SHIFT_BOUND < 2048 - 2048 / 4);
+}
+
 /* With LD_PARANOID, which checks a map as each set returns, in time in
  * proportion to its table, tables up to 2^11 slots, and two maps of each
  * size, where the others go to 2^16 with four. */
@@ -280,12 +324,14 @@ static void test_the_bound_grows_by_two_with_each_doubling(void) {
  * of 16 up to 2^16 slots, then churned there, a removal and a new key at a
  * time, half as many again: the longest distance each keeps is its
  * table's own after the fill, and no less than it after the churn; none
- * comes within 32 slots of the bound; and none rekeys, or skips a rekey.
- * The item's report gives a longer run: 724 million sets in 2.8 million
- * maps of up to 2^22 slots, none further than 49 slots past its home,
- * where the bound was 104. */
+ * comes within 32 slots of the probe bound, nor has a stretch of half the
+ * shift bound, after the fill or the churn; and none rekeys, or skips a
+ * rekey. src/containers.c gives longer runs: 724 million sets in 2.8
+ * million maps of up to 2^22 slots, none further than 49 slots past its
+ * home, where the bound was 104; and 644 million in 3.7 million, none of
+ * which left a stretch of more than 410 entries. */
 static void test_random_keys_stay_far_below_the_bound(void) {
-    size_t worst_margin = SIZE_MAX, not_its_own = 0, below_the_table = 0, rekeys = 0;
+    size_t worst_margin = SIZE_MAX, not_its_own = 0, below_the_table = 0, rekeys = 0, longest_stretch = 0;
     char buf[16];
     for (unsigned bits = 4; bits <= RANDOM_MAX_BITS; bits++) {
         size_t capacity = (size_t)1 << bits, keys = capacity - capacity / 4;
@@ -294,12 +340,14 @@ static void test_random_keys_stay_far_below_the_bound(void) {
             TEST_REQUIRE(set_keys(&map, "r", 0, keys));
             TEST_REQUIRE_EQ(map.capacity, capacity);
             not_its_own += map.longest != table_longest(&map);
+            if (table_stretch(&map) > longest_stretch) longest_stretch = table_stretch(&map);
             for (uintptr_t n = 0; n < keys / 2; n++) {
                 TEST_REQUIRE(ld_hashmap_remove(&map, numbered_key(buf, sizeof buf, "r", n), NULL));
                 TEST_REQUIRE_OK(ld_hashmap_set(&map, numbered_key(buf, sizeof buf, "r", keys + n), NULL));
             }
             TEST_REQUIRE_EQ(map.capacity, capacity);
             below_the_table += map.longest < table_longest(&map);
+            if (table_stretch(&map) > longest_stretch) longest_stretch = table_stretch(&map);
             size_t margin = map.longest > bound_of(&map) ? 0 : bound_of(&map) - map.longest;
             if (margin < worst_margin) worst_margin = margin;
             rekeys += rekeys_of(&map) + skipped_of(&map);
@@ -310,6 +358,7 @@ static void test_random_keys_stay_far_below_the_bound(void) {
     TEST_ASSERT_EQ(below_the_table, (size_t)0);
     TEST_ASSERT_EQ(rekeys, (size_t)0);
     TEST_ASSERT(worst_margin >= 32);
+    TEST_ASSERT(longest_stretch <= LD_HASHMAP_SHIFT_BOUND / 2);
 }
 
 /* The longest distance, in a map of the caller's key: 0 when made; after
@@ -652,11 +701,134 @@ static void test_a_rekey_without_its_key_is_skipped(void) {
     ld_hashmap_destroy(&map);
 }
 
+/* ========================================================================
+ * The shift bound, with keys laid out along a run
+ * ======================================================================== */
+
+/* Keys "h..." each in its home slot, from slot 0 on: more than the shift
+ * bound, and fewer than the 1,536 entries a table of 2,048 slots holds. */
+#define RUN 1400
+
+/* A map of ld_hashmap_create whose key one who chooses its keys knows:
+ * the keys "h000000" up to RUN lie each in its home slot, along a run
+ * from slot 0 that passes no bound. A key of home slot 0, set then, moves
+ * every one of them on a slot, into one stretch of RUN entries, past the
+ * shift bound: the set succeeds, its key added, and the map rekeys, as at
+ * the probe bound, and its keys spread out under the new key. */
+static void test_a_run_of_known_keys_makes_the_map_rekey(void) {
+    know_keys();
+    hash_kind = HASH_KNOWN_KEYS;
+    known_draws = 1;
+    ld_hashmap map = ld_hashmap_create();
+    TEST_REQUIRE(set_keys(&map, "h", 0, RUN));
+    TEST_REQUIRE_EQ(map.capacity, (size_t)2048);
+    TEST_REQUIRE(same_key(map.hash_key, known_keys[0]));
+    TEST_ASSERT_EQ(map.longest, (size_t)0);
+    TEST_ASSERT_EQ(table_stretch(&map), (size_t)0);
+    TEST_ASSERT_EQ(rekeys_of(&map), (size_t)0);
+
+    uint64_t generation = map.generation;
+    TEST_ASSERT_OK(ld_hashmap_set(&map, "x000000", (void *)1));
+    TEST_ASSERT_EQ(rekeys_of(&map), (size_t)1);
+    TEST_ASSERT_EQ(skipped_of(&map), (size_t)0);
+    TEST_ASSERT(map.rekey_spent);
+    TEST_ASSERT_EQ(draws, (size_t)2);
+    TEST_ASSERT(!same_key(map.hash_key, known_keys[0]));
+    TEST_ASSERT_EQ(map.capacity, (size_t)2048);
+    TEST_ASSERT_EQ(map.generation, generation + 1);
+    TEST_ASSERT_EQ(ld_hashmap_count(&map), (size_t)RUN + 1);
+    TEST_ASSERT(table_stretch(&map) <= LD_HASHMAP_SHIFT_BOUND / 2);
+    TEST_ASSERT_EQ(map.longest, table_longest(&map));
+    TEST_ASSERT_EQ(keys_not_found(&map, "h", RUN), (size_t)0);
+    TEST_ASSERT(ld_hashmap_get(&map, "x000000") == (void *)1);
+    ld_hashmap_check(&map);
+    ld_hashmap_destroy(&map);
+}
+
+/* The keys "x000000" and "h000000", both of home slot 0, then "h000001"
+ * on: each lies a slot past its home but the first, in one stretch from
+ * slot 1, and no set moves an entry, as each goes into the empty slot at
+ * the stretch's end. With as many as the bound in it, a removal of the
+ * first key moves every one back, the most a removal may move, each to
+ * its home slot; the same key set again moves them on into a stretch as
+ * long again. Neither passes the bound, and the map does not rekey; the
+ * next key, at the stretch's end, passes it, and the map rekeys. */
+static void test_a_stretch_made_a_key_at_a_time_makes_the_map_rekey(void) {
+    know_keys();
+    hash_kind = HASH_KNOWN_KEYS;
+    known_draws = 1;
+    ld_hashmap map = ld_hashmap_create();
+    TEST_REQUIRE_OK(ld_hashmap_set(&map, "x000000", NULL));
+    TEST_REQUIRE(set_keys(&map, "h", 0, LD_HASHMAP_SHIFT_BOUND));
+    TEST_REQUIRE_EQ(map.capacity, (size_t)2048);
+    TEST_ASSERT_EQ(map.longest, (size_t)1);
+    TEST_ASSERT_EQ(table_stretch(&map), LD_HASHMAP_SHIFT_BOUND);
+    TEST_ASSERT_EQ(rekeys_of(&map), (size_t)0);
+    ld_hashmap_check(&map);
+
+    TEST_ASSERT(ld_hashmap_remove(&map, "x000000", NULL));
+    TEST_ASSERT_EQ(table_longest(&map), (size_t)0);
+    TEST_ASSERT_EQ(table_stretch(&map), (size_t)0);
+    TEST_ASSERT_OK(ld_hashmap_set(&map, "x000000", NULL));
+    TEST_ASSERT_EQ(table_stretch(&map), LD_HASHMAP_SHIFT_BOUND);
+    TEST_ASSERT_EQ(rekeys_of(&map), (size_t)0);
+    TEST_ASSERT(same_key(map.hash_key, known_keys[0]));
+    ld_hashmap_check(&map);
+
+    TEST_ASSERT_OK(ld_hashmap_set(&map, "h001152", (void *)(LD_HASHMAP_SHIFT_BOUND + 1)));
+    TEST_ASSERT_EQ(rekeys_of(&map), (size_t)1);
+    TEST_ASSERT_EQ(draws, (size_t)2);
+    TEST_ASSERT(!same_key(map.hash_key, known_keys[0]));
+    TEST_ASSERT(table_stretch(&map) <= LD_HASHMAP_SHIFT_BOUND / 2);
+    TEST_ASSERT_EQ(keys_not_found(&map, "h", LD_HASHMAP_SHIFT_BOUND + 1), (size_t)0);
+    ld_hashmap_check(&map);
+    ld_hashmap_destroy(&map);
+}
+
+/* A map of the caller's key, with the run of the test before last and the
+ * key of home slot 0 before it: the set of that key notes a rekey skipped
+ * for the table of 2,048 slots, and the stretch stays, as the key does.
+ * The keys "h..." lie in the same slots in a table of 4,096 slots, so the
+ * growth that the key "h003000" makes places the stretch again, from slot
+ * 1: the new table, whose rekey is not spent, notes its own at once,
+ * though the key the growth's set adds lies in its home slot, far from
+ * the stretch. */
+static void test_a_growth_from_a_spent_table_finds_the_stretch_it_keeps(void) {
+    know_keys();
+    hash_kind = HASH_KNOWN_KEYS;
+    ld_hashmap map = ld_hashmap_create_keyed(known_keys[0]);
+    TEST_REQUIRE(set_keys(&map, "h", 0, RUN));
+    TEST_REQUIRE_OK(ld_hashmap_set(&map, "x000000", NULL));
+    TEST_ASSERT_EQ(map.capacity, (size_t)2048);
+    TEST_ASSERT_EQ(skipped_of(&map), (size_t)1);
+    TEST_ASSERT_EQ(rekeys_of(&map), (size_t)0);
+    TEST_ASSERT(map.rekey_spent);
+    TEST_ASSERT_EQ(table_stretch(&map), (size_t)RUN);
+    TEST_ASSERT(same_key(map.hash_key, known_keys[0]));
+    ld_hashmap_check(&map);
+
+    TEST_REQUIRE(set_keys(&map, "h", RUN, 1535));       /* 1,536 keys: the most 2,048 slots hold */
+    TEST_ASSERT_EQ(map.capacity, (size_t)2048);
+    TEST_ASSERT_EQ(skipped_of(&map), (size_t)1);
+    TEST_ASSERT_EQ(table_stretch(&map), (size_t)1535);
+    TEST_REQUIRE_OK(ld_hashmap_set(&map, "h003000", NULL));
+    TEST_ASSERT_EQ(map.capacity, (size_t)4096);
+    TEST_ASSERT_EQ(skipped_of(&map), (size_t)2);
+    TEST_ASSERT(map.rekey_spent);
+    TEST_ASSERT_EQ(table_stretch(&map), (size_t)1535);
+    TEST_ASSERT(map.entries[3000].key != NULL && lc_string_equal(map.entries[3000].key, 7, "h003000", 7));
+    TEST_ASSERT_EQ(draws, (size_t)0);
+    TEST_ASSERT_EQ(keys_not_found(&map, "h", 1535), (size_t)0);
+    ld_hashmap_check(&map);
+    ld_hashmap_destroy(&map);
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     test_init(argc, argv);
 
     TEST_RUN(test_the_bound_grows_by_two_with_each_doubling);
+    TEST_RUN(test_the_shift_bound_is_the_same_at_every_capacity);
     TEST_RUN(test_random_keys_stay_far_below_the_bound);
     TEST_RUN(test_the_longest_distance_is_kept);
 
@@ -667,6 +839,10 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_a_map_of_the_callers_key_never_rekeys);
     TEST_RUN(test_a_rekey_without_its_table_is_skipped);
     TEST_RUN(test_a_rekey_without_its_key_is_skipped);
+
+    TEST_RUN(test_a_run_of_known_keys_makes_the_map_rekey);
+    TEST_RUN(test_a_stretch_made_a_key_at_a_time_makes_the_map_rekey);
+    TEST_RUN(test_a_growth_from_a_spent_table_finds_the_stretch_it_keeps);
 
     return test_main();
 }
