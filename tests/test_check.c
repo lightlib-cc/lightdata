@@ -129,9 +129,39 @@ static void test_array_check_returns_through_its_life(void) {
     TEST_ASSERT_EQ(ld_array_reserve(&huge, 8).error, (int32_t)LC_ERR_NOMEM);
     ld_array_check(&huge);
     ld_array_destroy(&huge);
+
+    /* The ranges and the shrink: n at once, of the array's own elements
+     * too, out and back in, and the buffer given back, then freed. */
+    ld_array ranges = ld_array_create(sizeof(uint32_t));
+    uint32_t src[40];
+    for (uint32_t i = 0; i < 40; i++) src[i] = i;
+    TEST_REQUIRE_OK(ld_array_append(&ranges, src, 40));
+    ld_array_check(&ranges);
+    TEST_REQUIRE_OK(ld_array_append(&ranges, ld_array_data(&ranges), 40));
+    ld_array_check(&ranges);
+    TEST_REQUIRE_OK(ld_array_insert_range(&ranges, 10, ld_array_get(&ranges, 30), 20));
+    ld_array_check(&ranges);
+    TEST_REQUIRE_OK(ld_array_remove_range(&ranges, 5, 60));
+    ld_array_check(&ranges);
+    TEST_REQUIRE_OK(ld_array_swap_remove(&ranges, 0));
+    ld_array_check(&ranges);
+    TEST_ASSERT_EQ(ld_array_append(&ranges, src, SIZE_MAX).error, (int32_t)LC_ERR_INVAL);
+    ld_array_check(&ranges);
+    TEST_REQUIRE_OK(ld_array_shrink(&ranges));
+    ld_array_check(&ranges);
+    TEST_ASSERT_EQ(ranges.capacity, ld_array_count(&ranges));
+    ld_array_clear(&ranges);
+    TEST_REQUIRE_OK(ld_array_shrink(&ranges));
+    ld_array_check(&ranges);
+    TEST_ASSERT_NULL(ranges.data);
+    ld_array_destroy(&ranges);
 }
 
 /* --- Each invariant broken --- */
+
+/* What each checker says of an allocator that is none of lightc's. */
+#define ALLOCATOR_NOT_LIGHTCS \
+    "an allocator that is none of lightc's: a kind it does not have, or a context that does not fit its kind"
 
 /* An array of 3 elements of 4 bytes, in a buffer of 8, whole. */
 static bool array_make(ld_array *arr) {
@@ -141,6 +171,10 @@ static bool array_make(ld_array *arr) {
     return arr->capacity == 8;
 }
 
+/* The allocator: one that is all zero, as a stray write of zeros leaves
+ * it, and one of a kind lightc has with a context that kind has not. */
+static void array_allocator_0(ld_array *arr)    { arr->allocator = (lc_allocator){ .kind = 0, .context = NULL }; }
+static void array_allocator_with(ld_array *arr) { arr->allocator.context = arr; }
 static void array_drop_buffer(ld_array *arr)    { arr->data = NULL; }
 static void array_capacity_0(ld_array *arr)     { arr->capacity = 0; }
 static void array_element_size_0(ld_array *arr) { arr->element_size = 0; }
@@ -151,6 +185,8 @@ static const struct {
     void (*breaks)(ld_array *arr);
     const char *why;
 } array_cases[] = {
+    { array_allocator_0,    ALLOCATOR_NOT_LIGHTCS },
+    { array_allocator_with, ALLOCATOR_NOT_LIGHTCS },
     { array_drop_buffer,    "no buffer, but a capacity" },
     { array_capacity_0,     "a buffer, but a capacity of 0" },
     { array_element_size_0, "a buffer, for elements of size 0" },
@@ -235,8 +271,9 @@ static void check_in_clear(void *value) {
 
 /* The life of one map, checked after each call: grown through six tables,
  * given new values, emptied by removals, by iterate removing every other
- * key, by remove_if and by clear, each pass checking it inside too, then
- * destroyed, used again and destroyed again. */
+ * key, by remove_if, by a cursor's loop and by clear, each pass checking
+ * it inside too, shrunk, then destroyed, used again and destroyed
+ * again. */
 static void map_life(ld_hashmap *map) {
     pass_map = map;
     ld_hashmap_check(map);
@@ -262,10 +299,36 @@ static void map_life(ld_hashmap *map) {
     ld_hashmap_check(map);
     TEST_ASSERT_EQ(removed, (size_t)50);
 
+    /* A cursor's pass, checked as it goes, that removes every third key
+     * given and gives every other a new value; then shrinks, the first to
+     * a table of 128, the second with nothing to give back. */
+    ld_hashmap_cursor cursor = {};
+    const char *key;
+    size_t given = 0;
+    while (ld_hashmap_next(map, &cursor, &key, NULL)) {
+        ld_hashmap_check(map);
+        if (given++ % 3 == 0) TEST_ASSERT(ld_hashmap_remove(map, key, NULL));
+        else TEST_ASSERT_OK(ld_hashmap_set(map, key, (void *)7));
+        ld_hashmap_check(map);
+    }
+    ld_hashmap_check(map);
+    TEST_ASSERT_EQ(given, (size_t)100);
+    TEST_ASSERT_EQ(ld_hashmap_count(map), (size_t)66);
+    TEST_ASSERT_OK(ld_hashmap_shrink(map));
+    ld_hashmap_check(map);
+    TEST_ASSERT_EQ(map->capacity, (size_t)128);
+    TEST_ASSERT_OK(ld_hashmap_shrink(map));
+    ld_hashmap_check(map);
+    ld_hashmap_cursor stopped = {};
+    TEST_ASSERT(ld_hashmap_next(map, &stopped, &key, NULL));
+    ld_hashmap_check(map);
+    ld_hashmap_stop(map, &stopped);
+    ld_hashmap_check(map);
+
     pass_calls = 0;
     ld_hashmap_clear(map, check_in_clear);
     ld_hashmap_check(map);
-    TEST_ASSERT_EQ(pass_calls, (size_t)100);
+    TEST_ASSERT_EQ(pass_calls, (size_t)66);
     TEST_ASSERT_EQ(ld_hashmap_count(map), (size_t)0);
     ld_hashmap_clear(map, NULL);
     ld_hashmap_check(map);
@@ -273,6 +336,10 @@ static void map_life(ld_hashmap *map) {
     TEST_REQUIRE(map_fill(map, "b", 40));
     ld_hashmap_clear(map, NULL);
     ld_hashmap_check(map);
+    TEST_ASSERT_OK(ld_hashmap_shrink(map));                 /* no entries: no table */
+    ld_hashmap_check(map);
+    TEST_ASSERT_NULL(map->entries);
+    TEST_REQUIRE(map_fill(map, "b", 40));
     ld_hashmap_destroy(map);
     ld_hashmap_check(map);
     TEST_REQUIRE(map_fill(map, "c", 20));
@@ -400,6 +467,10 @@ static void map_length(ld_hashmap *map)        { map->entries[first_slot(map, tr
  * is wrong, and not the entry's place. */
 static void map_hash(ld_hashmap *map)          { map->entries[first_slot(map, true)].hash ^= (uint64_t)1 << 40; }
 static void map_count_less(ld_hashmap *map)    { map->count--; }
+/* The allocator: of a kind lightc does not have, and of an arena with no
+ * arena. */
+static void map_allocator_kind(ld_hashmap *map) { map->allocator.kind = 9; }
+static void map_allocator_none(ld_hashmap *map) { map->allocator = (lc_allocator){ .kind = LC_ALLOCATOR_ARENA, .context = NULL }; }
 /* The probe bound's fields. A table of 128 slots has a bound of 78, and
  * had three tables before it, of 16, 32 and 64 slots. MAP_FULL's map is of
  * the caller's key. */
@@ -447,6 +518,8 @@ static const struct {
     void (*breaks)(ld_hashmap *map);
     const char *why;
 } map_cases[] = {
+    { MAP_FULL,       map_allocator_kind, ALLOCATOR_NOT_LIGHTCS },
+    { MAP_NONE,       map_allocator_none, ALLOCATOR_NOT_LIGHTCS },
     { MAP_FULL,       map_capacity_0,    "a capacity of 0, but a table" },
     { MAP_NONE,       map_count,         "no table, but a count of entries" },
     { MAP_NONE,       map_passes,        "a pass going on over a map with no table" },
@@ -581,6 +654,27 @@ static void test_list_check_returns_through_its_life(void) {
     ld_list_check(&list);
     ld_list_push_back(&list, &nodes[2]);
     ld_list_check(&list);
+
+    /* Inserts beside a node, and a splice of a list in, and back out. */
+    ld_list other;
+    ld_list_init(&other);
+    ld_list_node more[4] = {0};
+    ld_list_insert_before(&list, &nodes[2], &more[0]);
+    ld_list_check(&list);
+    ld_list_insert_after(&list, &nodes[2], &more[1]);
+    ld_list_check(&list);
+    ld_list_push_back(&other, &more[2]);
+    ld_list_push_back(&other, &more[3]);
+    ld_list_splice(&list, &more[1], &other);
+    ld_list_check(&list);
+    ld_list_check(&other);
+    ld_list_splice(&other, NULL, &list);
+    ld_list_check(&list);
+    ld_list_check(&other);
+    TEST_ASSERT(ld_list_is_empty(&list));
+    ld_list_splice(&list, ld_list_front(&list), &other);
+    ld_list_check(&list);
+    ld_list_check(&other);
     while (ld_list_pop_back(&list) != NULL) ld_list_check(&list);
     TEST_ASSERT(ld_list_is_empty(&list));
     ld_list_check(&list);
@@ -676,6 +770,22 @@ static void test_ringbuf_check_returns_through_its_life(void) {
             ld_ringbuf_check(&ring);
         }
     }
+    /* The spans and n at once, round the end of the buffer. */
+    for (uint64_t round = 0; round < 5; round++) {
+        uint64_t n[5] = { round, round, round, round, round };
+        TEST_ASSERT_OK(ld_ringbuf_push_n(&ring, n, 5));
+        ld_ringbuf_check(&ring);
+        size_t count;
+        uint64_t *span = ld_ringbuf_reserve(&ring, &count);
+        if (count > 0) span[0] = round;
+        ld_ringbuf_commit(&ring, count > 0 ? 1 : 0);
+        ld_ringbuf_check(&ring);
+        (void)ld_ringbuf_peek_span(&ring, &count);
+        ld_ringbuf_release(&ring, count);
+        ld_ringbuf_check(&ring);
+        TEST_ASSERT_OK(ld_ringbuf_pop_n(&ring, n, 3));
+        ld_ringbuf_check(&ring);
+    }
     ld_ringbuf_clear(&ring);
     ld_ringbuf_check(&ring);
     ld_ringbuf_destroy(&ring);
@@ -730,6 +840,8 @@ static void test_ringbuf_check_from_the_producer_and_the_consumer(void) {
 static ld_ringbuf broken_ring;
 
 static void ring_capacity(ld_ringbuf *ring)     { ring->capacity = 8; }
+static void ring_allocator(ld_ringbuf *ring)    { ring->allocator = lc_allocator_pages(); }
+static void ring_allocator_0(ld_ringbuf *ring)  { ring->allocator = (lc_allocator){ .kind = 0, .context = NULL }; }
 static void ring_tail(ld_ringbuf *ring)         { atomic_store(&ring->tail, 1); }
 static void ring_size_0(ld_ringbuf *ring)       { ring->element_size = 0; }
 static void ring_capacity_6(ld_ringbuf *ring)   { ring->capacity = 6; }
@@ -744,7 +856,9 @@ static const struct {
     const char *why;
 } ring_cases[] = {
     { true,  ring_capacity,     "no buffer, but an element size, a capacity or a mask other than 0" },
+    { true,  ring_allocator,    "no buffer, but an allocator other than 0" },
     { true,  ring_tail,         "no buffer, but a head or a tail other than 0" },
+    { false, ring_allocator_0,  ALLOCATOR_NOT_LIGHTCS },
     { false, ring_size_0,       "a buffer, for elements of size 0" },
     { false, ring_capacity_6,   "a capacity that is not a power of 2" },
     { false, ring_mask,         "a mask that is not the capacity less 1" },
@@ -780,8 +894,9 @@ static void test_ringbuf_check_traps_on_each_invariant_broken(void) {
  * Each function that may change a structure is called on one broken
  * before the call in a way the call does not mend and does not trip on:
  * with LD_PARANOID it checks the structure as it returns, and stops the
- * program as the checker does, or, in the ring's push, pop and clear,
- * with __builtin_trap(); without LD_PARANOID it returns. The calls that
+ * program as the checker does, or, in the ring's push, pop, clear,
+ * commit, release, push_n and pop_n, with __builtin_trap(); without
+ * LD_PARANOID it returns. The calls that
  * write every field, ld_array_destroy, ld_list_init, ld_ringbuf_init and
  * ld_ringbuf_destroy, mend any break, so a break cannot show their check.
  * ======================================================================== */
@@ -797,6 +912,16 @@ static void array_call_reserve(void) { (void)ld_array_reserve(&paranoid_array, 1
 static void array_call_pop(void)     { (void)ld_array_pop(&paranoid_array, &paranoid_element); }
 static void array_call_remove(void)  { (void)ld_array_remove(&paranoid_array, 0); }
 static void array_call_clear(void)   { ld_array_clear(&paranoid_array); }
+static void array_call_append(void)  { (void)ld_array_append(&paranoid_array, &paranoid_element, 1); }
+static void array_call_insert_range(void) { (void)ld_array_insert_range(&paranoid_array, 0, &paranoid_element, 1); }
+static void array_call_remove_range(void) { (void)ld_array_remove_range(&paranoid_array, 0, 1); }
+static void array_call_swap_remove(void)  { (void)ld_array_swap_remove(&paranoid_array, 0); }
+/* A full array, which shrink leaves as it is, as it would size a block of
+ * 0 bytes for elements of size 0. */
+static void array_call_shrink(void) {
+    paranoid_array.count = paranoid_array.capacity;
+    (void)ld_array_shrink(&paranoid_array);
+}
 
 static const struct {
     void (*call)(void);
@@ -805,6 +930,9 @@ static const struct {
     { array_call_push, "ld_array_push" },       { array_call_insert, "ld_array_insert" },
     { array_call_reserve, "ld_array_reserve" }, { array_call_pop, "ld_array_pop" },
     { array_call_remove, "ld_array_remove" },   { array_call_clear, "ld_array_clear" },
+    { array_call_append, "ld_array_append" },   { array_call_insert_range, "ld_array_insert_range" },
+    { array_call_remove_range, "ld_array_remove_range" },
+    { array_call_swap_remove, "ld_array_swap_remove" }, { array_call_shrink, "ld_array_shrink" },
 };
 static size_t array_call;
 
@@ -840,6 +968,16 @@ static void map_call_iterate(void)   { ld_hashmap_iterate(&broken_map, give_noth
 static void map_call_remove_if(void) { (void)ld_hashmap_remove_if(&broken_map, give_nothing, NULL); }
 static void map_call_clear(void)     { ld_hashmap_clear(&broken_map, NULL); }
 static void map_call_destroy(void)   { ld_hashmap_destroy(&broken_map); }
+static void map_call_shrink(void)    { (void)ld_hashmap_shrink(&broken_map); }
+static void map_call_next(void) {
+    ld_hashmap_cursor cursor = {};
+    const char *key;
+    (void)ld_hashmap_next(&broken_map, &cursor, &key, NULL);
+}
+static void map_call_stop(void) {
+    ld_hashmap_cursor cursor = {};
+    ld_hashmap_stop(&broken_map, &cursor);
+}
 
 /* Breaks the length of the entry of "k000000", which none of the calls
  * above reads. */
@@ -862,6 +1000,9 @@ static const struct {
     { map_call_remove_if, "ld_hashmap_remove_if", map_length_of_k0, "an entry's length is not its key's" },
     { map_call_clear,     "ld_hashmap_clear",     map_unkeyed,      "a table, but no key" },
     { map_call_destroy,   "ld_hashmap_destroy",   map_clearing,     "ld_hashmap_clear's pass marked, with no pass going on" },
+    { map_call_shrink,    "ld_hashmap_shrink",    map_length_of_k0, "an entry's length is not its key's" },
+    { map_call_next,      "ld_hashmap_next",      map_length_of_k0, "an entry's length is not its key's" },
+    { map_call_stop,      "ld_hashmap_stop",      map_length_of_k0, "an entry's length is not its key's" },
 };
 static size_t map_call;
 
@@ -889,6 +1030,14 @@ static void list_call_push_back(void)  { ld_list_push_back(&broken_list, &parano
 static void list_call_remove(void)     { ld_list_remove(&broken_list, &list_nodes[2]); }
 static void list_call_pop_front(void)  { (void)ld_list_pop_front(&broken_list); }
 static void list_call_pop_back(void)   { (void)ld_list_pop_back(&broken_list); }
+static void list_call_insert_before(void) { ld_list_insert_before(&broken_list, &list_nodes[2], &paranoid_node); }
+static void list_call_insert_after(void)  { ld_list_insert_after(&broken_list, &list_nodes[2], &paranoid_node); }
+static ld_list paranoid_other;
+static void list_call_splice(void) {
+    ld_list_init(&paranoid_other);
+    ld_list_push_back(&paranoid_other, &paranoid_node);
+    ld_list_splice(&broken_list, &list_nodes[2], &paranoid_other);
+}
 
 static const struct {
     void (*call)(void);
@@ -897,6 +1046,8 @@ static const struct {
     { list_call_push_front, "ld_list_push_front" }, { list_call_push_back, "ld_list_push_back" },
     { list_call_remove, "ld_list_remove" },         { list_call_pop_front, "ld_list_pop_front" },
     { list_call_pop_back, "ld_list_pop_back" },
+    { list_call_insert_before, "ld_list_insert_before" }, { list_call_insert_after, "ld_list_insert_after" },
+    { list_call_splice, "ld_list_splice" },
 };
 static size_t list_call;
 
@@ -920,18 +1071,25 @@ static void test_paranoid_list(void) {
 }
 
 /* --- The ring: a capacity of 16 with a mask, and a buffer, of 8. Push,
- * pop and clear make no system call, so with LD_PARANOID their check is
- * __builtin_trap(), which writes nothing --- */
+ * pop, clear, commit, release, push_n and pop_n make no system call, so
+ * with LD_PARANOID their check is __builtin_trap(), which writes
+ * nothing --- */
 
 static void ring_call_push(void)  { uint64_t v = 1; (void)ld_ringbuf_push(&broken_ring, &v); }
 static void ring_call_pop(void)   { uint64_t v; (void)ld_ringbuf_pop(&broken_ring, &v); }
 static void ring_call_clear(void) { ld_ringbuf_clear(&broken_ring); }
+static void ring_call_commit(void)  { ld_ringbuf_commit(&broken_ring, 0); }
+static void ring_call_release(void) { ld_ringbuf_release(&broken_ring, 0); }
+static void ring_call_push_n(void)  { uint64_t v = 1; (void)ld_ringbuf_push_n(&broken_ring, &v, 1); }
+static void ring_call_pop_n(void)   { uint64_t v; (void)ld_ringbuf_pop_n(&broken_ring, &v, 1); }
 
 static const struct {
     void (*call)(void);
     const char *name;
 } ring_calls[] = {
     { ring_call_push, "ld_ringbuf_push" }, { ring_call_pop, "ld_ringbuf_pop" }, { ring_call_clear, "ld_ringbuf_clear" },
+    { ring_call_commit, "ld_ringbuf_commit" }, { ring_call_release, "ld_ringbuf_release" },
+    { ring_call_push_n, "ld_ringbuf_push_n" }, { ring_call_pop_n, "ld_ringbuf_pop_n" },
 };
 static size_t ring_call;
 

@@ -6,7 +6,7 @@
 #include <lightdata/hashmap.h>
 #include <lightdata/ringbuf.h>
 #include <lightdata/list.h>
-#include <lightc/heap.h>
+#include <lightc/allocator.h>
 #include <lightc/random.h>
 #include <lightc/string.h>
 #include <stdatomic.h>
@@ -52,9 +52,10 @@ static size_t next_power_of_2(size_t n) {
  * PARANOID line is empty, and the code is what it was without them: the
  * checkers cost a program nothing but the calls it makes itself.
  *
- * The ring's push, pop and clear promise to make no system call, so their
- * line is RINGBUF_PARANOID_NO_SYSCALL, whose check stops the program with
- * ld_trap_no_syscall, naming nothing; <lightdata/ringbuf.h> says so.
+ * The ring's push, pop, clear, push_n, pop_n, commit and release promise
+ * to make no system call, so their line is RINGBUF_PARANOID_NO_SYSCALL,
+ * whose check stops the program with ld_trap_no_syscall, naming nothing;
+ * <lightdata/ringbuf.h> says so.
  * ======================================================================== */
 
 /* ========================================================================
@@ -66,6 +67,11 @@ static size_t next_power_of_2(size_t n) {
  * ld_array_reserve checked before it allocated them. So that product,
  * and each count * element_size and index * element_size below, with
  * index <= count <= capacity, fits in a size_t.
+ *
+ * The buffer comes from the array's allocator, the one it was made with,
+ * which it keeps through destroy. It was allocated, or last reallocated,
+ * with exactly capacity * element_size bytes, so that product is the old
+ * size each reallocate and free of it passes, as lightc's allocator asks.
  * ======================================================================== */
 
 #define ARRAY_INITIAL_CAPACITY 8
@@ -81,7 +87,7 @@ static void array_check_on_return(ld_array *const *arr) {
 #define ARRAY_PARANOID(arr)
 #endif
 
-ld_array ld_array_create(size_t element_size) {
+ld_array ld_array_create_with(size_t element_size, lc_allocator allocator) {
     /* create cannot fail, so it keeps an element_size of 0, and the first
      * call that would size a buffer for it refuses it. */
     return (ld_array){
@@ -89,12 +95,14 @@ ld_array ld_array_create(size_t element_size) {
         .element_size = element_size,
         .count        = 0,
         .capacity     = 0,
+        .allocator    = allocator,
     };
 }
 
 void ld_array_destroy(ld_array *arr) {
     ARRAY_PARANOID(arr);
-    lc_heap_free(arr->data);
+    if (arr->data != NULL)
+        lc_allocator_free(arr->allocator, arr->data, arr->capacity * arr->element_size);
     arr->data     = NULL;
     arr->count    = 0;
     arr->capacity = 0;
@@ -102,9 +110,9 @@ void ld_array_destroy(ld_array *arr) {
 
 lc_result ld_array_reserve(ld_array *arr, size_t min_capacity) {
     ARRAY_PARANOID(arr);
-    /* Elements of 0 bytes need a buffer of 0 bytes, and lc_heap_reallocate
-     * to a size of 0 is a free: the buffer would go, and capacity would
-     * still claim room in it. */
+    /* Elements of 0 bytes need a buffer of 0 bytes, which no element is
+     * in: lightc's heap once took a reallocation to 0 bytes as a free, so
+     * the buffer went while capacity still claimed room in it. */
     if (arr->element_size == 0) return lc_err(LC_ERR_INVAL);
     if (min_capacity <= arr->capacity) return lc_ok(0);
 
@@ -121,7 +129,11 @@ lc_result ld_array_reserve(ld_array *arr, size_t min_capacity) {
     size_t new_size;
     if (__builtin_mul_overflow(new_cap, arr->element_size, &new_size))
         return lc_err(LC_ERR_NOMEM);
-    lc_result_ptr alloc = lc_heap_reallocate(arr->data, new_size);
+    /* With no buffer yet this allocates one; with one, the allocator keeps
+     * it as it was when it cannot give the new size. */
+    lc_result_ptr alloc = lc_allocator_reallocate(arr->allocator, arr->data,
+                                                  arr->capacity * arr->element_size, new_size,
+                                                  LD_BUFFER_ALIGNMENT);
     if (lc_ptr_is_err(alloc)) return lc_err(LC_ERR_NOMEM);
 
     arr->data     = alloc.value;
@@ -265,9 +277,168 @@ void *ld_array_data(const ld_array *arr) {
     return arr->data;
 }
 
+/* ------------------------------------------------------------------------
+ * Ranges: append, insert_range, remove_range, swap_remove and shrink.
+ *
+ * A range of n elements is n * element_size bytes. append and
+ * insert_range check that product, and that the bytes at elements end
+ * before the end of the address space, before they read any of them: a
+ * range whose size wraps is no range of memory, and is refused with
+ * LC_ERR_INVAL, as is one that lies across the edge of the array's buffer,
+ * partly in it and partly out, which no object of the caller's can. A
+ * range wholly in the buffer, its spare capacity included, is the array's
+ * own: the growth may move it with the buffer, and the shift of the tail
+ * may write over it, so it is found again by its offset after the growth,
+ * as push finds an element of its own. remove_range checks that index + n,
+ * which it never computes, is at most the count: index <= count and
+ * n <= count - index, which neither wraps.
+ *
+ * Their growth is ld_array_reserve's, to count + n elements, doubling the
+ * capacity as a run of pushes would: n elements appended cost O(n s)
+ * whatever n is, and O(s) each over a run of appends.
+ * ------------------------------------------------------------------------ */
+
+/* Where the bytes bytes at p lie against the array's buffer, its spare
+ * capacity included, for append and insert_range. */
+typedef enum {
+    ARRAY_APART,    /* none in the buffer, or bytes is 0 */
+    ARRAY_INSIDE,   /* all in it, from *off on */
+    ARRAY_ACROSS,   /* partly in it and partly out, or past the end of the address space */
+} array_range;
+
+static array_range array_range_of(const ld_array *arr, const void *p, size_t bytes, size_t *off) {
+    uintptr_t q = (uintptr_t)p, q_end;
+    if (__builtin_add_overflow(q, bytes, &q_end)) return ARRAY_ACROSS;
+    if (bytes == 0 || arr->data == NULL) return ARRAY_APART;
+    uintptr_t base = (uintptr_t)arr->data;
+    uintptr_t end = base + arr->capacity * arr->element_size;   /* the buffer is in memory: no wrap */
+    if (q_end <= base || q >= end) return ARRAY_APART;
+    if (q < base || q_end > end) return ARRAY_ACROSS;
+    *off = (size_t)(q - base);
+    return ARRAY_INSIDE;
+}
+
+/* Rotate the a + b bytes at p so that the b bytes after the first a come
+ * first, and the a after them: [A B] becomes [B A], by swaps of pieces
+ * that do not overlap (Gries and Mills, 1981). Each round swaps the
+ * shorter part into its place and leaves a smaller rotation of the rest,
+ * so every byte is swapped once or twice, with 64 bytes of stack. */
+static void array_rotate(uint8_t *p, size_t a, size_t b) {
+    while (a > 0 && b > 0) {
+        if (a <= b) {
+            /* [A B1 B2], |B2| = |A|: swap A and B2, which leaves A last,
+             * in its place, and [B2 B1] to rotate into [B1 B2]. */
+            array_swap_bytes(p, p + b, a);
+            b -= a;
+        } else {
+            /* [A1 A2 B], |A1| = |B|: swap A1 and B, which leaves B first,
+             * in its place, and [A2 A1] to rotate into [A1 A2]. */
+            array_swap_bytes(p, p + a, b);
+            p += b;
+            a -= b;
+        }
+    }
+}
+
+lc_result ld_array_append(ld_array *arr, const void *elements, size_t n) {
+    ARRAY_PARANOID(arr);
+    if (arr->element_size == 0) return lc_err(LC_ERR_INVAL);
+    if (n == 0) return lc_ok(0);
+    size_t size = arr->element_size, bytes, total, off = 0;
+    if (__builtin_mul_overflow(n, size, &bytes)) return lc_err(LC_ERR_INVAL);
+    array_range at = array_range_of(arr, elements, bytes, &off);
+    if (at == ARRAY_ACROSS) return lc_err(LC_ERR_INVAL);
+    if (__builtin_add_overflow(arr->count, n, &total)) return lc_err(LC_ERR_NOMEM);
+    lc_result r = ld_array_reserve(arr, total);
+    if (lc_is_err(r)) return r;
+    uint8_t *dst = arr->data + arr->count * size;
+    /* The array's own elements may lie in the spare capacity the new ones
+     * go to: lc_bytes_move copies them as they were. */
+    if (at == ARRAY_INSIDE) lc_bytes_move(dst, arr->data + off, bytes);
+    else lc_bytes_copy(dst, elements, bytes);
+    arr->count = total;
+    return lc_ok(0);
+}
+
+lc_result ld_array_insert_range(ld_array *arr, size_t index, const void *elements, size_t n) {
+    ARRAY_PARANOID(arr);
+    if (arr->element_size == 0 || index > arr->count) return lc_err(LC_ERR_INVAL);
+    if (n == 0) return lc_ok(0);
+    size_t size = arr->element_size, bytes, total, off = 0;
+    if (__builtin_mul_overflow(n, size, &bytes)) return lc_err(LC_ERR_INVAL);
+    array_range at = array_range_of(arr, elements, bytes, &off);
+    if (at == ARRAY_ACROSS) return lc_err(LC_ERR_INVAL);
+    if (__builtin_add_overflow(arr->count, n, &total)) return lc_err(LC_ERR_NOMEM);
+    lc_result r = ld_array_reserve(arr, total);
+    if (lc_is_err(r)) return r;
+    /* The tail, the bytes [start, end), goes to [start + bytes, end +
+     * bytes), which the reserve made sure of. */
+    uint8_t *data = arr->data;
+    size_t start = index * size, end = arr->count * size;
+    if (at == ARRAY_INSIDE) {
+        /* The elements are the array's own, at off in the buffer, which
+         * the growth may have moved: the shift could write over them
+         * before they were read. So they go past the count first, at end,
+         * whatever of them lies there, then the tail and they trade
+         * places. */
+        lc_bytes_move(data + end, data + off, bytes);
+        array_rotate(data + start, end - start, bytes);
+    } else {
+        if (end > start) lc_bytes_move(data + start + bytes, data + start, end - start);
+        lc_bytes_copy(data + start, elements, bytes);
+    }
+    arr->count = total;
+    return lc_ok(0);
+}
+
+lc_result ld_array_remove_range(ld_array *arr, size_t index, size_t n) {
+    ARRAY_PARANOID(arr);
+    if (index > arr->count || n > arr->count - index) return lc_err(LC_ERR_INVAL);
+    if (n == 0) return lc_ok(0);
+    size_t size = arr->element_size;
+    size_t start = index * size, gap = n * size, end = arr->count * size;
+    if (end - start > gap) lc_bytes_move(arr->data + start, arr->data + start + gap, end - start - gap);
+    arr->count -= n;
+    return lc_ok(0);
+}
+
+lc_result ld_array_swap_remove(ld_array *arr, size_t index) {
+    ARRAY_PARANOID(arr);
+    if (index >= arr->count) return lc_err(LC_ERR_INVAL);
+    arr->count--;
+    size_t size = arr->element_size;
+    if (index != arr->count) lc_bytes_copy(arr->data + index * size, arr->data + arr->count * size, size);
+    return lc_ok(0);
+}
+
+/* The buffer goes down to the count: freed when there is none, else
+ * reallocated to count * element_size bytes, which fits as the capacity's
+ * product did. A reallocation that fails leaves the buffer as it was, as
+ * lightc's allocator promises, and so the array. An array of element size
+ * 0 has no buffer, and its count and capacity are 0. */
+lc_result ld_array_shrink(ld_array *arr) {
+    ARRAY_PARANOID(arr);
+    if (arr->count == arr->capacity) return lc_ok(0);   /* no buffer, or a full one */
+    size_t size = arr->element_size;
+    if (arr->count == 0) {
+        lc_allocator_free(arr->allocator, arr->data, arr->capacity * size);
+        arr->data = NULL;
+        arr->capacity = 0;
+        return lc_ok(0);
+    }
+    lc_result_ptr alloc = lc_allocator_reallocate(arr->allocator, arr->data, arr->capacity * size,
+                                                  arr->count * size, LD_BUFFER_ALIGNMENT);
+    if (lc_ptr_is_err(alloc)) return lc_err(LC_ERR_NOMEM);
+    arr->data = alloc.value;
+    arr->capacity = arr->count;
+    return lc_ok(0);
+}
+
 /* The invariants of the section's comment, in the order <lightdata/array.h>
  * lists them. Nothing here is undefined for any value of the fields. */
 void ld_array_check(const ld_array *arr) {
+    if (!ld_allocator_sound(arr->allocator))
+        ld_trap("ld_array_check", "an allocator that is none of lightc's: a kind it does not have, or a context that does not fit its kind");
     if (arr->data == NULL) {
         if (arr->capacity != 0) ld_trap("ld_array_check", "no buffer, but a capacity");
     } else {
@@ -299,13 +470,21 @@ void ld_array_check(const ld_array *arr) {
  * its bytes: so no probe scans a key for its end, and only an entry of
  * the same 64-bit hash and length has its bytes read.
  *
+ * The table and the keys' copies come from the map's allocator, the one
+ * it was made with, which it keeps through destroy. A table of capacity
+ * slots was allocated with exactly capacity * sizeof an entry bytes, and a
+ * key's copy with its length + 1, its NUL, which its entry keeps: those
+ * are the old sizes each free passes, as lightc's allocator asks. Its
+ * tables are allocated zeroed, which every kind of allocator does.
+ *
  * Two invariants bound the arithmetic below, beside the checks in
  * ld_hashmap_grown_size:
  *   - A table of capacity slots was allocated, so capacity * sizeof an
  *     entry fits in a size_t, and capacity is far below SIZE_MAX.
  *   - count stays at most 3/4 of capacity, as only a set of a key the map
  *     does not hold adds an entry, and it grows the table first when it
- *     must. So count + 1 does not wrap, every table has an empty slot, and
+ *     must, and a shrink makes a table that holds the entries so. So
+ *     count + 1 does not wrap, every table has an empty slot, and
  *     each walk along the slots below meets one, or stops sooner, within
  *     capacity steps: a distance is below capacity.
  *
@@ -318,19 +497,21 @@ void ld_array_check(const ld_array *arr) {
  *
  * The longest distance. longest is at least the distance of every entry:
  * each write of an entry into a slot, by hashmap_place, gives the distance
- * it writes, and the most of them is kept. A growth and a rekey place
- * every entry anew, into a table of no entries, and longest is then the
- * most of those, the table's own; ld_hashmap_clear empties the table and
+ * it writes, and the most of them is kept. A growth, a shrink and a rekey
+ * place every entry anew, into a table of no entries, and longest is then
+ * the most of those, the table's own; ld_hashmap_clear empties the table and
  * sets it to 0. A removal moves entries back, each a slot nearer home, and
  * leaves longest as it was: an upper bound, not the table's own, which a
  * probe needs no more than. Where a set of a new key takes it past the
  * probe bound, hashmap_bound_passed rekeys the map, or counts it skipped,
- * once for each table: rekey_spent says the table did, and only a growth,
- * which makes a new table, sets it back. So a rekey, at a cost in
- * proportion to the table, comes at most once for each growth, whose own
- * cost is of the same order, whatever keys are set. A rekey moves every
- * entry, as a growth does, and comes, as a growth does, only in a set of
- * a key the map does not hold, which no pass allows: never inside a pass.
+ * once for each table: rekey_spent says the table did, and only a growth
+ * or a shrink, which make a new table, set it back. So a rekey, at a cost
+ * in proportion to the table, comes at most once for each growth or
+ * shrink, whose own cost is of the same order, whatever keys are set. A
+ * shrink that passes a bound spends its table's rekey at once, as a set
+ * would ("The shrink", below). A rekey moves every entry, as a growth
+ * does, and comes, as a growth does, only in a set of a key the map does
+ * not hold or in a shrink, which no pass allows: never inside a pass.
  *
  * The stretches. A stretch is a run of entries in consecutive slots, each
  * past its home slot, with an entry in its home slot or an empty slot on
@@ -345,7 +526,8 @@ void ld_array_check(const ld_array *arr) {
  * takes the map's key as known (hashmap_stretch_past), and calls for the
  * table's rekey, the same one the probe bound calls for. Only a set of a
  * new key makes a stretch longer, as a removal splits or shortens the one
- * it moves, and a clear leaves none. A growth places every entry anew, and
+ * it moves, and a clear leaves none; a shrink makes a new table, whose
+ * stretches it measures ("The shrink", below). A growth places every entry anew, and
  * needs no look at its new table's stretches while the old table's rekey
  * was not spent. An entry lies past its home slot just when an entry of a
  * home slot before its own is carried into its slot, and how many are
@@ -366,11 +548,14 @@ void ld_array_check(const ld_array *arr) {
  *
  * A pass, <lightdata/hashmap.h> says, is ld_hashmap_iterate,
  * ld_hashmap_remove_if or ld_hashmap_clear while it calls the caller's
- * function. passes counts those going on, one inside another, and each
- * call that would add or remove an entry refuses, by ld_trap, while it is
- * not 0, but one: ld_hashmap_remove of the slot in pass_slot, which the
- * one pass of ld_hashmap_iterate sets before each call of its function,
- * and the removal then sets to SIZE_MAX, so the pass knows to look at that
+ * function, or a cursor's, from the ld_hashmap_next that begins it to the
+ * ld_hashmap_next or ld_hashmap_stop that ends it ("The cursor", below).
+ * passes counts those going on, one inside another, and each call that
+ * would add, remove or move an entry refuses, by ld_trap, while it is not
+ * 0, but one: ld_hashmap_remove of the slot in pass_slot, which the one
+ * pass of ld_hashmap_iterate sets before each call of its function, as a
+ * cursor's pass begun alone does as ld_hashmap_next gives each entry, and
+ * the removal then sets to SIZE_MAX, so the pass knows to look at that
  * slot again. A new value for a key the map holds moves no entry, so the
  * passes of ld_hashmap_iterate and ld_hashmap_remove_if allow it. That of
  * ld_hashmap_clear allows no change at all, a new value among them, while
@@ -380,9 +565,10 @@ void ld_array_check(const ld_array *arr) {
  * replaced for one it was not given yet. clearing is a flag, not a count,
  * as ld_hashmap_clear is refused inside any other pass, its own among
  * them. generation moves on with each entry added or removed but that one
- * removal, so a pass that finds it moved after its function returned
- * knows the map changed by a path that did not check passes, and stops
- * the program too.
+ * removal, and with each shrink, which moves every entry, so a pass that
+ * finds it moved after its function returned, or a cursor at its next
+ * call, knows the map changed by a path that did not check passes, and
+ * stops the program too.
  *
  * Between the map's calls, and whenever a pass calls the caller's
  * function, the map also holds these, which ld_hashmap_check reads: an
@@ -418,9 +604,19 @@ static void hashmap_check_on_return(ld_hashmap *const *map) {
  * inside a pass over the map, which it refuses with ld_trap. */
 #define HASHMAP_IN_A_PASS                                                          \
     "called inside a pass over the same map, of ld_hashmap_iterate, "              \
-    "ld_hashmap_remove_if or ld_hashmap_clear, which allows no change but a new "  \
-    "value for a key the map holds, outside ld_hashmap_clear's pass, and the "     \
-    "removal of the key ld_hashmap_iterate gave its function"
+    "ld_hashmap_remove_if, ld_hashmap_clear or a cursor of ld_hashmap_next, "      \
+    "which allows no change but a new value for a key the map holds, outside "     \
+    "ld_hashmap_clear's pass, and the removal of the key ld_hashmap_iterate "      \
+    "gave its function, or ld_hashmap_next gave last, in the one pass going on"
+
+/* What a pass that calls a function of the caller's says, after its name,
+ * when the function returns with more or fewer passes going on than when
+ * it was called: it began a cursor's pass that it did not end, which the
+ * changes of the pass that called it would then skew, or ended one that
+ * began outside it. */
+#define HASHMAP_PASS_LEFT                                                          \
+    "its function began a cursor's pass over the same map that was not over "     \
+    "when it returned, or ended one that began outside it"
 
 /* What ld_hashmap_set says, after its name, inside ld_hashmap_clear's pass,
  * which allows no change at all, a new value for a key the map holds
@@ -560,10 +756,10 @@ static uint64_t hashmap_hash(const ld_hashmap *map, const char *key, size_t leng
     return ld_siphash13(map->hash_key, key, length);
 }
 
-/* A heap copy of key, its length bytes and its NUL, or NULL. Those bytes
- * are in memory, so length + 1 does not wrap. */
-static char *hashmap_copy_key(const char *key, size_t length) {
-    lc_result_ptr alloc = lc_heap_allocate(length + 1);
+/* A copy of key, its length bytes and its NUL, from the map's allocator,
+ * or NULL. Those bytes are in memory, so length + 1 does not wrap. */
+static char *hashmap_copy_key(const ld_hashmap *map, const char *key, size_t length) {
+    lc_result_ptr alloc = lc_allocator_allocate(map->allocator, length + 1, 1);
     if (lc_ptr_is_err(alloc)) return NULL;
     char *copy = alloc.value;
     lc_bytes_copy(copy, key, length + 1);
@@ -713,14 +909,36 @@ bool ld_hashmap_grown_size(size_t capacity, size_t *slots, size_t *bytes) {
     return true;
 }
 
-/* The table a map of capacity slots grows to, all its slots empty, and
- * its count of slots in *slots; NULL when its size does not fit in a
- * size_t, or the heap cannot give it. */
-static ld_hashmap_entry *hashmap_new_table(size_t capacity, size_t *slots) {
-    size_t bytes;
-    if (!ld_hashmap_grown_size(capacity, slots, &bytes)) return NULL;
-    lc_result_ptr alloc = lc_heap_allocate_zeroed(bytes);
+/* The size in bytes of the map's table, of capacity slots, which was
+ * allocated, so it fits; 0 with no table. */
+static size_t hashmap_table_bytes(const ld_hashmap *map) {
+    return map->capacity * sizeof(ld_hashmap_entry);
+}
+
+/* A table of slots slots, all empty, from the map's allocator, or NULL
+ * when it cannot give it. bytes is its size, which fits. */
+static ld_hashmap_entry *hashmap_allocate_table(const ld_hashmap *map, size_t bytes) {
+    lc_result_ptr alloc = lc_allocator_allocate_zeroed(map->allocator, bytes, _Alignof(ld_hashmap_entry));
     return lc_ptr_is_err(alloc) ? NULL : alloc.value;
+}
+
+/* Free a table that the map's allocator gave, of slots slots. */
+static void hashmap_free_table(const ld_hashmap *map, ld_hashmap_entry *table, size_t slots) {
+    lc_allocator_free(map->allocator, table, slots * sizeof(ld_hashmap_entry));
+}
+
+/* Free the copy of the key of entry, which holds one. */
+static void hashmap_free_key(const ld_hashmap *map, const ld_hashmap_entry *entry) {
+    lc_allocator_free(map->allocator, entry->key, entry->length + 1);
+}
+
+/* The table the map grows to, all its slots empty, and its count of
+ * slots in *slots; NULL when its size does not fit in a size_t, or the
+ * map's allocator cannot give it. */
+static ld_hashmap_entry *hashmap_new_table(const ld_hashmap *map, size_t *slots) {
+    size_t bytes;
+    if (!ld_hashmap_grown_size(map->capacity, slots, &bytes)) return NULL;
+    return hashmap_allocate_table(map, bytes);
 }
 
 /* Place each entry of the map's table in table, of slots slots, all empty:
@@ -750,7 +968,7 @@ static size_t hashmap_place_all(const ld_hashmap *map, ld_hashmap_entry *table, 
 static bool hashmap_move_to(ld_hashmap *map, ld_hashmap_entry *table, size_t slots) {
     bool spent = map->rekey_spent;
     size_t longest = hashmap_place_all(map, table, slots, NULL);
-    lc_heap_free(map->entries);
+    if (map->entries != NULL) hashmap_free_table(map, map->entries, map->capacity);
     map->entries     = table;
     map->capacity    = slots;
     map->longest     = longest;
@@ -777,17 +995,16 @@ static bool hashmap_move_to(ld_hashmap *map, ld_hashmap_entry *table, size_t slo
  */
 static bool hashmap_rehash_under_a_new_key(ld_hashmap *map) {
     /* A table of map->capacity slots was allocated: its size fits. */
-    lc_result_ptr alloc = lc_heap_allocate_zeroed(map->capacity * sizeof(ld_hashmap_entry));
-    if (lc_ptr_is_err(alloc)) return false;
-    ld_hashmap_entry *table = alloc.value;
+    ld_hashmap_entry *table = hashmap_allocate_table(map, hashmap_table_bytes(map));
+    if (table == NULL) return false;
     uint8_t key[sizeof map->hash_key];
     if (lc_is_err(lc_random_bytes(key, sizeof key))) {
         ld_wipe(key, sizeof key);   /* none of it is to be used */
-        lc_heap_free(table);
+        hashmap_free_table(map, table, map->capacity);
         return false;
     }
     map->longest = hashmap_place_all(map, table, map->capacity, key);
-    lc_heap_free(map->entries);
+    hashmap_free_table(map, map->entries, map->capacity);
     map->entries = table;
     ld_wipe(map->hash_key, sizeof map->hash_key);
     lc_bytes_copy(map->hash_key, key, sizeof key);
@@ -797,14 +1014,15 @@ static bool hashmap_rehash_under_a_new_key(ld_hashmap *map) {
 
 /* A set of a new key took the map's longest distance past the probe bound,
  * or left a stretch past the shift bound, or grew the table into one that
- * has such a stretch, and the table's rekey is not spent: spend it, by a
- * rekey, which places every entry anew under the new key, or by a skip
- * when the key is the caller's, which the map never replaces, or the rekey
- * cannot be done. Each count stays below 2^8, at most one for each table
- * since the map was made or destroyed: a capacity is a power of two from
- * 16 whose table's size in bytes fits in a size_t, so there are at most
- * 55 of them, 2^4 to 2^58 slots of 32 bytes. Kept out of
- * ld_hashmap_set's code, as it is rare. */
+ * has such a stretch, or a shrink made one that passes either, and the
+ * table's rekey is not spent: spend it, by a rekey, which places every
+ * entry anew under the new key, or by a skip when the key is the caller's,
+ * which the map never replaces, or the rekey cannot be done. Each count
+ * stays below 2^8, at most one for each table since the map was made,
+ * destroyed or shrunk, each larger than the one before: a capacity is a
+ * power of two from 16 whose table's size in bytes fits in a size_t, so
+ * there are at most 55 of them, 2^4 to 2^58 slots of 32 bytes. Kept out
+ * of ld_hashmap_set's code, as it is rare. */
 [[gnu::noinline, gnu::cold]]
 static void hashmap_bound_passed(ld_hashmap *map) {
     map->rekey_spent = true;
@@ -817,7 +1035,7 @@ size_t ld_hashmap_rekeys(const ld_hashmap *map, size_t *skipped) {
     return map->rekeys;
 }
 
-ld_hashmap ld_hashmap_create(void) {
+ld_hashmap ld_hashmap_create_with(lc_allocator allocator) {
     ld_hashmap map = {
         .entries    = NULL,
         .capacity   = 0,
@@ -833,12 +1051,13 @@ ld_hashmap ld_hashmap_create(void) {
         .rekey_spent = false,
         .rekeys     = 0,
         .rekeys_skipped = 0,
+        .allocator  = allocator,
     };
     return map;
 }
 
-ld_hashmap ld_hashmap_create_keyed(const uint8_t key[16]) {
-    ld_hashmap map = ld_hashmap_create();
+ld_hashmap ld_hashmap_create_keyed_with(const uint8_t key[16], lc_allocator allocator) {
+    ld_hashmap map = ld_hashmap_create_with(allocator);
     lc_bytes_copy(map.hash_key, key, sizeof map.hash_key);
     map.keyed = true;
     map.callers_key = true;
@@ -846,15 +1065,15 @@ ld_hashmap ld_hashmap_create_keyed(const uint8_t key[16]) {
 }
 
 /* The generation goes on counting, and is not set back to 0, so that what
- * held the map's generation before sees a change. */
+ * held the map's generation before sees a change. The allocator stays. */
 void ld_hashmap_destroy(ld_hashmap *map) {
     HASHMAP_PARANOID(map);
     if (map->passes != 0) ld_trap("ld_hashmap_destroy", HASHMAP_IN_A_PASS);
     if (map->entries) {
         for (size_t i = 0; i < map->capacity; i++) {
-            lc_heap_free(map->entries[i].key);
+            if (map->entries[i].key != NULL) hashmap_free_key(map, &map->entries[i]);
         }
-        lc_heap_free(map->entries);
+        hashmap_free_table(map, map->entries, map->capacity);
     }
     map->entries  = NULL;
     map->capacity = 0;
@@ -902,14 +1121,15 @@ lc_result ld_hashmap_set(ld_hashmap *map, const char *key, void *value) {
      * a larger table when one more entry would fill more than 3/4 of the
      * slots, and, for a map of ld_hashmap_create with no table yet, its
      * key. Each failure gives back what came before it. */
-    char *copy = hashmap_copy_key(key, length);
+    char *copy = hashmap_copy_key(map, key, length);
     if (copy == NULL) return lc_err(LC_ERR_NOMEM);
+    const ld_hashmap_entry copied = { .key = copy, .length = length };
     ld_hashmap_entry *table = NULL;
     size_t slots = 0;
     if (map->capacity == 0 || map->count + 1 > hashmap_limit(map->capacity)) {
-        table = hashmap_new_table(map->capacity, &slots);
+        table = hashmap_new_table(map, &slots);
         if (table == NULL) {
-            lc_heap_free(copy);
+            hashmap_free_key(map, &copied);
             return lc_err(LC_ERR_NOMEM);
         }
     }
@@ -917,8 +1137,8 @@ lc_result ld_hashmap_set(ld_hashmap *map, const char *key, void *value) {
         lc_result drawn = lc_random_bytes(map->hash_key, sizeof map->hash_key);
         if (lc_is_err(drawn)) {
             ld_wipe(map->hash_key, sizeof map->hash_key);   /* none of it is to be used */
-            lc_heap_free(table);
-            lc_heap_free(copy);
+            if (table != NULL) hashmap_free_table(map, table, slots);
+            hashmap_free_key(map, &copied);
             return drawn;
         }
         map->keyed = true;
@@ -961,7 +1181,7 @@ bool ld_hashmap_find(const ld_hashmap *map, const char *key, void **value) {
 [[gnu::always_inline]]
 static inline void *hashmap_remove_slot(ld_hashmap *map, size_t idx) {
     void *removed_value = map->entries[idx].value;
-    lc_heap_free(map->entries[idx].key);
+    hashmap_free_key(map, &map->entries[idx]);
 
     size_t empty = idx;
     size_t next  = hashmap_next(idx, map->capacity);
@@ -1031,7 +1251,7 @@ void ld_hashmap_iterate(ld_hashmap *map,
     size_t start = hashmap_first_empty(map);
     bool inner = map->passes != 0;
     uint64_t generation = map->generation;
-    map->passes++;
+    size_t passes = ++map->passes;
 
     size_t i = hashmap_next(start, map->capacity);
     while (i != start) {
@@ -1046,6 +1266,7 @@ void ld_hashmap_iterate(ld_hashmap *map,
             ld_trap("ld_hashmap_iterate", "the map changed inside the pass, other than by a new "
                                           "value for a key it holds or the removal of the key "
                                           "it gave its function");
+        if (map->passes != passes) ld_trap("ld_hashmap_iterate", HASHMAP_PASS_LEFT);
         bool removed = !inner && map->pass_slot == SIZE_MAX;
         if (!go_on) break;
         if (!removed) i = hashmap_next(i, map->capacity);
@@ -1079,6 +1300,7 @@ size_t ld_hashmap_remove_if(ld_hashmap *map,
         bool goes = predicate(entry->key, entry->value, context);
         if (map->generation != generation)
             ld_trap("ld_hashmap_remove_if", "the map changed inside the pass");
+        if (map->passes != 1) ld_trap("ld_hashmap_remove_if", HASHMAP_PASS_LEFT);
         if (goes) {
             (void)hashmap_remove_slot(map, i);
             removed++;              /* and look at slot i again */
@@ -1115,13 +1337,14 @@ void ld_hashmap_clear(ld_hashmap *map, void (*value_free)(void *value)) {
             value_free(map->entries[i].value);
             if (map->generation != generation)
                 ld_trap("ld_hashmap_clear", "the map changed inside the pass");
+            if (map->passes != 1) ld_trap("ld_hashmap_clear", HASHMAP_PASS_LEFT);
         }
         map->clearing = false;
         map->passes = 0;
     }
 
     for (size_t i = 0; i < map->capacity; i++) {
-        lc_heap_free(map->entries[i].key);
+        if (map->entries[i].key != NULL) hashmap_free_key(map, &map->entries[i]);
         map->entries[i].key    = NULL;
         map->entries[i].value  = NULL;
         map->entries[i].hash   = 0;
@@ -1132,6 +1355,189 @@ void ld_hashmap_clear(ld_hashmap *map, void (*value_free)(void *value)) {
     map->generation++;
 }
 
+/* ------------------------------------------------------------------------
+ * The cursor. Its pass is ld_hashmap_iterate's, from an empty slot round
+ * to it, cut into calls: the first ld_hashmap_next that finds an entry
+ * begins it, in the map's passes as iterate's is, and the one that comes
+ * back to the empty slot, or ld_hashmap_stop, ends it. Between the calls
+ * the caller does what iterate's function may, under the same rules, as
+ * the map counts the pass: a pass begun outside any other is the one whose
+ * slot pass_slot holds, so the removal of the key it gave last is the one
+ * it allows, and that removal tells it to look at the slot again. Its
+ * phase says which it is:
+ *
+ *   CURSOR_NEW     all zero: no pass begun
+ *   CURSOR_ALONE   a pass begun outside any other, that marks its slot
+ *   CURSOR_INSIDE  a pass begun inside another, that marks none
+ *   CURSOR_OVER    the pass ended, or none was begun over an empty map
+ *
+ * A pass of a cursor may end before or after the passes around it, as the
+ * caller ends it, where iterate's ends inside the one that called its
+ * function: so the passes that call a function of the caller's check, as
+ * it returns, that it left as many passes going on as it found
+ * (HASHMAP_PASS_LEFT), so that a cursor begun inside remove_if's predicate
+ * is over before remove_if moves an entry. Passes begun outside them may
+ * end in any order: none but the one alone marks a slot, and while a pass
+ * is going on no other begins alone, so the slot is that one's.
+ * ------------------------------------------------------------------------ */
+
+enum { CURSOR_NEW = 0, CURSOR_ALONE = 1, CURSOR_INSIDE = 2, CURSOR_OVER = 3 };
+
+/* What next and stop say, after their names, of a cursor that is not one
+ * of these phases, or whose pass is not over the map they are given. */
+#define CURSOR_NOT_THE_MAPS                                                       \
+    "the cursor's pass is not over this map: a cursor of another map, one "     \
+    "never set to zero, or a map made again during the pass"
+#define CURSOR_CHANGED                                                            \
+    "the map changed during the cursor's pass, other than by a new value for "  \
+    "a key it holds or the removal of the key the cursor gave last"
+
+/* The cursor's pass going on over map, as each call on it checks: its
+ * map, a pass going on and the generation it began with. CALL is a string
+ * literal, the public function's name. */
+#define HASHMAP_CURSOR_GOING_ON(map, cursor, CALL)                                       \
+    do {                                                                                 \
+        if ((cursor)->map != (map) || (map)->passes == 0 || (cursor)->slot >= (map)->capacity) \
+            ld_trap(CALL, CURSOR_NOT_THE_MAPS);                                          \
+        if ((map)->generation != (cursor)->generation) ld_trap(CALL, CURSOR_CHANGED);    \
+    } while (0)
+
+static void hashmap_cursor_end(ld_hashmap *map, ld_hashmap_cursor *cursor) {
+    map->passes--;
+    if (cursor->phase == CURSOR_ALONE) map->pass_slot = SIZE_MAX;
+    cursor->phase = CURSOR_OVER;
+}
+
+bool ld_hashmap_next(ld_hashmap *map, ld_hashmap_cursor *cursor, const char **key, void **value) {
+    HASHMAP_PARANOID(map);
+    size_t i;
+    switch (cursor->phase) {
+    case CURSOR_NEW:
+        if (map->count == 0) {
+            cursor->phase = CURSOR_OVER;   /* no entry to give, and no pass, as iterate */
+            break;
+        }
+        cursor->map        = map;
+        cursor->start      = hashmap_first_empty(map);
+        cursor->slot       = cursor->start;
+        cursor->generation = map->generation;
+        cursor->phase      = map->passes == 0 ? CURSOR_ALONE : CURSOR_INSIDE;
+        map->passes++;
+        i = hashmap_next(cursor->start, map->capacity);
+        goto walk;
+    case CURSOR_ALONE:
+    case CURSOR_INSIDE:
+        HASHMAP_CURSOR_GOING_ON(map, cursor, "ld_hashmap_next");
+        i = cursor->slot;
+        /* The removal of the key given last empties its slot, or moves the
+         * next entry of its run into it: look at it again. */
+        if (cursor->phase != CURSOR_ALONE || map->pass_slot != SIZE_MAX) i = hashmap_next(i, map->capacity);
+        goto walk;
+    case CURSOR_OVER:
+        break;
+    default:
+        ld_trap("ld_hashmap_next", CURSOR_NOT_THE_MAPS);
+    }
+    *key = NULL;
+    if (value != NULL) *value = NULL;
+    return false;
+
+walk:
+    for (; i != cursor->start; i = hashmap_next(i, map->capacity)) {
+        const ld_hashmap_entry *entry = &map->entries[i];
+        if (entry->key == NULL) continue;
+        cursor->slot = i;
+        if (cursor->phase == CURSOR_ALONE) map->pass_slot = i;
+        *key = entry->key;
+        if (value != NULL) *value = entry->value;
+        return true;
+    }
+    hashmap_cursor_end(map, cursor);
+    *key = NULL;
+    if (value != NULL) *value = NULL;
+    return false;
+}
+
+void ld_hashmap_stop(ld_hashmap *map, ld_hashmap_cursor *cursor) {
+    HASHMAP_PARANOID(map);
+    switch (cursor->phase) {
+    case CURSOR_NEW:
+    case CURSOR_OVER:
+        cursor->phase = CURSOR_OVER;
+        return;
+    case CURSOR_ALONE:
+    case CURSOR_INSIDE:
+        HASHMAP_CURSOR_GOING_ON(map, cursor, "ld_hashmap_stop");
+        hashmap_cursor_end(map, cursor);
+        return;
+    default:
+        ld_trap("ld_hashmap_stop", CURSOR_NOT_THE_MAPS);
+    }
+}
+
+/* ------------------------------------------------------------------------
+ * The shrink. The smallest table that holds the entries, no more than 3/4
+ * full, a power of two of at least 16, or none for no entries: so its
+ * slots are fewer than 8/3 for each entry, or 16, as just after a growth.
+ *
+ * The entries move to the new table by the hash each holds, under the
+ * map's key, as in a growth, and nothing moves until the table is had: a
+ * shrink that cannot have it leaves the map as it was. A growth needs no
+ * look at its new table's stretches while the old table's rekey was not
+ * spent, but a shrink folds several slots of the old table onto one of the
+ * new, and so may make an entry lie further from home, or a stretch
+ * longer, than any of the old: it measures both, as its walk of every
+ * slot costs what its placement does. The new table has a rekey of its
+ * own, not spent, as a growth's has; one that passes either bound spends
+ * it at once, by hashmap_bound_passed, as a set of a new key would: a map
+ * of ld_hashmap_create rekeys, and one of the caller's key counts it
+ * skipped. Keys placed at random pass with the chance a set has, below
+ * 2^-50, as a table holds the same keys alike however it came by them.
+ *
+ * A shrink begins the count of rekeys anew, as destroy does: rekeys and
+ * rekeys_skipped count those of the tables since the map was made,
+ * destroyed or shrunk, which are of 16 slots or more up to its capacity,
+ * one of each size, so their count stays within what ld_hashmap_check
+ * allows, and below 2^8.
+ * ------------------------------------------------------------------------ */
+
+/* The slots of the smallest table that holds count entries, or 0 for
+ * none. count is at most 3/4 of a table the map has, so the walk stops at
+ * or below that table's size. */
+static size_t hashmap_fitted_size(size_t count) {
+    if (count == 0) return 0;
+    size_t slots = HASHMAP_INITIAL_CAPACITY;
+    while (hashmap_limit(slots) < count) slots *= 2;
+    return slots;
+}
+
+lc_result ld_hashmap_shrink(ld_hashmap *map) {
+    HASHMAP_PARANOID(map);
+    if (map->passes != 0) ld_trap("ld_hashmap_shrink", HASHMAP_IN_A_PASS);
+    size_t slots = hashmap_fitted_size(map->count);
+    if (slots >= map->capacity) return lc_ok(0);   /* no smaller table, or no table */
+
+    ld_hashmap_entry *table = NULL;
+    size_t longest = 0;
+    if (slots != 0) {
+        /* Smaller than a table the map has: its size fits. */
+        table = hashmap_allocate_table(map, slots * sizeof(ld_hashmap_entry));
+        if (table == NULL) return lc_err(LC_ERR_NOMEM);
+        longest = hashmap_place_all(map, table, slots, NULL);
+    }
+    hashmap_free_table(map, map->entries, map->capacity);
+    map->entries        = table;
+    map->capacity       = slots;
+    map->longest        = longest;
+    map->rekey_spent    = false;
+    map->rekeys         = 0;
+    map->rekeys_skipped = 0;
+    map->generation++;
+    if (slots != 0 && (longest > hashmap_probe_bound(slots) || hashmap_has_stretch_past(map)))
+        hashmap_bound_passed(map);
+    return lc_ok(0);
+}
+
 /* The invariants of the section's comment, in the order
  * <lightdata/hashmap.h> lists them. The table is read only once its
  * capacity, its pointer and pass_slot are known to agree, so a broken
@@ -1139,6 +1545,8 @@ void ld_hashmap_clear(ld_hashmap *map, void (*value_free)(void *value)) {
 void ld_hashmap_check(const ld_hashmap *map) {
     size_t capacity = map->capacity;
     size_t counted = (size_t)map->rekeys + map->rekeys_skipped;
+    if (!ld_allocator_sound(map->allocator))
+        ld_trap("ld_hashmap_check", "an allocator that is none of lightc's: a kind it does not have, or a context that does not fit its kind");
     if (capacity == 0) {
         if (map->entries != NULL) ld_trap("ld_hashmap_check", "a capacity of 0, but a table");
         if (map->count != 0) ld_trap("ld_hashmap_check", "no table, but a count of entries");
@@ -1159,8 +1567,9 @@ void ld_hashmap_check(const ld_hashmap *map) {
 
         /* The probe bound: a set that takes longest past it spends the
          * table's rekey, and each table spends at most one. The tables
-         * before this one, since the map was made or destroyed, are those
-         * of 16 slots up to half the capacity. */
+         * before this one, since the map was made, destroyed or shrunk,
+         * are of 16 slots up to half the capacity, one of each size at
+         * most. */
         if (map->longest > hashmap_probe_bound(capacity) && !map->rekey_spent)
             ld_trap("ld_hashmap_check", "a longest distance past the probe bound, with the table's rekey not spent");
         if (map->rekey_spent && counted == 0)
@@ -1256,9 +1665,15 @@ void ld_hashmap_check(const ld_hashmap *map) {
  * refuses a full ring.
  *
  * With none, as destroy and an init that fails leave a ring, and as a
- * zeroed one is, every field is 0. head and tail are equal, so pop and
- * peek find the ring empty and never reach data, and the observers count
- * 0. Push, which would write through data, stops the program.
+ * zeroed one is, every field is 0, its allocator's too. head and tail are
+ * equal, so pop and peek find the ring empty and never reach data, and
+ * the observers count 0. Push, which would write through data, stops the
+ * program.
+ *
+ * The buffer comes from the allocator that init was given, which the ring
+ * keeps while it has the buffer: allocated with exactly capacity *
+ * element_size bytes, the old size destroy's free passes, as lightc's
+ * allocator asks.
  * ======================================================================== */
 
 /* Leave the ring with no buffer: every field 0, as a zeroed ring has
@@ -1269,6 +1684,7 @@ static void ringbuf_set_none(ld_ringbuf *ring) {
     ring->element_size = 0;
     ring->capacity     = 0;
     ring->mask         = 0;
+    ring->allocator    = (lc_allocator){ .kind = 0, .context = NULL };
     atomic_store_explicit(&ring->head, 0, memory_order_relaxed);
     atomic_store_explicit(&ring->tail, 0, memory_order_relaxed);
 }
@@ -1279,7 +1695,9 @@ static void ringbuf_set_none(ld_ringbuf *ring) {
 typedef enum {
     RINGBUF_SOUND,          /* every invariant holds */
     RINGBUF_NONE_SIZED,     /* no buffer, but an element size, a capacity or a mask */
+    RINGBUF_NONE_ALLOCATOR, /* no buffer, but an allocator */
     RINGBUF_NONE_HELD,      /* no buffer, but a head or a tail */
+    RINGBUF_ALLOCATOR,      /* a buffer, but an allocator that is none of lightc's */
     RINGBUF_SIZE_0,         /* a buffer, for elements of size 0 */
     RINGBUF_CAPACITY,       /* a capacity that is not a power of 2 */
     RINGBUF_MASK,           /* a mask that is not the capacity less 1 */
@@ -1288,7 +1706,7 @@ typedef enum {
 } ringbuf_fault;
 
 /* The ring's invariants, for ld_ringbuf_check and for the LD_PARANOID
- * checks of push, pop and clear, which make no system call: this makes
+ * checks of the calls that make no system call: this makes
  * none, and writes nothing. It reads head, then tail, each with acquire,
  * as ld_ringbuf_count does, so to the producer and the consumer tail -
  * head is never above the capacity, as count's comment says. */
@@ -1297,9 +1715,11 @@ static ringbuf_fault ringbuf_fault_of(const ld_ringbuf *ring) {
     size_t tail = atomic_load_explicit(&ring->tail, memory_order_acquire);
     if (ring->data == NULL) {
         if (ring->element_size != 0 || ring->capacity != 0 || ring->mask != 0) return RINGBUF_NONE_SIZED;
+        if (ring->allocator.kind != 0 || ring->allocator.context != NULL) return RINGBUF_NONE_ALLOCATOR;
         if (head != 0 || tail != 0) return RINGBUF_NONE_HELD;
         return RINGBUF_SOUND;
     }
+    if (!ld_allocator_sound(ring->allocator)) return RINGBUF_ALLOCATOR;
     if (ring->element_size == 0) return RINGBUF_SIZE_0;
     size_t capacity = ring->capacity, bytes;
     if (capacity == 0 || (capacity & (capacity - 1)) != 0) return RINGBUF_CAPACITY;
@@ -1329,7 +1749,8 @@ static void ringbuf_check_no_syscall_on_return(ld_ringbuf *const *ring) {
 #define RINGBUF_PARANOID_NO_SYSCALL(ring)
 #endif
 
-lc_result ld_ringbuf_init(ld_ringbuf *ring, size_t element_size, size_t min_capacity) {
+lc_result ld_ringbuf_init_with(ld_ringbuf *ring, size_t element_size, size_t min_capacity,
+                               lc_allocator allocator) {
     RINGBUF_PARANOID(ring);
     /* First, so that each failure below leaves a ring that destroy
      * accepts. init reads nothing of what the ring held. */
@@ -1351,19 +1772,21 @@ lc_result ld_ringbuf_init(ld_ringbuf *ring, size_t element_size, size_t min_capa
     size_t bytes;
     if (__builtin_mul_overflow(capacity, element_size, &bytes)) return lc_err(LC_ERR_NOMEM);
 
-    lc_result_ptr alloc = lc_heap_allocate(bytes);
+    lc_result_ptr alloc = lc_allocator_allocate(allocator, bytes, LD_BUFFER_ALIGNMENT);
     if (lc_ptr_is_err(alloc)) return lc_err(LC_ERR_NOMEM);
 
     ring->data         = alloc.value;
     ring->element_size = element_size;
     ring->capacity     = capacity;
     ring->mask         = capacity - 1;
+    ring->allocator    = allocator;
     return lc_ok(0);
 }
 
 void ld_ringbuf_destroy(ld_ringbuf *ring) {
     RINGBUF_PARANOID(ring);
-    lc_heap_free(ring->data);
+    if (ring->data != NULL)
+        lc_allocator_free(ring->allocator, ring->data, ring->capacity * ring->element_size);
     ringbuf_set_none(ring);
 }
 
@@ -1415,6 +1838,135 @@ void *ld_ringbuf_peek(const ld_ringbuf *ring) {
 
     size_t offset = (head & ring->mask) * ring->element_size;
     return ring->data + offset;
+}
+
+/* ------------------------------------------------------------------------
+ * Spans, and n elements at once.
+ *
+ * reserve and commit are push cut in two, and peek_span and release pop:
+ * reserve gives the producer the free slots from tail on, as far as the
+ * end of the buffer, to write in place, and commit makes the first n of
+ * them elements, with the release store of tail that push makes after its
+ * copy; peek_span gives the consumer the elements from head on, as far as
+ * the end of the buffer, to read in place, and release frees the first n,
+ * with the release store of head that pop makes after its copy. reserve
+ * and peek_span load their own index relaxed and the other's with
+ * acquire, as push and pop do before they copy, so the orders that make
+ * push and pop safe make these safe: the consumer's acquire of tail sees
+ * every byte written before the commit, and the producer's acquire of
+ * head sees every read of a slot done before its release. None waits,
+ * spins or takes a lock.
+ *
+ * The ring keeps nothing of a span between the two calls, so commit and
+ * release check n against what a reserve or a peek_span would give at
+ * once: no more than the slots from the index to the end of the buffer,
+ * and than the free slots, or the elements. A span given before only
+ * grows meanwhile, as the other side frees slots or adds elements, so an n
+ * within what was given passes, and one past it may pass only when the
+ * other side has moved since: so n past the span is a mistake of the
+ * program, which the check catches when it would write or read past what
+ * is there, and traps, with no system call, as push and pop promise none.
+ *
+ * push_n and pop_n copy as many of n elements as there are free slots, or
+ * elements, in two pieces where they wrap round the end of the buffer.
+ * The bytes at elements and out are the caller's, n of them in a range of
+ * n * element_size bytes, a product checked before either is touched: one
+ * that wraps is no range of memory, and is refused with LC_ERR_INVAL. The
+ * bytes copied are fewer than the buffer's, so their product fits.
+ * ------------------------------------------------------------------------ */
+
+/* What commit and release say, with no system call, when n is past what a
+ * span could hold. */
+#define RINGBUF_PAST_SPAN "n is more than the span from the index to the end of the buffer holds"
+
+void *ld_ringbuf_reserve(ld_ringbuf *ring, size_t *count) {
+    if (ring->data == NULL)
+        ld_trap_no_syscall("ld_ringbuf_reserve", "the ring has no buffer: destroyed, or not made by an init that succeeded");
+    size_t tail = atomic_load_explicit(&ring->tail, memory_order_relaxed);
+    size_t head = atomic_load_explicit(&ring->head, memory_order_acquire);
+    size_t room = ring->capacity - (tail - head);
+    size_t to_end = ring->capacity - (tail & ring->mask);
+    *count = room < to_end ? room : to_end;
+    if (*count == 0) return NULL;
+    return ring->data + (tail & ring->mask) * ring->element_size;
+}
+
+void ld_ringbuf_commit(ld_ringbuf *ring, size_t n) {
+    RINGBUF_PARANOID_NO_SYSCALL(ring);
+    if (ring->data == NULL)
+        ld_trap_no_syscall("ld_ringbuf_commit", "the ring has no buffer: destroyed, or not made by an init that succeeded");
+    /* The check needs a head no older than the one reserve read, which
+     * any load of it after that gives, as head is one atomic object: the
+     * writes into the span were ordered after the consumer's reads by
+     * reserve's acquire. */
+    size_t tail = atomic_load_explicit(&ring->tail, memory_order_relaxed);
+    size_t head = atomic_load_explicit(&ring->head, memory_order_relaxed);
+    size_t room = ring->capacity - (tail - head);
+    size_t to_end = ring->capacity - (tail & ring->mask);
+    if (n > room || n > to_end) ld_trap_no_syscall("ld_ringbuf_commit", RINGBUF_PAST_SPAN);
+    /* Release: the producer's writes into the span come before the
+     * consumer sees them counted. */
+    atomic_store_explicit(&ring->tail, tail + n, memory_order_release);
+}
+
+void *ld_ringbuf_peek_span(const ld_ringbuf *ring, size_t *count) {
+    size_t head = atomic_load_explicit(&ring->head, memory_order_relaxed);
+    size_t tail = atomic_load_explicit(&ring->tail, memory_order_acquire);
+    size_t held = tail - head;
+    size_t to_end = ring->capacity - (head & ring->mask);
+    *count = held < to_end ? held : to_end;
+    if (*count == 0) return NULL;   /* empty, or no buffer: capacity 0 */
+    return ring->data + (head & ring->mask) * ring->element_size;
+}
+
+void ld_ringbuf_release(ld_ringbuf *ring, size_t n) {
+    RINGBUF_PARANOID_NO_SYSCALL(ring);
+    /* As in commit: a tail no older than the one peek_span read, whose
+     * acquire ordered the reads of the span after the producer's writes. */
+    size_t head = atomic_load_explicit(&ring->head, memory_order_relaxed);
+    size_t tail = atomic_load_explicit(&ring->tail, memory_order_relaxed);
+    size_t held = tail - head;
+    size_t to_end = ring->capacity - (head & ring->mask);
+    if (n > held || n > to_end) ld_trap_no_syscall("ld_ringbuf_release", RINGBUF_PAST_SPAN);
+    /* Release: the consumer's reads of the span come before the producer
+     * sees its slots free. */
+    atomic_store_explicit(&ring->head, head + n, memory_order_release);
+}
+
+lc_result ld_ringbuf_push_n(ld_ringbuf *ring, const void *elements, size_t n) {
+    RINGBUF_PARANOID_NO_SYSCALL(ring);
+    if (ring->data == NULL)
+        ld_trap_no_syscall("ld_ringbuf_push_n", "the ring has no buffer: destroyed, or not made by an init that succeeded");
+    size_t size = ring->element_size, bytes;
+    if (__builtin_mul_overflow(n, size, &bytes)) return lc_err(LC_ERR_INVAL);
+    size_t tail = atomic_load_explicit(&ring->tail, memory_order_relaxed);
+    size_t head = atomic_load_explicit(&ring->head, memory_order_acquire);
+    size_t room = ring->capacity - (tail - head);
+    if (n > room) n = room;
+    if (n == 0) return lc_ok(0);
+    size_t at = tail & ring->mask, first = ring->capacity - at;
+    if (first > n) first = n;
+    lc_bytes_copy(ring->data + at * size, elements, first * size);
+    if (n > first) lc_bytes_copy(ring->data, (const uint8_t *)elements + first * size, (n - first) * size);
+    atomic_store_explicit(&ring->tail, tail + n, memory_order_release);
+    return lc_ok((int64_t)n);
+}
+
+lc_result ld_ringbuf_pop_n(ld_ringbuf *ring, void *out, size_t n) {
+    RINGBUF_PARANOID_NO_SYSCALL(ring);
+    size_t size = ring->element_size, bytes;
+    if (__builtin_mul_overflow(n, size, &bytes)) return lc_err(LC_ERR_INVAL);
+    size_t head = atomic_load_explicit(&ring->head, memory_order_relaxed);
+    size_t tail = atomic_load_explicit(&ring->tail, memory_order_acquire);
+    size_t held = tail - head;
+    if (n > held) n = held;
+    if (n == 0) return lc_ok(0);   /* empty, or no buffer: head == tail */
+    size_t at = head & ring->mask, first = ring->capacity - at;
+    if (first > n) first = n;
+    lc_bytes_copy(out, ring->data + at * size, first * size);
+    if (n > first) lc_bytes_copy((uint8_t *)out + first * size, ring->data, (n - first) * size);
+    atomic_store_explicit(&ring->head, head + n, memory_order_release);
+    return lc_ok((int64_t)n);
 }
 
 /*
@@ -1478,8 +2030,12 @@ void ld_ringbuf_check(const ld_ringbuf *ring) {
         return;
     case RINGBUF_NONE_SIZED:
         ld_trap("ld_ringbuf_check", "no buffer, but an element size, a capacity or a mask other than 0");
+    case RINGBUF_NONE_ALLOCATOR:
+        ld_trap("ld_ringbuf_check", "no buffer, but an allocator other than 0");
     case RINGBUF_NONE_HELD:
         ld_trap("ld_ringbuf_check", "no buffer, but a head or a tail other than 0");
+    case RINGBUF_ALLOCATOR:
+        ld_trap("ld_ringbuf_check", "an allocator that is none of lightc's: a kind it does not have, or a context that does not fit its kind");
     case RINGBUF_SIZE_0:
         ld_trap("ld_ringbuf_check", "a buffer, for elements of size 0");
     case RINGBUF_CAPACITY:
@@ -1527,8 +2083,10 @@ static void list_check_on_return(ld_list *const *list) {
     ld_list_check(*list);
 }
 #define LIST_PARANOID(list) [[gnu::cleanup(list_check_on_return)]] ld_list *const list_paranoid = (list)
+#define LIST_PARANOID_TOO(list) [[gnu::cleanup(list_check_on_return)]] ld_list *const list_paranoid_too = (list)
 #else
 #define LIST_PARANOID(list)
+#define LIST_PARANOID_TOO(list)
 #endif
 
 void ld_list_init(ld_list *list) {
@@ -1648,6 +2206,87 @@ ld_list_node *ld_list_pop_back(ld_list *list) {
         ld_trap("ld_list_pop_back", "the last node's previous node does not link back to it, or is NULL");
     list_unlink(list, node, prev, &list->head);
     return node;
+}
+
+/*
+ * The position of insert_before, insert_after and splice: a node of list,
+ * which is linked, not the list's head, and whose two neighbours link back
+ * to it, as a remove checks of the node it removes, and which list may
+ * hold, by list_may_hold, where the list can tell in O(1). Each traps,
+ * naming CALL, a string literal, before anything is written: a macro, so
+ * that the trap is in the public function, as the others are.
+ */
+#define LIST_POSITION(list, pos, CALL)                                                       \
+    do {                                                                                     \
+        const ld_list_node *pos_prev = (pos)->prev, *pos_next = (pos)->next;                 \
+        if (pos_prev == NULL && pos_next == NULL)                                            \
+            ld_trap(CALL, "the position is not linked: it is in no list");                   \
+        if ((pos) == &(list)->head)                                                          \
+            ld_trap(CALL, "the position is the list's own head, not a node of it");          \
+        if (pos_prev == NULL || pos_prev->next != (pos))                                     \
+            ld_trap(CALL, "the position's previous node does not link back to it, or is NULL"); \
+        if (pos_next == NULL || pos_next->prev != (pos))                                     \
+            ld_trap(CALL, "the position's next node does not link back to it, or is NULL");  \
+        if (pos_prev != &(list)->head && pos_next != &(list)->head &&                        \
+            !list_may_hold((list), pos_prev, pos_next))                                      \
+            ld_trap(CALL, "the position is not in this list");                               \
+    } while (0)
+
+void ld_list_insert_before(ld_list *list, ld_list_node *pos, ld_list_node *node) {
+    LIST_PARANOID(list);
+    if (node->prev != NULL || node->next != NULL) ld_trap("ld_list_insert_before", LIST_NODE_LINKED);
+    LIST_POSITION(list, pos, "ld_list_insert_before");
+    list_link(list, node, pos->prev, pos);
+}
+
+void ld_list_insert_after(ld_list *list, ld_list_node *pos, ld_list_node *node) {
+    LIST_PARANOID(list);
+    if (node->prev != NULL || node->next != NULL) ld_trap("ld_list_insert_after", LIST_NODE_LINKED);
+    LIST_POSITION(list, pos, "ld_list_insert_after");
+    list_link(list, node, pos, pos->next);
+}
+
+/* other's nodes, first to last, go between pos's previous node and pos,
+ * or the list's last node and its head: four links written, whatever
+ * other holds. Its head and count then say it is empty. Neither count can
+ * overflow, as each node counted is a distinct ld_list_node in memory. */
+void ld_list_splice(ld_list *list, ld_list_node *pos, ld_list *other) {
+    LIST_PARANOID(list);
+    LIST_PARANOID_TOO(other);   /* the list spliced changes too */
+    if (other == list) ld_trap("ld_list_splice", "the list spliced is the list it goes into");
+    if (other->count == 0) {
+        if (pos != NULL) LIST_POSITION(list, pos, "ld_list_splice");
+        return;
+    }
+    ld_list_node *first = other->head.next, *last = other->head.prev;
+    if (first == &other->head)
+        ld_trap("ld_list_splice", "the count says the list spliced has nodes, but its head links to itself");
+    if (first->prev != &other->head)
+        ld_trap("ld_list_splice", "the spliced list's first node does not link back to its head: " LIST_COPIED);
+    if (last->next != &other->head)
+        ld_trap("ld_list_splice", "the spliced list's last node does not link back to its head: " LIST_COPIED);
+    ld_list_node *next;
+    if (pos == NULL) {
+        next = &list->head;
+        if (next->prev->next != next)
+            ld_trap("ld_list_splice", "the list's last node does not link back to its head: " LIST_COPIED);
+    } else {
+        LIST_POSITION(list, pos, "ld_list_splice");
+        /* A node of other links to other's head, first or last; and the
+         * walk from first to last is other's, which only a walk tells. */
+        if (pos->prev == &other->head || pos->next == &other->head)
+            ld_trap("ld_list_splice", "the position is in the list spliced, not in the list it goes into");
+        next = pos;
+    }
+    ld_list_node *prev = next->prev;
+    prev->next  = first;
+    first->prev = prev;
+    last->next  = next;
+    next->prev  = last;
+    list->count += other->count;
+    other->head.next = &other->head;
+    other->head.prev = &other->head;
+    other->count = 0;
 }
 
 ld_list_node *ld_list_front(const ld_list *list) {

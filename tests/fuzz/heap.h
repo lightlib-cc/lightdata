@@ -20,7 +20,8 @@
  *     allocator, which stops the process above its own limit, and so that
  *     a model knows from the size alone whether the heap gives it;
  *   - the first one after heap_fail_next(), once: the model arms it, and
- *     sees whether the call it makes spends it.
+ *     sees whether the call it makes spends it; or the one after the
+ *     first skip of them, with heap_fail_after(skip).
  *
  * An allocation is a call of lc_heap_allocate, lc_heap_allocate_zeroed,
  * or lc_heap_reallocate to a size above 0; a reallocation to 0 bytes is a
@@ -57,7 +58,8 @@ static struct {
     size_t refused;        /* allocations refused */
     size_t last_size;      /* what the last allocation asked for */
     void  *last_block;     /* the block the last reallocate or free was given */
-    bool   fail_armed;     /* refuse the next allocation */
+    bool   fail_armed;     /* refuse the next allocation, once fail_skip are let through */
+    size_t fail_skip;      /* the allocations to let through before the one refused */
 } heap;
 
 /* Count the heap's calls from here. */
@@ -75,13 +77,22 @@ static inline size_t heap_calls(void) {
 /* Refuse the next allocation. */
 static inline void heap_fail_next(void) {
     heap.fail_armed = true;
+    heap.fail_skip = 0;
+}
+
+/* Refuse the allocation after the next skip of them. */
+static inline void heap_fail_after(size_t skip) {
+    heap.fail_armed = true;
+    heap.fail_skip = skip;
 }
 
 /* Whether an allocation of size bytes is refused, spending the armed
  * failure if it is that one. */
 static inline bool heap_refuses(size_t size) {
     heap.last_size = size;
-    if (heap.fail_armed) {
+    if (heap.fail_armed && heap.fail_skip > 0) {
+        heap.fail_skip--;
+    } else if (heap.fail_armed) {
         heap.fail_armed = false;
         heap.refused++;
         return true;

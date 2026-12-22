@@ -72,11 +72,25 @@ static bool same_key(const uint8_t *a, const uint8_t *b) {
  * known_keys[0], and keys that begin with 'y' under known_keys[1], as keys
  * chosen by one who knows that key could; and the key "h<n>", n in 6
  * digits, has home slot n under known_keys[0] in each table of more than
- * n slots, up to 2^PILE_BITS, so such keys lay out a run. Every other key,
- * and those keys under every other key, hash as SipHash-1-3 does. So the
- * hash is one function of the key and the string, all through a test, as
- * a map needs it to be, and keys chosen for one key spread out under the
- * next. */
+ * n slots, up to 2^PILE_BITS, so such keys lay out a run. For the shrink,
+ * three more under known_keys[0], each "<letter><n>", n in 6 digits:
+ *
+ *   z<n>  low bits n * 128: home slot 0 in each table of up to 128 slots,
+ *         where they pile up, and spread over 2^k / 128 slots in a table
+ *         of 2^k slots;
+ *   w<n>  in a table of 2,048 slots, home slot 0 for w0 and w1, and n - 1
+ *         for the rest, so that each lies a slot past its home, in one
+ *         stretch from slot 1; in one of 4,096, each in a slot of its own,
+ *         those of odd n moved on by 2,048: w0 at 0, the even ones at the
+ *         odd slots 1 to 1,197, the odd ones at 2,048 to 3,246;
+ *   f<n>  a slot of its own in every table, and none that a w key takes
+ *         in 4,096 slots: r = n + 1, moved on by 2,048 when r is odd and
+ *         at most 1,197, so slot r in each table of up to 2,048.
+ *
+ * Every other key, and those keys under every other key, hash as
+ * SipHash-1-3 does. So the hash is one function of the key and the
+ * string, all through a test, as a map needs it to be, and keys chosen
+ * for one key spread out under the next. */
 static enum {
     HASH_SIPHASH,      /* SipHash-1-3, as the library has it */
     HASH_KNOWN_KEYS,   /* piled as above */
@@ -84,9 +98,10 @@ static enum {
 } hash_kind;
 static uint8_t known_keys[2][16];
 
-/* The number of "h<n>", n in 6 digits, or -1 for any other string. */
-static int64_t home_key_number(const char *string, size_t length) {
-    if (length != 7 || string[0] != 'h') return -1;
+/* The number of "<letter><n>", n in 6 digits, or -1 for any other
+ * string. */
+static int64_t key_number(const char *string, size_t length, char letter) {
+    if (length != 7 || string[0] != letter) return -1;
     int64_t n = 0;
     for (size_t i = 1; i < 7; i++) {
         if (string[i] < '0' || string[i] > '9') return -1;
@@ -104,8 +119,18 @@ uint64_t __wrap_ld_siphash13(const uint8_t key[16], const void *data, size_t len
                   ((string[0] == 'x' && same_key(key, known_keys[0])) ||
                    (string[0] == 'y' && same_key(key, known_keys[1])));
     bool piled = hash_kind == HASH_PILED || chosen;
-    int64_t home = known && same_key(key, known_keys[0]) ? home_key_number(string, length) : -1;
+    bool first = known && same_key(key, known_keys[0]);
+    int64_t home = first ? key_number(string, length, 'h') : -1;
     if (home >= 0) return (hash & ~low) | (uint64_t)home;
+    int64_t n = first ? key_number(string, length, 'z') : -1;
+    if (n >= 0) return (hash & ~low) | ((uint64_t)n << 7);
+    n = first ? key_number(string, length, 'w') : -1;
+    if (n >= 0) return (hash & ~low) | ((uint64_t)(n & 1) << 11) | (uint64_t)(n == 0 ? 0 : n - 1);
+    n = first ? key_number(string, length, 'f') : -1;
+    if (n >= 0) {
+        uint64_t r = (uint64_t)n + 1;
+        return (hash & ~low) | ((r & 1) != 0 && r <= 1197 ? r + 2048 : r);
+    }
     return piled ? hash & ~low : hash;
 }
 
@@ -823,6 +848,162 @@ static void test_a_growth_from_a_spent_table_finds_the_stretch_it_keeps(void) {
     ld_hashmap_destroy(&map);
 }
 
+/* ========================================================================
+ * The shrink
+ * ======================================================================== */
+
+/* A shrink places the entries in a smaller table, where keys that lay
+ * apart in the larger one may share a home slot. 96 keys "z..." lie four
+ * ways in a table of 512 slots, at distances below 24, among 200 keys
+ * "f..." in slots of their own; with the "f" keys removed, the shrink to
+ * 128 slots piles the 96 up in slot 0, their longest distance 95, past
+ * the bound of 78. The new table's rekey is not spent, so the map of
+ * ld_hashmap_create whose key is known rekeys at once, as a set would,
+ * and its keys spread out under the new key; the shrink succeeds. */
+static void test_a_shrink_past_the_probe_bound_rekeys(void) {
+    know_keys();
+    hash_kind = HASH_KNOWN_KEYS;
+    known_draws = 1;
+    ld_hashmap map = ld_hashmap_create();
+    TEST_REQUIRE(set_keys(&map, "f", 0, 200));
+    TEST_REQUIRE(set_keys(&map, "z", 0, 96));
+    TEST_REQUIRE_EQ(map.capacity, (size_t)512);
+    TEST_REQUIRE(same_key(map.hash_key, known_keys[0]));
+    TEST_ASSERT(map.longest < 50);
+    TEST_ASSERT_EQ(rekeys_of(&map), (size_t)0);
+    char buf[16];
+    for (uintptr_t n = 0; n < 200; n++) TEST_REQUIRE(ld_hashmap_remove(&map, numbered_key(buf, sizeof buf, "f", n), NULL));
+
+    uint64_t generation = map.generation;
+    TEST_ASSERT_OK(ld_hashmap_shrink(&map));
+    TEST_ASSERT_EQ(map.capacity, (size_t)128);
+    TEST_ASSERT_EQ(rekeys_of(&map), (size_t)1);
+    TEST_ASSERT_EQ(skipped_of(&map), (size_t)0);
+    TEST_ASSERT(map.rekey_spent);
+    TEST_ASSERT_EQ(draws, (size_t)2);
+    TEST_ASSERT(!same_key(map.hash_key, known_keys[0]));
+    TEST_ASSERT_EQ(map.generation, generation + 1);
+    TEST_ASSERT_EQ(map.longest, table_longest(&map));
+    TEST_ASSERT(map.longest <= bound_of(&map));
+    TEST_ASSERT_EQ(tables_live(), (size_t)1);
+    TEST_ASSERT_EQ(keys_not_found(&map, "z", 96), (size_t)0);
+    ld_hashmap_check(&map);
+    ld_hashmap_destroy(&map);
+}
+
+/* The same in a map of the caller's key: the shrink notes the rekey
+ * skipped, and its table stays past the bound, its rekey spent. The
+ * shrink counts the rekeys anew: the 4 skipped before it, for the tables
+ * of 128 to 1,024 slots that keys "x..." piled up in, are forgotten, and
+ * the one of the new table counted. */
+static void test_a_shrink_past_the_bound_with_the_callers_key_is_skipped(void) {
+    know_keys();
+    hash_kind = HASH_KNOWN_KEYS;
+    ld_hashmap map = ld_hashmap_create_keyed(known_keys[0]);
+    TEST_REQUIRE(set_keys(&map, "x", 0, 400));
+    TEST_REQUIRE_EQ(map.capacity, (size_t)1024);
+    TEST_ASSERT_EQ(skipped_of(&map), (size_t)4);
+    char buf[16];
+    for (uintptr_t n = 96; n < 400; n++) TEST_REQUIRE(ld_hashmap_remove(&map, numbered_key(buf, sizeof buf, "x", n), NULL));
+    TEST_ASSERT_OK(ld_hashmap_shrink(&map));
+    TEST_ASSERT_EQ(map.capacity, (size_t)128);
+    TEST_ASSERT_EQ(rekeys_of(&map), (size_t)0);
+    TEST_ASSERT_EQ(skipped_of(&map), (size_t)1);
+    TEST_ASSERT(map.rekey_spent);
+    TEST_ASSERT(same_key(map.hash_key, known_keys[0]));
+    TEST_ASSERT_EQ(map.longest, (size_t)95);
+    TEST_ASSERT(map.longest > bound_of(&map));
+    TEST_ASSERT_EQ(draws, (size_t)0);
+    TEST_ASSERT_EQ(keys_not_found(&map, "x", 96), (size_t)0);
+    ld_hashmap_check(&map);
+
+    /* A shrink with keys that fit a table without passing either bound
+     * gives a table whose rekey is not spent, and counts none. */
+    for (uintptr_t n = 10; n < 96; n++) TEST_REQUIRE(ld_hashmap_remove(&map, numbered_key(buf, sizeof buf, "x", n), NULL));
+    TEST_ASSERT_OK(ld_hashmap_shrink(&map));
+    TEST_ASSERT_EQ(map.capacity, (size_t)16);
+    TEST_ASSERT(!map.rekey_spent);
+    TEST_ASSERT_EQ(skipped_of(&map), (size_t)0);
+    ld_hashmap_check(&map);
+    ld_hashmap_destroy(&map);
+}
+
+/* The keys "w..." lie in slots of their own in a table of 4,096, with the
+ * 1,537 keys "f..." that make the table that large; with those removed,
+ * the shrink to 2,048 slots lays the 1,200 "w" keys out in one stretch
+ * from slot 1, each one slot past its home: a longest distance of 1, far
+ * below the probe bound, and a stretch of 1,199, past the shift bound of
+ * 1,152. So the shrink measures its table's stretches as well as its
+ * distances, and the map of ld_hashmap_create rekeys; one of the caller's
+ * key notes it skipped. */
+#define FOLD_FILL 1537
+#define FOLD_RUN  1200
+
+static void test_a_shrink_past_the_shift_bound_rekeys(void) {
+    know_keys();
+    hash_kind = HASH_KNOWN_KEYS;
+    for (int keyed = 0; keyed < 2; keyed++) {
+        draws = known_given = 0;
+        known_draws = 1;
+        ld_hashmap map = keyed ? ld_hashmap_create_keyed(known_keys[0]) : ld_hashmap_create();
+        TEST_REQUIRE(set_keys(&map, "f", 0, FOLD_FILL));
+        TEST_REQUIRE(set_keys(&map, "w", 0, FOLD_RUN));
+        TEST_REQUIRE_EQ(map.capacity, (size_t)4096);
+        TEST_REQUIRE(same_key(map.hash_key, known_keys[0]));
+        TEST_ASSERT_EQ(table_longest(&map), (size_t)0);
+        TEST_ASSERT_EQ(rekeys_of(&map) + skipped_of(&map), (size_t)0);
+        char buf[16];
+        for (uintptr_t n = 0; n < FOLD_FILL; n++)
+            TEST_REQUIRE(ld_hashmap_remove(&map, numbered_key(buf, sizeof buf, "f", n), NULL));
+
+        TEST_ASSERT_OK(ld_hashmap_shrink(&map));
+        TEST_ASSERT_EQ(map.capacity, (size_t)2048);
+        TEST_ASSERT(map.rekey_spent);
+        if (keyed) {
+            TEST_ASSERT_EQ(skipped_of(&map), (size_t)1);
+            TEST_ASSERT_EQ(rekeys_of(&map), (size_t)0);
+            TEST_ASSERT_EQ(table_longest(&map), (size_t)1);
+            TEST_ASSERT_EQ(table_stretch(&map), (size_t)FOLD_RUN - 1);
+            TEST_ASSERT_EQ(draws, (size_t)0);
+        } else {
+            TEST_ASSERT_EQ(rekeys_of(&map), (size_t)1);
+            TEST_ASSERT_EQ(skipped_of(&map), (size_t)0);
+            TEST_ASSERT(!same_key(map.hash_key, known_keys[0]));
+            TEST_ASSERT(table_stretch(&map) <= LD_HASHMAP_SHIFT_BOUND / 2);
+            TEST_ASSERT_EQ(draws, (size_t)2);
+        }
+        TEST_ASSERT_EQ(keys_not_found(&map, "w", FOLD_RUN), (size_t)0);
+        ld_hashmap_check(&map);
+        ld_hashmap_destroy(&map);
+    }
+}
+
+/* A rekey the shrink calls for that cannot have its key is skipped: the
+ * shrink succeeds, with the smaller table, past the bound, its rekey
+ * spent and counted skipped. */
+static void test_a_shrink_whose_rekey_cannot_have_its_key_succeeds(void) {
+    know_keys();
+    hash_kind = HASH_KNOWN_KEYS;
+    known_draws = 1;
+    ld_hashmap map = ld_hashmap_create();
+    TEST_REQUIRE(set_keys(&map, "f", 0, 200));
+    TEST_REQUIRE(set_keys(&map, "z", 0, 96));
+    char buf[16];
+    for (uintptr_t n = 0; n < 200; n++) TEST_REQUIRE(ld_hashmap_remove(&map, numbered_key(buf, sizeof buf, "f", n), NULL));
+    refuse_draws = true;
+    TEST_ASSERT_OK(ld_hashmap_shrink(&map));
+    TEST_ASSERT_EQ(map.capacity, (size_t)128);
+    TEST_ASSERT_EQ(rekeys_of(&map), (size_t)0);
+    TEST_ASSERT_EQ(skipped_of(&map), (size_t)1);
+    TEST_ASSERT(map.rekey_spent);
+    TEST_ASSERT(same_key(map.hash_key, known_keys[0]));
+    TEST_ASSERT_EQ(tables_live(), (size_t)1);   /* the rekey's table given back */
+    TEST_ASSERT_EQ(keys_not_found(&map, "z", 96), (size_t)0);
+    ld_hashmap_check(&map);
+    refuse_draws = false;
+    ld_hashmap_destroy(&map);
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     test_init(argc, argv);
@@ -843,6 +1024,11 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_a_run_of_known_keys_makes_the_map_rekey);
     TEST_RUN(test_a_stretch_made_a_key_at_a_time_makes_the_map_rekey);
     TEST_RUN(test_a_growth_from_a_spent_table_finds_the_stretch_it_keeps);
+
+    TEST_RUN(test_a_shrink_past_the_probe_bound_rekeys);
+    TEST_RUN(test_a_shrink_past_the_bound_with_the_callers_key_is_skipped);
+    TEST_RUN(test_a_shrink_past_the_shift_bound_rekeys);
+    TEST_RUN(test_a_shrink_whose_rekey_cannot_have_its_key_succeeds);
 
     return test_main();
 }

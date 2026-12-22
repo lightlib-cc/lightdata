@@ -25,6 +25,20 @@
  *             ring, and the next round's threads, which their start
  *             orders after the clear, begin again at 0. The observers run
  *             on through the clear, as the header lets them.
+ *   spans     The same numbers through the calls that work on a span of
+ *             the ring, or on n elements at once, at capacities 1, 4 and
+ *             64. The producer writes them in turn into the span that
+ *             ld_ringbuf_reserve gives, element by element with plain
+ *             stores, and commits part or all of it, and hands
+ *             ld_ringbuf_push_n a run of them, which may take part; the
+ *             consumer reads them in turn where they lie, in the span that
+ *             ld_ringbuf_peek_span gives, with plain loads, and releases
+ *             part or all of it, and takes a run by ld_ringbuf_pop_n. So
+ *             a slot the producer writes in a span races with the
+ *             consumer's last read of it unless the release that freed it
+ *             comes before the reserve that gave it, and a slot the
+ *             consumer reads with the producer's write unless the commit
+ *             comes before the peek; ThreadSanitizer reports either.
  *   handoff   The producer's role passes along a chain of threads, each
  *             joined before the next starts, with the main thread pushing
  *             one element of its own between them; the consumer's passes
@@ -303,6 +317,118 @@ static void spsc_run(size_t min_capacity, size_t capacity) {
            test, SPSC_ROUNDS, s.take, OBSERVERS, looks, held, empty, full);
 }
 
+/* --- spans --- */
+
+#define SPANS_COUNT 60000   /* elements through the ring, at each capacity */
+#define SPANS_RUN   5       /* the most a push_n or pop_n is given at once */
+
+typedef struct {
+    ld_ringbuf  ring;
+    const char *test;
+} spans;
+
+/* The producer: by turns, a span it writes in place and commits part of,
+ * up to the elements left, and a run it hands push_n, which takes what
+ * room there is. */
+static void *spans_produce(void *arg) {
+    spans *s = arg;
+    unsigned tries = 0;
+    uint64_t n = 0, turn = 0;
+    while (n < SPANS_COUNT) {
+        size_t done;
+        if (turn++ % 2 == 0) {
+            size_t count;
+            element *span = ld_ringbuf_reserve(&s->ring, &count);
+            if (span == NULL) {
+                if (count != 0) fail(s->test, "reserve gave no span, and a count of %zu", count);
+                wait_a_moment(&tries);
+                continue;
+            }
+            size_t want = 1 + (size_t)(turn % 3);
+            done = count < want ? count : want;
+            if (done > SPANS_COUNT - n) done = (size_t)(SPANS_COUNT - n);
+            for (size_t i = 0; i < done; i++) span[i] = element_of(n + i);
+            ld_ringbuf_commit(&s->ring, done);
+        } else {
+            element run[SPANS_RUN];
+            size_t want = 1 + (size_t)(turn % SPANS_RUN);
+            if (want > SPANS_COUNT - n) want = (size_t)(SPANS_COUNT - n);
+            for (size_t i = 0; i < want; i++) run[i] = element_of(n + i);
+            lc_result pushed = ld_ringbuf_push_n(&s->ring, run, want);
+            if (pushed.error != 0) fail(s->test, "push_n of %zu gave error %" PRId32, want, pushed.error);
+            done = (size_t)pushed.value;
+            if (done > want) fail(s->test, "push_n of %zu said it took %zu", want, done);
+            if (done == 0) wait_a_moment(&tries);
+        }
+        n += done;
+        if (turn % CHECK_EVERY == 0) ld_ringbuf_check(&s->ring);
+    }
+    return NULL;
+}
+
+/* The consumer: by turns, a span it reads in place and releases part of,
+ * and a run that pop_n gives it; each element whole, and the one it
+ * expects. */
+static void *spans_consume(void *arg) {
+    spans *s = arg;
+    unsigned tries = 0;
+    uint64_t n = 0, turn = 0;
+    while (n < SPANS_COUNT) {
+        size_t done;
+        if (turn++ % 2 == 0) {
+            size_t count;
+            const element *span = ld_ringbuf_peek_span(&s->ring, &count);
+            if (span == NULL) {
+                if (count != 0) fail(s->test, "peek_span gave no span, and a count of %zu", count);
+                wait_a_moment(&tries);
+                continue;
+            }
+            size_t want = 1 + (size_t)(turn % 4);
+            done = count < want ? count : want;
+            for (size_t i = 0; i < done; i++) {
+                element seen = span[i];
+                if (!element_whole(&seen)) fail(s->test, "element %" PRIu64 " lay torn in the span", n + i);
+                if (seen.number != n + i) fail(s->test, "expected %" PRIu64 " in the span, saw %" PRIu64, n + i, seen.number);
+            }
+            ld_ringbuf_release(&s->ring, done);
+        } else {
+            element run[SPANS_RUN];
+            size_t want = 1 + (size_t)(turn % SPANS_RUN);
+            lc_result popped = ld_ringbuf_pop_n(&s->ring, run, want);
+            if (popped.error != 0) fail(s->test, "pop_n of %zu gave error %" PRId32, want, popped.error);
+            done = (size_t)popped.value;
+            if (done > want) fail(s->test, "pop_n of %zu said it gave %zu", want, done);
+            for (size_t i = 0; i < done; i++) {
+                if (!element_whole(&run[i])) fail(s->test, "element %" PRIu64 " came out of pop_n torn", n + i);
+                if (run[i].number != n + i) fail(s->test, "expected %" PRIu64 " from pop_n, got %" PRIu64, n + i, run[i].number);
+            }
+            if (done == 0) wait_a_moment(&tries);
+        }
+        n += done;
+        if (turn % CHECK_EVERY == 0) ld_ringbuf_check(&s->ring);
+    }
+    return NULL;
+}
+
+static void spans_run(size_t capacity) {
+    static spans s;   /* as spsc_run's */
+    char test[64];
+    snprintf(test, sizeof test, "spans at capacity %zu", capacity);
+    s = (spans){ .test = test };
+    lc_result made = ld_ringbuf_init(&s.ring, sizeof(element), capacity);
+    if (made.error != 0) fail(test, "init gave error %" PRId32, made.error);
+    if (s.ring.capacity != capacity) fail(test, "init of %zu made a capacity of %zu", capacity, s.ring.capacity);
+    pthread_t producer, consumer;
+    start(test, &consumer, spans_consume, &s);
+    start(test, &producer, spans_produce, &s);
+    join(test, producer);
+    join(test, consumer);
+    if (!ld_ringbuf_is_empty(&s.ring)) fail(test, "the ring was not empty at the end");
+    ld_ringbuf_check(&s.ring);
+    ld_ringbuf_destroy(&s.ring);
+    printf("ok: %s: %d elements by spans and runs\n", test, SPANS_COUNT);
+}
+
 /* --- handoff --- */
 
 typedef struct {
@@ -407,6 +533,9 @@ int main(void) {
     spsc_run(2, 2);
     spsc_run(3, 4);
     spsc_run(64, 64);
+    spans_run(1);
+    spans_run(4);
+    spans_run(64);
     handoff_run();
     printf("PASS: ringbuf\n");
     return 0;

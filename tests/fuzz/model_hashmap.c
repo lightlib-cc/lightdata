@@ -10,7 +10,13 @@
  *                   NULL; a key already there takes the new value, which
  *                   must succeed, allocate nothing, free nothing, and
  *                   leave the table, the count and the generation as they
- *                   were (overwrite)
+ *                   were (overwrite). When the input says so, the heap
+ *                   refuses the set's first allocation or its second
+ *                   (set_refused): a set of a new key then fails with
+ *                   LC_ERR_NOMEM, with the map as it was and every block
+ *                   it allocated freed, but where the refusal fell on a
+ *                   rekey's table, which the map skips, and succeeds
+ *                   then; an overwrite never meets it
  *   FIND, CONTAINS  ld_hashmap_find and ld_hashmap_contains: for a key
  *                   the model holds, find true and the model's value,
  *                   NULL or not, and contains true; for a key it lacks,
@@ -46,6 +52,29 @@
  *                   input says: value_free is given each value once,
  *                   NULL ones too, while the map holds every entry still,
  *                   and the map keeps its table and its key
+ *   NEXT            a cursor's pass: ld_hashmap_next until it gives
+ *                   false, or, after as many keys as the input says,
+ *                   ld_hashmap_stop. For each key it gives, as the input
+ *                   says: its removal, with ld_hashmap_remove, which must
+ *                   give true and its value, then false and NULL; a whole
+ *                   cursor's pass inside this one, which must give every
+ *                   key the model holds once, with its value; or a new
+ *                   value for it and for another key the model holds, as
+ *                   ITERATE_REMOVE does. The pass must give every key it
+ *                   started with once, with the value it holds when the
+ *                   pass reaches it, then false, with a NULL key and
+ *                   value, to a next after its end; and leave no pass
+ *                   going on
+ *   SHRINK          ld_hashmap_shrink: the table becomes the smallest
+ *                   that holds the count, a power of two of at least 16
+ *                   filled to at most 3/4, or none with no entries, the
+ *                   map keeping its key, every entry and its value; with
+ *                   no change, table and generation, when the table is
+ *                   that one already. When the input says so, the heap
+ *                   refuses its first allocation, the new table, and the
+ *                   shrink fails with LC_ERR_NOMEM, with the map as it
+ *                   was; or its second, which only the table of a rekey
+ *                   is, which the map then skips, and the shrink succeeds
  *
  * The map is of one of two kinds, as the input says. One of
  * ld_hashmap_create takes its key from lc_random_bytes at its first set,
@@ -101,8 +130,19 @@
  * arguments, as the functions below read them: DESTROY's a byte, odd for
  * a map of ld_hashmap_create_keyed, then the 16 bytes of its key, zeros
  * past the input's end, and even for one of ld_hashmap_create; CLEAR's a
- * byte, odd for a value_free and even for none. tests/fuzz/seeds.sh
- * writes inputs of this form.
+ * byte, odd for a value_free and even for none; SET's value byte is 0
+ * modulo 8 for a NULL value, and from 0xF8 up has the heap refuse the
+ * set's first allocation, when its bit 1 is clear, or its second; NEXT's
+ * a byte, the keys after which it stops, 0 for none, then 8 bytes, whose
+ * bit n % 64 says to remove the nth key given; SHRINK's a byte, which
+ * from 0xC0 up has the heap refuse the shrink's first allocation, when
+ * its bit 0 is clear, or its second.
+ * tests/fuzz/seeds.sh writes inputs of this form.
+ *
+ * lightc's heap is wrapped by tests/fuzz/heap.h, through -Wl,--wrap on
+ * the target's hosted_target line, for those refusals and to count each
+ * set's allocations and frees; its budget is lifted, as the model sets no
+ * size the heap must refuse.
  */
 #define _GNU_SOURCE
 #include <inttypes.h>
@@ -116,6 +156,9 @@
 #include <lightdata/hashmap.h>
 
 #include "fuzz.h"
+
+#define HEAP_BUDGET SIZE_MAX
+#include "heap.h"
 
 /* The name failures give: tests/fuzz/weak_hashmap.c, which runs this
  * target again over a hash that piles keys up, gives its own. */
@@ -165,6 +208,7 @@ static void count_free(const volatile void *ptr) {
 enum kind {
     MAP_SET, MAP_FIND, MAP_CONTAINS, MAP_REMOVE, MAP_ITERATE,
     MAP_ITERATE_REMOVE, MAP_FILL, MAP_DESTROY, MAP_REMOVE_IF, MAP_CLEAR,
+    MAP_NEXT, MAP_SHRINK,
     MAP_KINDS
 };
 
@@ -375,10 +419,62 @@ static char *take_key(fuzz_input *in) {
 
 static uintptr_t next_value = 1;
 
-/* A value: a new non-NULL pointer, or NULL when the input says so. */
-static void *take_value(fuzz_input *in) {
-    if (fuzz_take_u8(in) % 8 == 0) return NULL;
+/* A value: a new non-NULL pointer, or NULL when the input says so; and,
+ * in *refuse, which allocation of the set the heap refuses: 1 or 2 for a
+ * byte from 0xF8 up, else 0, none. */
+static void *take_value(fuzz_input *in, unsigned *refuse) {
+    uint8_t byte = fuzz_take_u8(in);
+    *refuse = byte >= 0xF8 ? 1 + ((byte >> 1) & 1) : 0;
+    if (byte % 8 == 0) return NULL;
     return (void *)(next_value++ * 16);
+}
+
+/* SET's set of key to value, with the heap refusing its allocation of
+ * number refuse, 1 or 2. An overwrite allocates nothing, so never meets
+ * it. A set of a new key allocates its copy first, then a table when it
+ * grows, then, when it passes a bound, the table of its rekey: refused
+ * one of the first two, it fails with LC_ERR_NOMEM and the map as it was,
+ * table, count, generation and key, with each block it allocated freed;
+ * refused the rekey's, the map skips the rekey, and the set succeeds. */
+static void set_refused(ld_hashmap *map, const char *key, void *value, unsigned refuse) {
+    if (model_find(key) != NULL) {
+        heap_fail_after(refuse - 1);
+        overwrite(map, key, value, "SET");
+        model_set(key, value);
+        if (!heap.fail_armed) fuzz_fail(TARGET, "SET: an overwrite of \"%s\" met the heap's refusal", key);
+        heap.fail_armed = false;
+        return;
+    }
+    if (model_count >= MODEL_MAX) return;   /* as set_key: the model is full */
+    ld_hashmap_entry *entries = map->entries;
+    size_t capacity = map->capacity, count = map->count, skipped = map->rekeys_skipped;
+    uint64_t generation = map->generation;
+    bool keyed = map->keyed;
+    uint8_t hash_key[16];
+    memcpy(hash_key, map->hash_key, 16);
+    heap_count_from();
+    heap_fail_after(refuse - 1);
+    lc_result r = ld_hashmap_set(map, key, value);
+    bool met = heap.refused != 0;
+    heap.fail_armed = false;
+    if (lc_is_err(r)) {
+        if (r.error != LC_ERR_NOMEM || !met)
+            fuzz_fail(TARGET, "SET: ld_hashmap_set of \"%s\" failed with %d, %s the heap's refusal of allocation %u",
+                      key, (int)r.error, met ? "having met" : "without meeting", refuse);
+        if (map->entries != entries || map->capacity != capacity || map->count != count ||
+            map->generation != generation || map->keyed != keyed || memcmp(map->hash_key, hash_key, 16) != 0)
+            fuzz_fail(TARGET, "SET: ld_hashmap_set of \"%s\" failed, and did not leave the map as it was", key);
+        if (ld_hashmap_contains(map, key))
+            fuzz_fail(TARGET, "SET: ld_hashmap_set of \"%s\" failed, and the map holds it", key);
+        if (heap.allocates - heap.refused != heap.frees)
+            fuzz_fail(TARGET, "SET: ld_hashmap_set of \"%s\" failed, having allocated %zu blocks and freed %zu",
+                      key, heap.allocates - heap.refused, heap.frees);
+        return;
+    }
+    if (refuse == 1 || (met && map->rekeys_skipped != skipped + 1))
+        fuzz_fail(TARGET, "SET: ld_hashmap_set of \"%s\", whose allocation %u the heap refused, succeeded%s", key,
+                  refuse, refuse == 1 ? ", with no copy of the key" : " but for a rekey's table, and skipped no rekey");
+    model_set(key, value);
 }
 
 /* --- Passes --- */
@@ -505,6 +601,152 @@ static void run_pass(fuzz_input *in, ld_hashmap *map, enum kind kind) {
     }
 }
 
+/* --- Cursors --- */
+
+/* Times the pass inside a cursor's pass gave each entry. */
+static uint32_t inner_visits[MODEL_MAX];
+
+/* A whole cursor's pass inside the one going on, which changes nothing:
+ * it gives every key the model holds once, with its value, and ends. */
+static void inner_pass(ld_hashmap *map) {
+    for (int i = 0; i < model_top; i++) inner_visits[i] = 0;
+    ld_hashmap_cursor cursor = {};
+    const char *key;
+    void *value;
+    size_t given = 0;
+    while (ld_hashmap_next(map, &cursor, &key, &value)) {
+        model_entry *e = model_find(key);
+        if (e == NULL || e->value != value)
+            fuzz_fail(TARGET, "a cursor's pass inside another gave key \"%s\" with value %p, which the model %s", key,
+                      value, e == NULL ? "does not hold" : "holds with another");
+        inner_visits[e - model]++;
+        given++;
+    }
+    if (given != model_count)
+        fuzz_fail(TARGET, "a cursor's pass inside another gave %zu keys, not %zu", given, model_count);
+    for (int i = 0; i < model_top; i++)
+        if (model[i].live && inner_visits[i] != 1)
+            fuzz_fail(TARGET, "a cursor's pass inside another gave key \"%s\" %" PRIu32 " times", model[i].key,
+                      inner_visits[i]);
+    if (map->passes != 1)
+        fuzz_fail(TARGET, "a cursor's pass inside another left %zu passes going on, not the outer one", map->passes);
+}
+
+/* NEXT: a cursor's pass, as the comment at the top says. */
+static void cursor_pass(fuzz_input *in, ld_hashmap *map) {
+    pass p = { .map = map, .removing = true };
+    p.stop_after = fuzz_take_u8(in);
+    p.remove_mask = fuzz_take_u64(in);
+    static bool live_before[MODEL_MAX];
+    size_t count_before = model_count;
+    int top = model_top;
+    for (int i = 0; i < top; i++) {
+        model[i].visits = 0;
+        live_before[i] = model[i].live;
+    }
+    ld_hashmap_cursor cursor = {};
+    const char *key;
+    void *value;
+    while (ld_hashmap_next(map, &cursor, &key, &value)) {
+        if (map->passes != 1) fuzz_fail(TARGET, "ld_hashmap_next's pass is not the one going on: %zu", map->passes);
+        model_entry *e = given(&p, "ld_hashmap_next", key, value);
+        size_t n = p.given - 1;
+        if (p.remove_mask >> (n % 64) & 1) {
+            char copy[MAX_KEY + 8];
+            snprintf(copy, sizeof copy, "%s", key);
+            void *removed = (void *)1;
+            if (!ld_hashmap_remove(map, copy, &removed) || removed != e->value)
+                fuzz_fail(TARGET, "ld_hashmap_remove of \"%s\", which ld_hashmap_next gave last, gave %p, not %p", copy,
+                          removed, e->value);
+            if (ld_hashmap_remove(map, copy, &removed) || removed != NULL)
+                fuzz_fail(TARGET, "ld_hashmap_remove of \"%s\" again, in a cursor's pass, did not give false and NULL", copy);
+            model_remove(copy);
+        } else if (n % 4 == 3) {
+            inner_pass(map);
+        } else {
+            set_two_inside(&p, e, n, "inside a cursor's pass");
+        }
+        if (p.stop_after != 0 && p.given >= p.stop_after) {
+            ld_hashmap_stop(map, &cursor);
+            break;
+        }
+    }
+    key = "";
+    value = (void *)1;
+    if (ld_hashmap_next(map, &cursor, &key, &value) || key != NULL || value != NULL)
+        fuzz_fail(TARGET, "ld_hashmap_next after its pass ended did not give false, with a NULL key and value");
+    ld_hashmap_stop(map, &cursor);   /* of a cursor that is over: nothing */
+
+    size_t want = p.stop_after != 0 && p.stop_after < count_before ? p.stop_after : count_before;
+    if (p.given != want)
+        fuzz_fail(TARGET, "ld_hashmap_next gave %zu keys of %zu, stopping after %zu", p.given, count_before, p.stop_after);
+    for (int i = 0; i < top; i++) {
+        if (!live_before[i]) continue;
+        if (model[i].visits > 1 || (want == count_before && model[i].visits != 1))
+            fuzz_fail(TARGET, "ld_hashmap_next gave key \"%s\" %" PRIu32 " times", model[i].key, model[i].visits);
+    }
+}
+
+/* --- SHRINK --- */
+
+/* The table a shrink gives count entries: none for none, else the
+ * smallest power of two of at least 16 whose 3/4 holds them. */
+static size_t fitted_capacity(size_t count) {
+    if (count == 0) return 0;
+    size_t c = 16;
+    while (count > c / 4 * 3) c *= 2;
+    return c;
+}
+
+static void shrink(fuzz_input *in, ld_hashmap *map) {
+    uint8_t byte = fuzz_take_u8(in);
+    unsigned refuse = byte >= 0xC0 ? 1 + (byte & 1) : 0;
+    const ld_hashmap_entry *entries = map->entries;
+    size_t capacity = map->capacity, fitted = fitted_capacity(model_count);
+    uint64_t generation = map->generation;
+    bool keyed = map->keyed;
+    uint8_t hash_key[16];
+    memcpy(hash_key, map->hash_key, 16);
+    heap_count_from();
+    if (refuse != 0) heap_fail_after(refuse - 1);
+    lc_result r = ld_hashmap_shrink(map);
+    bool met = heap.refused != 0;
+    heap.fail_armed = false;
+    if (fitted >= capacity) {
+        if (lc_is_err(r) || heap_calls() != 0 || map->entries != entries || map->generation != generation)
+            fuzz_fail(TARGET, "SHRINK: ld_hashmap_shrink of a table of %zu slots, with %zu entries, gave %d with %zu "
+                      "heap calls, and changed the map", capacity, model_count, (int)r.error, heap_calls());
+        return;
+    }
+    if (fitted == 0) {
+        if (lc_is_err(r) || heap.allocates != 0 || heap.frees != 1 || map->entries != NULL || map->capacity != 0 ||
+            map->keyed != keyed || memcmp(map->hash_key, hash_key, 16) != 0 || map->generation == generation)
+            fuzz_fail(TARGET, "SHRINK: ld_hashmap_shrink of no entries gave %d with %zu allocations and %zu frees, "
+                      "and did not leave the map with no table, its key and a new generation", (int)r.error,
+                      heap.allocates, heap.frees);
+        return;
+    }
+    if (heap.allocates - heap.refused != heap.frees)
+        fuzz_fail(TARGET, "SHRINK: ld_hashmap_shrink allocated %zu blocks and freed %zu", heap.allocates - heap.refused,
+                  heap.frees);
+    if (lc_is_err(r)) {
+        if (r.error != LC_ERR_NOMEM || !met || refuse != 1)
+            fuzz_fail(TARGET, "SHRINK: ld_hashmap_shrink failed with %d, %s the heap's refusal of allocation %u",
+                      (int)r.error, met ? "having met" : "without meeting", refuse);
+        if (map->entries != entries || map->capacity != capacity || map->generation != generation ||
+            map->keyed != keyed || memcmp(map->hash_key, hash_key, 16) != 0)
+            fuzz_fail(TARGET, "SHRINK: ld_hashmap_shrink failed, and did not leave the map as it was");
+        return;
+    }
+    if (met && (refuse == 1 || map->rekeys_skipped != 1))
+        fuzz_fail(TARGET, "SHRINK: ld_hashmap_shrink, whose allocation %u the heap refused, succeeded%s", refuse,
+                  refuse == 1 ? ", with no table" : " but for a rekey's table, and skipped no rekey");
+    if (map->capacity != fitted || map->generation == generation)
+        fuzz_fail(TARGET, "SHRINK: ld_hashmap_shrink of %zu entries from %zu slots gave %zu slots, not %zu, the "
+                  "generation %s", model_count, capacity, map->capacity, fitted,
+                  map->generation == generation ? "not moved" : "moved");
+}
+
 /* --- CLEAR --- */
 
 /* What CLEAR's value_free was given: each value of a SET or a FILL is
@@ -585,7 +827,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     int fills = 0;
     static const char *const names[MAP_KINDS] = {
         "SET", "FIND", "CONTAINS", "REMOVE", "ITERATE", "ITERATE_REMOVE", "FILL", "DESTROY",
-        "REMOVE_IF", "CLEAR",
+        "REMOVE_IF", "CLEAR", "NEXT", "SHRINK",
     };
 
     for (size_t op = 0; op < MAX_OPS && !fuzz_is_done(&in); op++) {
@@ -594,8 +836,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         switch (kind) {
         case MAP_SET: {
             char *key = take_key(&in);
-            void *value = take_value(&in);
-            set_key(&map, key, value, "SET");
+            unsigned refuse;
+            void *value = take_value(&in, &refuse);
+            if (refuse != 0) set_refused(&map, key, value, refuse);
+            else set_key(&map, key, value, "SET");
             free(key);
             break;
         }
@@ -665,13 +909,21 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         case MAP_CLEAR:
             clear(&in, &map);
             break;
+        case MAP_NEXT:
+            cursor_pass(&in, &map);
+            break;
+        case MAP_SHRINK:
+            shrink(&in, &map);
+            check_contents(&map, "SHRINK");
+            break;
         case MAP_KINDS:
             break;
         }
         check_count(&map, names[kind]);
         /* The table changes only in these, and a check costs a pass over it. */
-        if (kind == MAP_SET || kind == MAP_REMOVE || kind == MAP_ITERATE_REMOVE ||
-            kind == MAP_FILL || kind == MAP_DESTROY || kind == MAP_REMOVE_IF || kind == MAP_CLEAR)
+        if (kind == MAP_SET || kind == MAP_REMOVE || kind == MAP_ITERATE_REMOVE || kind == MAP_FILL ||
+            kind == MAP_DESTROY || kind == MAP_REMOVE_IF || kind == MAP_CLEAR || kind == MAP_NEXT ||
+            kind == MAP_SHRINK)
             check_table(&map, names[kind]);
     }
     operation = "the end";

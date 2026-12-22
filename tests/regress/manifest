@@ -46,3 +46,4 @@ DS-ringbuf-create-silent     gating
 DS-hashmap-grow-on-overwrite gating
 DS-hashmap-null-ambiguous    gating
 DS-hashmap-shift-unbounded   gating
+DS-hashmap-no-shrink         gating

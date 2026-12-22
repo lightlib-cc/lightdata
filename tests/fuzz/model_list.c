@@ -33,6 +33,14 @@
  *                     says so, the one change the header allows there,
  *                     and checks the list after each removal: the pass
  *                     must give the list's nodes in order, each once
+ *   INSERT_BEFORE, INSERT_AFTER  ld_list_insert_before and
+ *                     ld_list_insert_after of a node not linked, chosen as
+ *                     a push's is, beside a node of A or B that the input
+ *                     names by its place, when the list has one
+ *   SPLICE            ld_list_splice of the other list into A or B, before
+ *                     a node of it that the input names by its place, or
+ *                     at its back: the other's nodes, in their order, go
+ *                     there, and the other is left empty
  *
  * After each operation both lists must keep their invariants:
  * ld_list_check, the list's own checker, must return for each, which the
@@ -49,8 +57,10 @@
  * NULL of an empty list's pop, front and back.
  *
  * Not driven, as the header says each traps or is undefined, and a target
- * cannot survive either: a push of a node that is linked, in a list or
- * out of both with links not set up (a trap); a remove of a node from a
+ * cannot survive either: a push or an insert of a node that is linked, in
+ * a list or out of both with links not set up (a trap); an insert or a
+ * splice beside a position not in the list, or of a list into itself (a
+ * trap, where the list can tell, else undefined); a remove of a node from a
  * list it is not in (a trap, where the list can tell, else undefined) or
  * of the list's own head (a trap); a remove of a node whose links were
  * not set up (undefined, or a trap when one link is NULL);
@@ -69,7 +79,10 @@
  * each a byte whose value modulo LIST_KINDS is its kind, then its
  * arguments, as the functions below read them: a list is a byte, even
  * for A and odd for B, and a node a byte, its index in the pool modulo
- * POOL. Both lists start empty; the pool's even nodes start zeroed, not
+ * POOL, and a place in a list a byte, modulo the list's length; SPLICE's
+ * place is a byte, 0 modulo 4 for the back, else the place in the list of
+ * the node to splice before, of the byte divided by 4.
+ * Both lists start empty; the pool's even nodes start zeroed, not
  * linked, and its odd ones never initialized. tests/fuzz/seeds.sh writes
  * inputs of this form.
  */
@@ -104,7 +117,7 @@ void lc_panic_at(const char *file, int line, const char *message) {
 
 enum kind {
     LIST_PUSH_FRONT, LIST_PUSH_BACK, LIST_REMOVE, LIST_POP_FRONT, LIST_POP_BACK, LIST_NODE_INIT, LIST_ZERO,
-    LIST_INIT, LIST_REMOVE_SAFE,
+    LIST_INIT, LIST_REMOVE_SAFE, LIST_INSERT_BEFORE, LIST_INSERT_AFTER, LIST_SPLICE,
     LIST_KINDS
 };
 
@@ -172,6 +185,14 @@ static void model_push(int l, int i, bool front) {
     } else {
         order[l][lengths[l]] = i;
     }
+    lengths[l]++;
+    where[i] = l == 0 ? IN_A : IN_B;
+}
+
+/* Node i into list l at place at, the nodes from there on moving up. */
+static void model_insert(int l, size_t at, int i) {
+    memmove(&order[l][at + 1], &order[l][at], (lengths[l] - at) * sizeof order[l][0]);
+    order[l][at] = i;
     lengths[l]++;
     where[i] = l == 0 ? IN_A : IN_B;
 }
@@ -284,6 +305,38 @@ static void remove_node(fuzz_input *in) {
     }
 }
 
+static void insert(fuzz_input *in, bool after) {
+    int l = take_list(in);
+    uint8_t place = fuzz_take_u8(in);
+    int i = free_from(take_node(in));
+    if (i < 0 || lengths[l] == 0) return;
+    size_t at = place % lengths[l];
+    ld_list_node *pos = &pool[order[l][at]].node;
+    if (after) ld_list_insert_after(&lists[l].list, pos, &pool[i].node);
+    else ld_list_insert_before(&lists[l].list, pos, &pool[i].node);
+    model_insert(l, after ? at + 1 : at, i);
+}
+
+static void splice(fuzz_input *in) {
+    int l = take_list(in), o = 1 - l;
+    uint8_t place = fuzz_take_u8(in);
+    size_t at = lengths[l];
+    ld_list_node *pos = NULL;
+    if (place % 4 != 0 && lengths[l] > 0) {
+        at = (size_t)(place / 4) % lengths[l];
+        pos = &pool[order[l][at]].node;
+    }
+    ld_list_splice(&lists[l].list, pos, &lists[o].list);
+    size_t moved = lengths[o];
+    memmove(&order[l][at + moved], &order[l][at], (lengths[l] - at) * sizeof order[l][0]);
+    for (size_t k = 0; k < moved; k++) {
+        order[l][at + k] = order[o][k];
+        where[order[o][k]] = l == 0 ? IN_A : IN_B;
+    }
+    lengths[l] += moved;
+    lengths[o] = 0;
+}
+
 static void pop(fuzz_input *in, bool front) {
     int l = take_list(in);
     ld_list_node *node = front ? ld_list_pop_front(&lists[l].list) : ld_list_pop_back(&lists[l].list);
@@ -368,6 +421,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     check_all("the start");
     static const char *const names[LIST_KINDS] = {
         "PUSH_FRONT", "PUSH_BACK", "REMOVE", "POP_FRONT", "POP_BACK", "NODE_INIT", "ZERO", "INIT", "REMOVE_SAFE",
+        "INSERT_BEFORE", "INSERT_AFTER", "SPLICE",
     };
 
     for (size_t op = 0; op < MAX_OPS && !fuzz_is_done(&in); op++) {
@@ -394,6 +448,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             break;
         case LIST_REMOVE_SAFE:
             remove_safe(&in);
+            break;
+        case LIST_INSERT_BEFORE:
+        case LIST_INSERT_AFTER:
+            insert(&in, kind == LIST_INSERT_AFTER);
+            break;
+        case LIST_SPLICE:
+            splice(&in);
             break;
         case LIST_KINDS:
             break;

@@ -9,6 +9,7 @@
 #ifndef LIGHTDATA_SRC_INTERNAL_H
 #define LIGHTDATA_SRC_INTERNAL_H
 
+#include <lightc/allocator.h>
 #include <lightc/assert.h>
 #include <lightdata/hashmap.h>
 #include <stdbool.h>
@@ -55,6 +56,40 @@
  * debugger gives, leads to the line that says what went wrong.
  */
 #define ld_trap_no_syscall(call, why) ((void)sizeof(call ": " why), __builtin_trap())
+
+/* --- The allocator: lightc's, of <lightc/allocator.h> --- */
+
+/*
+ * The alignment of each buffer of elements a container asks its allocator
+ * for, the array's and the ring's: 16, what every block of lightc's heap
+ * has, which the elements had when the containers allocated from the heap
+ * alone, and the most the heap kind gives until lightc's heap aligns
+ * further. A table of the map's asks the alignment of its entries, and a
+ * key's copy 1, as each is bytes of a known type.
+ */
+#define LD_BUFFER_ALIGNMENT ((size_t)16)
+
+/*
+ * Whether allocator is one of lightc's, as lightc's functions take it: a
+ * kind lightc has, with a context of NULL for the heap and pages, and one
+ * for an arena and a buffer. What a stray write leaves is no such one, as
+ * a zeroed allocator is not. The checkers read it, so that a container
+ * whose allocator was overwritten is named before its next allocation,
+ * which lightc would stop with a trap that names nothing of lightdata's.
+ * It reads only its argument, allocates nothing and makes no system call.
+ */
+static inline bool ld_allocator_sound(lc_allocator allocator) {
+    switch (allocator.kind) {
+    case LC_ALLOCATOR_HEAP:
+    case LC_ALLOCATOR_PAGES:
+        return allocator.context == NULL;
+    case LC_ALLOCATOR_ARENA:
+    case LC_ALLOCATOR_BUFFER:
+        return allocator.context != NULL;
+    default:
+        return false;
+    }
+}
 
 /* --- SipHash: src/siphash.c --- */
 

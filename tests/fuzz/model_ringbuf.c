@@ -36,6 +36,26 @@
  *              pushes and pops, so that the next pushes and pops take them
  *              past SIZE_MAX and round to 0
  *   HEAP_FAIL  the heap refuses its next allocation
+ *   PUSH_N     ld_ringbuf_push_n of n new elements, from a block of
+ *              malloc's of their exact size, or of as many as the ring
+ *              has room for when n is past what a block holds: the count
+ *              the ring has room for, from 0 to n, pushed in order; and
+ *              LC_ERR_INVAL, with no byte read, from a block of 1 byte,
+ *              when n times the element size does not fit in a size_t
+ *   POP_N      ld_ringbuf_pop_n of n into such a block: the count it
+ *              holds, from 0 to n, the oldest, in order; and LC_ERR_INVAL,
+ *              with no byte written, when n's size does not fit
+ *   RESERVE    ld_ringbuf_reserve, twice, which must give the same span:
+ *              the slot of the tail, and as many slots as are free, or as
+ *              follow before the end of the buffer, whichever is fewer,
+ *              or NULL and 0 when the ring is full; new elements written
+ *              into as many of them as the input says, in place, then
+ *              ld_ringbuf_commit of those, which the ring must then hold
+ *   PEEK_SPAN  ld_ringbuf_peek_span: the slot of the head, and as many
+ *              elements as the ring holds, or as follow before the end of
+ *              the buffer, whichever is fewer, each the model's, in place;
+ *              or NULL and 0 when the ring is empty or has no buffer; then
+ *              ld_ringbuf_release of as many of them as the input says
  *
  * ADVANCE is the one write to the ring's fields that the header does not
  * name, to reach in one step a state that 2^64 calls reach. The rest go
@@ -46,7 +66,8 @@
  * above SIZE_MAX / 2 + 1, for a capacity whose size in bytes does not fit
  * in a size_t, and for a buffer the heap refuses: tests/fuzz/heap.h's,
  * which refuses any block above HEAP_BUDGET bytes and the one after
- * HEAP_FAIL; each leaves a ring with no buffer. And push's LC_ERR_FULL.
+ * HEAP_FAIL; each leaves a ring with no buffer. And push's LC_ERR_FULL,
+ * and push_n's and pop_n's LC_ERR_INVAL.
  *
  * After each operation the ring must keep its invariants:
  * ld_ringbuf_check, the ring's own checker, must return, which the lane's
@@ -67,8 +88,10 @@
  * past an element.
  *
  * Not driven, as the header says each traps or is undefined, and a target
- * cannot survive either: a push on a ring with no buffer (a trap, by
- * __builtin_trap()), so PUSH and FILL do nothing then; an init of a ring
+ * cannot survive either: a push, push_n, reserve or commit on a ring with
+ * no buffer (a trap, by __builtin_trap()), so PUSH, FILL, PUSH_N and
+ * RESERVE do nothing then; a commit or a release of more than the span
+ * (a trap; tests/test_containers.c's death tests make each); an init of a ring
  * that has a buffer (the buffer is lost), so INIT and ZERO destroy it
  * first; a broken struct (check traps; tests/test_check.c's death tests
  * write each); a NULL ring, element or out (declared nonnull). Threads are
@@ -120,7 +143,7 @@ static const size_t sizes[] = { 0, 1, 2, 3, 4, 7, 8, 16, 24, 33, 64, MAX_SIZE };
 
 enum kind {
     RING_PUSH, RING_POP, RING_PEEK, RING_FILL, RING_DRAIN, RING_CLEAR, RING_INIT, RING_DESTROY, RING_ZERO,
-    RING_ADVANCE, RING_HEAP_FAIL,
+    RING_ADVANCE, RING_HEAP_FAIL, RING_PUSH_N, RING_POP_N, RING_RESERVE, RING_PEEK_SPAN,
     RING_KINDS
 };
 
@@ -259,6 +282,160 @@ static void peek(const ld_ringbuf *ring) {
     memcpy(peeked_bytes, p, model_size);
 }
 
+/* A count for push_n and pop_n: 0, a few, a few hundred, or past what a
+ * size_t holds in bytes, or the most it holds. */
+static size_t take_count(fuzz_input *in) {
+    uint8_t mode = fuzz_take_u8(in);
+    uint16_t v = fuzz_take_u16(in);
+    size_t s = model_data != NULL ? model_size : 1;
+    switch (mode % 6) {
+    case 0:  return 0;
+    case 1:
+    case 2:  return 1 + v % (model_capacity + 4);
+    case 3:  return v % 300;
+    case 4:  return s > 1 && (v & 1) ? SIZE_MAX / s + 1 : SIZE_MAX / s;
+    default: return SIZE_MAX - v % 4;
+    }
+}
+
+/* The elements a block holds at most: past them, a block of the count the
+ * call can take stands in for one of n. */
+#define BLOCK_MOST 4096
+
+static void push_n(fuzz_input *in, ld_ringbuf *ring) {
+    size_t n = take_count(in);
+    if (model_data == NULL) return;
+    size_t bytes, room = model_capacity - model_count;
+    bool fits = !__builtin_mul_overflow(n, model_size, &bytes);
+    size_t taken = !fits ? 0 : n < room ? n : room;
+    size_t given = !fits ? 0 : n <= BLOCK_MOST ? n : taken;
+    uint8_t *block = malloc(given * model_size + 1);
+    if (block == NULL) abort();
+    for (size_t k = 0; k < given; k++) {
+        uint64_t id = ++next_id;
+        for (size_t j = 0; j < model_size; j++) block[k * model_size + j] = element_byte(id, j);
+    }
+    heap_count_from();
+    lc_result r = ld_ringbuf_push_n(ring, block, n);
+    if (heap_calls() != 0) fuzz_fail(TARGET, "ld_ringbuf_push_n made %zu heap calls", heap_calls());
+    if (!fits) {
+        if (r.error != LC_ERR_INVAL)
+            fuzz_fail(TARGET, "ld_ringbuf_push_n of %zu elements of %zu bytes, a size that does not fit, gave %d, not "
+                      "LC_ERR_INVAL", n, model_size, (int)r.error);
+    } else {
+        if (lc_is_err(r) || (size_t)r.value != taken)
+            fuzz_fail(TARGET, "ld_ringbuf_push_n of %zu onto %zu elements of %zu gave %d and %lld, not %zu", n,
+                      model_count, model_capacity, (int)r.error, (long long)r.value, taken);
+        for (size_t k = 0; k < taken; k++) memcpy(model_slot(model_count + k), block + k * model_size, model_size);
+        model_count += taken;
+    }
+    free(block);
+}
+
+/* Before a pop of any kind: what the last PEEK gave is there still. */
+static void peeked_kept(const char *what) {
+    if (peeked != NULL && memcmp(peeked, peeked_bytes, model_size) != 0)
+        fuzz_fail(TARGET, "%s: what ld_ringbuf_peek gave changed before the next pop", what);
+    peeked = NULL;
+}
+
+/* The model's oldest n elements were taken: the head moves on. */
+static void model_take(size_t n) {
+    if (n == 0) return;
+    model_first = (model_first + n) % model_capacity;
+    model_count -= n;
+    model_head += n;
+}
+
+static void pop_n(fuzz_input *in, ld_ringbuf *ring) {
+    size_t n = take_count(in);
+    peeked_kept("POP_N");
+    size_t size = model_data != NULL ? model_size : 1, bytes;
+    bool fits = !__builtin_mul_overflow(n, model_data != NULL ? model_size : 0, &bytes);
+    size_t taken = !fits ? 0 : n < model_count ? n : model_count;
+    size_t given = !fits ? 0 : n <= BLOCK_MOST ? n : taken;
+    uint8_t *out = malloc(given * size + 1);
+    if (out == NULL) abort();
+    memset(out, 0x5a, given * size + 1);
+    heap_count_from();
+    lc_result r = ld_ringbuf_pop_n(ring, out, n);
+    if (heap_calls() != 0) fuzz_fail(TARGET, "ld_ringbuf_pop_n made %zu heap calls", heap_calls());
+    if (!fits) {
+        if (r.error != LC_ERR_INVAL || out[0] != 0x5a)
+            fuzz_fail(TARGET, "ld_ringbuf_pop_n of %zu elements of %zu bytes, a size that does not fit, gave %d, not "
+                      "LC_ERR_INVAL, or wrote out", n, model_size, (int)r.error);
+        free(out);
+        return;
+    }
+    if (lc_is_err(r) || (size_t)r.value != taken)
+        fuzz_fail(TARGET, "ld_ringbuf_pop_n of %zu from %zu elements gave %d and %lld, not %zu", n, model_count,
+                  (int)r.error, (long long)r.value, taken);
+    for (size_t k = 0; k < taken; k++)
+        if (memcmp(out + k * model_size, model_slot(k), model_size) != 0)
+            fuzz_fail(TARGET, "ld_ringbuf_pop_n of %zu from %zu elements gave element %zu not as the model's", n,
+                      model_count, k);
+    for (size_t j = taken * size; j < given * size + 1; j++)
+        if (out[j] != 0x5a) fuzz_fail(TARGET, "ld_ringbuf_pop_n of %zu, which gave %zu, wrote past them", n, taken);
+    model_take(taken);
+    free(out);
+}
+
+/* The span a reserve or a peek_span must give: from slot `from`, as many
+ * as `held`, or as follow before the end of the buffer. */
+static size_t span_of(size_t from, size_t held) {
+    size_t to_end = model_capacity - from;
+    return held < to_end ? held : to_end;
+}
+
+static void reserve(fuzz_input *in, ld_ringbuf *ring) {
+    uint8_t want = fuzz_take_u8(in);
+    if (model_data == NULL) return;
+    size_t from = (model_first + model_count) % model_capacity;
+    size_t span = span_of(from, model_capacity - model_count), count = 1, again = 1;
+    heap_count_from();
+    uint8_t *p = ld_ringbuf_reserve(ring, &count);
+    uint8_t *q = ld_ringbuf_reserve(ring, &again);
+    if (p != q || count != again)
+        fuzz_fail(TARGET, "a second ld_ringbuf_reserve gave %p and %zu, the first %p and %zu", (void *)q, again,
+                  (void *)p, count);
+    uint8_t *slot = span == 0 ? NULL : (uint8_t *)model_data + from * model_size;
+    if (p != slot || count != span)
+        fuzz_fail(TARGET, "ld_ringbuf_reserve with %zu elements of %zu, the tail at slot %zu, gave %p and %zu, not %p "
+                  "and %zu", model_count, model_capacity, from, (void *)p, count, (void *)slot, span);
+    size_t n = span == 0 ? 0 : want % (span + 1);
+    for (size_t k = 0; k < n; k++) {
+        uint64_t id = ++next_id;
+        for (size_t j = 0; j < model_size; j++) p[k * model_size + j] = element_byte(id, j);
+        memcpy(model_slot(model_count + k), p + k * model_size, model_size);
+    }
+    if (ld_ringbuf_count(ring) != model_count)
+        fuzz_fail(TARGET, "the elements written into the span counted before ld_ringbuf_commit");
+    ld_ringbuf_commit(ring, n);
+    if (heap_calls() != 0) fuzz_fail(TARGET, "ld_ringbuf_reserve and commit made %zu heap calls", heap_calls());
+    model_count += n;
+}
+
+static void peek_span(fuzz_input *in, ld_ringbuf *ring) {
+    uint8_t want = fuzz_take_u8(in);
+    size_t span = model_data == NULL ? 0 : span_of(model_first, model_count), count = 1;
+    heap_count_from();
+    const uint8_t *p = ld_ringbuf_peek_span(ring, &count);
+    const uint8_t *slot = span == 0 ? NULL : (const uint8_t *)model_data + model_first * model_size;
+    if (p != slot || count != span)
+        fuzz_fail(TARGET, "ld_ringbuf_peek_span of %zu elements of %zu, the head at slot %zu, gave %p and %zu, not %p "
+                  "and %zu", model_count, model_capacity, model_first, (const void *)p, count, (const void *)slot,
+                  span);
+    for (size_t k = 0; k < span; k++)
+        if (memcmp(p + k * model_size, model_slot(k), model_size) != 0)
+            fuzz_fail(TARGET, "ld_ringbuf_peek_span gave element %zu of %zu not as the model's", k, span);
+    if (span == 0) return;
+    size_t n = want % (span + 1);
+    if (n > 0) peeked_kept("PEEK_SPAN");
+    ld_ringbuf_release(ring, n);
+    if (heap_calls() != 0) fuzz_fail(TARGET, "ld_ringbuf_peek_span and release made %zu heap calls", heap_calls());
+    model_take(n);
+}
+
 static void clear(ld_ringbuf *ring) {
     heap_count_from();
     ld_ringbuf_clear(ring);
@@ -372,6 +549,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     check_ring(ring, "the start");
     static const char *const names[RING_KINDS] = {
         "PUSH", "POP", "PEEK", "FILL", "DRAIN", "CLEAR", "INIT", "DESTROY", "ZERO", "ADVANCE", "HEAP_FAIL",
+        "PUSH_N", "POP_N", "RESERVE", "PEEK_SPAN",
     };
 
     for (size_t op = 0; op < MAX_OPS && !fuzz_is_done(&in); op++) {
@@ -414,6 +592,18 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             break;
         case RING_HEAP_FAIL:
             heap_fail_next();
+            break;
+        case RING_PUSH_N:
+            push_n(&in, ring);
+            break;
+        case RING_POP_N:
+            pop_n(&in, ring);
+            break;
+        case RING_RESERVE:
+            reserve(&in, ring);
+            break;
+        case RING_PEEK_SPAN:
+            peek_span(&in, ring);
             break;
         case RING_KINDS:
             break;

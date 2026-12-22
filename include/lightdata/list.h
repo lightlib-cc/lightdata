@@ -29,18 +29,23 @@
  * Nodes. A node is linked while it is in a list, and not linked when both
  * its links are NULL: as ld_list_node_init sets them, as a zeroed node has
  * them, and as a remove or a pop leaves them. A node is set up by
- * ld_list_node_init, or zeroed, before its first push, and a push takes
- * only a node that is not linked. Once a remove or a pop has taken it
- * out, it may be pushed again, into this list or another.
+ * ld_list_node_init, or zeroed, before its first push, and a push, or an
+ * insert before or after a node of the list, takes only a node that is
+ * not linked. Once a remove or a pop has taken it out, it may be pushed
+ * again, into this list or another. A splice moves every node of one list
+ * into another, which they are then linked in.
  *
  * Checks. The links live in the caller's memory, where a stray write can
  * reach them, so each call that writes through a link checks it first. A
  * push checks that the node is not linked, and that the node it links
  * next to links back to the list's head; a remove and a pop, that the
  * node's previous node and next node both link back to it; and a remove,
- * where it can tell, that the node is in the list it was given. When a
- * check fails, the call stops the program with lc_panic, which names the
- * call, before it writes anything.
+ * where it can tell, that the node is in the list it was given. An insert
+ * checks the node as a push does, and its position as a remove checks the
+ * node it removes; a splice checks that the first and last nodes of the
+ * list it moves link back to that list's head, and its position as an
+ * insert does. When a check fails, the call stops the program with
+ * lc_panic, which names the call, before it writes anything.
  *
  * Copies. A list must not be copied or moved once initialized: its head
  * links to itself, or to its first and last nodes, which link back to it,
@@ -59,15 +64,17 @@
  * write into them breaks, as far as a walk of the list can tell.
  *
  * Hostile input. The list allocates nothing, has no key and compares no
- * nodes: each function takes O(1) time, whatever the nodes hold, but
+ * nodes: each function takes O(1) time, whatever the nodes hold, a
+ * splice of any number of nodes among them, but
  * check, which takes O(count) and walks no further, whatever the links
  * say; a pass of ld_list_for_each or ld_list_for_each_safe takes O(count)
  * steps and its body's. Nothing in the list is a limit: it holds every
  * node the program links, in memory the program owns, so a program that
  * links a node for each thing input brings bounds their number itself.
  * Input reaches the links only through a mistake of the program, such as
- * a write past the end of a buffer beside a node: each push, remove and
- * pop checks the links it writes through (Checks, above), and stops the
+ * a write past the end of a buffer beside a node: each push, insert,
+ * splice, remove and pop checks the links it writes through (Checks,
+ * above), and stops the
  * program at one that does not point back, rather than write where it
  * leads. The two macros of a pass check nothing: they follow the links as
  * they are, and ld_list_check is the walk that checks them.
@@ -80,9 +87,9 @@
  *
  *   A NULL list or node        Undefined: each is declared nonnull.
  *   An empty list              pop_front, pop_back, front and back: NULL.
- *   A node pushed while it is  A trap.
- *   linked, in this list or
- *   another
+ *   A node pushed or inserted  A trap.
+ *   while it is linked, in
+ *   this list or another
  *   A node pushed before it    A trap, as for a node linked, unless both
  *   was ever initialized       its links happen to be NULL.
  *   A node removed that is     Nothing happens, when both its links are
@@ -97,11 +104,23 @@
  *                              list's own head. Else undefined: when both
  *                              lists have 3 nodes or more, the list cannot
  *                              tell without a walk.
- *   A link that does not       A trap, before a push, a remove or a pop
- *   point back (corruption)    writes through it.
+ *   A position of insert or    A trap, when it is not linked, when it is
+ *   splice not in the list     the list's own head, and, where the list
+ *                              can tell, when it is not in the list, as
+ *                              for a node removed from a list it is not
+ *                              in; and for splice, when it is the first
+ *                              or the last node of the list spliced. Else
+ *                              undefined.
+ *   A list spliced into        A trap.
+ *   itself
+ *   A link that does not       A trap, before a push, an insert, a
+ *   point back (corruption)    splice, a remove or a pop writes through
+ *                              it.
  *   A list copied or moved     A trap at a push on the copy, at a pop on
- *   once initialized           it when it has nodes (Copies, above), and
- *                              at a check of it. The rest is undefined.
+ *   once initialized           it when it has nodes (Copies, above), at a
+ *                              splice of it when it has nodes, or into it
+ *                              at its back, and at a check of it. The
+ *                              rest is undefined.
  *   A broken list, such as a   check: a trap, which names the invariant
  *   count that is not the      that broke. pop_front and pop_back: a
  *   number of nodes            trap, when the count says the list has
@@ -136,6 +155,9 @@
  *   remove                no    trap          yes             one
  *   pop_front             no    trap          yes             one
  *   pop_back              no    trap          yes             one
+ *   insert_before         no    trap          yes             one
+ *   insert_after          no    trap          yes             one
+ *   splice                no    trap          yes             one
  *   front                 no    none          yes             readers
  *   back                  no    none          yes             readers
  *   is_empty              no    none          yes             readers
@@ -216,6 +238,42 @@ void ld_list_push_back(ld_list *list, ld_list_node *node);
  * A NULL list or node is undefined. */
 [[gnu::nonnull(1, 2)]]
 void ld_list_remove(ld_list *list, ld_list_node *node);
+
+/* Link node into list just before pos, a node of list, or just after it:
+ * the push of a node at a place in the list, in O(1). node must not be
+ * linked: a trap when either of its links is not NULL, as for a push.
+ * Before anything is written, a trap too when pos is not linked, when it
+ * is the list's own head, which is no node of it, when its previous or its
+ * next node does not link back to it, and when the list can tell in O(1)
+ * that pos is not in it, as ld_list_remove can of its node. To insert at
+ * either end, push. A NULL list, pos or node is undefined. */
+[[gnu::nonnull(1, 2, 3)]]
+void ld_list_insert_before(ld_list *list, ld_list_node *pos, ld_list_node *node);
+
+[[gnu::nonnull(1, 2, 3)]]
+void ld_list_insert_after(ld_list *list, ld_list_node *pos, ld_list_node *node);
+
+/*
+ * Move every node of other into list, in their order, just before pos, a
+ * node of list, or at list's back when pos is NULL; other is then empty,
+ * as ld_list_init makes it, and may be used again. It writes four links,
+ * whatever the nodes, so it takes O(1) time. ld_list_splice(list,
+ * ld_list_front(list), other) puts them at the front, even of an empty
+ * list, whose front is NULL.
+ *
+ * Before anything is written it traps: when other is list; when other's
+ * count says it has nodes and its head links to itself; when other's first
+ * node or its last does not link back to its head, as on a copy; at the
+ * back, when list's last node does not link back to its head; and when
+ * pos is not a node list may hold, as for ld_list_insert_before, or is
+ * other's first or last node. A pos in the middle of other, when both
+ * have 3 nodes or more, it cannot tell: undefined. An empty other moves
+ * nothing, and its position is checked all the same. A NULL list or other
+ * is undefined; pos may be NULL, which it checks, so it is not declared
+ * nonnull.
+ */
+[[gnu::nonnull(1, 3)]]
+void ld_list_splice(ld_list *list, ld_list_node *pos, ld_list *other);
 
 /* Pop from front, and leave the node not linked. Returns NULL if empty.
  * Before anything is written, a trap when the count says the list has

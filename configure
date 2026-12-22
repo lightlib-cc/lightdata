@@ -165,6 +165,15 @@ if [ $((LIGHTC_MAJOR * 10000 + LIGHTC_MINOR * 100 + LIGHTC_PATCH)) -lt 201 ]; th
     echo "$LIGHTC is lightc $LIGHTC_VERSION; lightdata needs 0.2.1 or newer"
     exit 1
 fi
+# And <lightc/allocator.h>, the allocator every container is made with,
+# which lightc 0.2.3 brings: a tree of lightc's on its way to 0.2.3 has it
+# before its version says so, so the header is looked for, not the
+# version. The submodule moves to 0.2.3's tag once it is out.
+if [ ! -f "$LIGHTC/include/lightc/allocator.h" ]; then
+    echo "$LIGHTC is lightc $LIGHTC_VERSION, without <lightc/allocator.h>; lightdata needs"
+    echo "lightc 0.2.3 or newer, or a lightc tree that has it: LIGHTC=/path/to/lightc ./configure"
+    exit 1
+fi
 
 # The ABI tag every object compiled with lightc's headers refers to
 # (<lightc/version.h>). liblightc.a defines it; a hosted program links no
@@ -390,6 +399,21 @@ build \$builddir/tsan/lib/$object: hosted_cc $LIGHTC/$1
         HOSTED_OBJECTS="$HOSTED_OBJECTS \$builddir/fuzz/lib/$object"
         TSAN_OBJECTS="$TSAN_OBJECTS \$builddir/tsan/lib/$object"
     }
+    # A source of lightdata's for the lane alone: tests/fuzz/$1.c, which
+    # stands in for a part of lightc that the lane does not build, compiled
+    # as lightdata's sources are, for both.
+    hosted_shim() {
+        if [ ! -f "tests/fuzz/$1.c" ]; then
+            echo "configure: hosted_shim $1: there is no tests/fuzz/$1.c"
+            exit 1
+        fi
+        HOSTED_EDGES="${HOSTED_EDGES}build \$builddir/fuzz/lib/$1.o: hosted_cc tests/fuzz/$1.c
+build \$builddir/tsan/lib/$1.o: hosted_cc tests/fuzz/$1.c
+  cflags = \$tsan_cflags
+"
+        HOSTED_OBJECTS="$HOSTED_OBJECTS \$builddir/fuzz/lib/$1.o"
+        TSAN_OBJECTS="$TSAN_OBJECTS \$builddir/tsan/lib/$1.o"
+    }
     # A target: tests/fuzz/$1.c, linked with the link flags after it.
     hosted_target() {
         name=$1
@@ -433,7 +457,13 @@ build \$builddir/tsan/$1: tsan_link \$builddir/tsan/obj/$1.o \$builddir/tsan/lib
     }
 
     # The sources the lane compiles, one line each: lightdata's, then the
-    # ones of lightc's they call. The hash map calls lc_string_length,
+    # ones of lightc's they call. Each container allocates through lightc's
+    # allocator, src/allocator.c, whose pages and arenas are in its
+    # src/memory.c, and whose heap is the shim's; tests/fuzz/heap_shim.c,
+    # lightdata's, gives the two functions of lightc's heap.o that the shim
+    # does not, lc_allocator_heap and lc_heap_check_block, the second
+    # checking each block's size with the sanitizer's allocator. The hash
+    # map calls lc_string_length,
     # lc_string_equal and, in its checker, lc_string_find_byte, allocates,
     # hashes with SipHash, wipes its key, and takes a key from
     # lc_random_bytes, of lightc's src/random.c, whose getrandom goes
@@ -449,10 +479,14 @@ build \$builddir/tsan/$1: tsan_link \$builddir/tsan/obj/$1.o \$builddir/tsan/lib
     # defines lightdata's ABI tag, which each object compiled with its
     # headers refers to.
     hosted_source containers
+    hosted_source plain
     hosted_source siphash
     hosted_source sort
     hosted_source wipe
     hosted_source version
+    hosted_shim heap_shim
+    hosted_lightc_source src/allocator.c
+    hosted_lightc_source src/memory.c
     hosted_lightc_source src/random.c
     hosted_lightc_source src/string.c
     hosted_lightc_source tests/fuzz/shim.c
@@ -462,14 +496,15 @@ build \$builddir/tsan/$1: tsan_link \$builddir/tsan/obj/$1.o \$builddir/tsan/lib
     # model_hashmap again, over its corpus, with the map's hash wrapped by
     # one that piles keys up or lays them out along a run, so the map
     # passes its probe bound or its shift bound and rekeys; and
-    # ld_hashmap_destroy wrapped, to count the rekeys. model_array and
-    # model_ringbuf have lightc's heap wrapped, by tests/fuzz/heap.h, so
-    # that it counts each call and refuses the ones the model says;
+    # ld_hashmap_destroy wrapped, to count the rekeys. model_array,
+    # model_ringbuf and both hashmap targets have lightc's heap wrapped, by
+    # tests/fuzz/heap.h, so that it counts each call and refuses the ones
+    # the model says;
     # model_sort's bound takes log2, of libm.
     heap_wrap="-Wl,--wrap=lc_heap_allocate -Wl,--wrap=lc_heap_allocate_zeroed"
     heap_wrap="$heap_wrap -Wl,--wrap=lc_heap_reallocate -Wl,--wrap=lc_heap_free"
-    hosted_target model_hashmap
-    hosted_target weak_hashmap -Wl,--wrap=ld_siphash13 -Wl,--wrap=ld_hashmap_destroy
+    hosted_target model_hashmap $heap_wrap
+    hosted_target weak_hashmap -Wl,--wrap=ld_siphash13 -Wl,--wrap=ld_hashmap_destroy -Wl,--wrap=ld_hashmap_shrink $heap_wrap
     hosted_target model_array $heap_wrap
     hosted_target model_list
     hosted_target model_ringbuf $heap_wrap
@@ -634,6 +669,9 @@ if printf '#ifdef LD_PARANOID\nparanoid\n#endif\n' | $CC $CFLAGS -E -P -x c - 2>
     PARANOID=", with LD_PARANOID"
 fi
 LIGHTC_LIB="$LIGHTC/build/liblightc.a"
+# The link flags of the test allocator, tests/test_allocator.h: lightc's
+# heap wrapped, the five functions lightc's allocator calls it by.
+TEST_ALLOCATOR_WRAP="-Wl,--wrap=lc_heap_allocate -Wl,--wrap=lc_heap_allocate_zeroed -Wl,--wrap=lc_heap_reallocate -Wl,--wrap=lc_heap_free -Wl,--wrap=lc_heap_check_block"
 # What each program's link waits for: the two libraries and the linker
 # script. ninja takes a variable in a list of paths as one path, so they
 # are written out here.
@@ -814,12 +852,16 @@ rule run_benchmarks
 
 # --- The library ---
 
+# plain.o holds the make functions that use lightc's heap, ld_array_create
+# and the rest, apart from containers.o, so that a program that makes its
+# containers with another allocator links no heap.o (src/plain.c).
 build \$builddir/lib/containers.o: cc src/containers.c
+build \$builddir/lib/plain.o: cc src/plain.c
 build \$builddir/lib/sort.o: cc src/sort.c
 build \$builddir/lib/siphash.o: cc src/siphash.c
 build \$builddir/lib/wipe.o: cc src/wipe.c
 build \$builddir/lib/version.o: cc src/version.c
-build \$builddir/liblightdata.a: ar \$builddir/lib/containers.o \$builddir/lib/sort.o \$builddir/lib/siphash.o \$builddir/lib/wipe.o \$builddir/lib/version.o
+build \$builddir/liblightdata.a: ar \$builddir/lib/containers.o \$builddir/lib/plain.o \$builddir/lib/sort.o \$builddir/lib/siphash.o \$builddir/lib/wipe.o \$builddir/lib/version.o
 ${LIGHTC_EDGES}
 # --- The check of <lightdata/version.h> ---
 
@@ -866,6 +908,41 @@ build \$builddir/test_version.o: cc tests/test_version.c
   cflags = \$cflags \$test_cflags
 build \$builddir/test_version: link \$builddir/test_version.o | ${LINK_DEPS}
 
+# --- The containers over each of lightc's allocators ---
+
+# test_allocator makes every container over each kind of lightc's
+# allocator, and has each survive the failure of each of its allocations
+# in turn, through the test allocator of tests/test_allocator.h: lightc's
+# heap wrapped, in this link alone, so that it records each block, checks
+# the size each free and reallocate gives, and refuses the nth
+# allocation. test_pages_only makes every container over pages alone,
+# and links no heap.o, which it checks with weak references of its own;
+# tests/heap_free.sh checks its symbols too. test_containers_pages and
+# test_check_pages are test_containers and test_check again, with
+# lc_allocator_heap wrapped by tests/over_pages.c, so that every container
+# they make with a plain make function is over pages.
+build \$builddir/test_allocator.o: cc tests/test_allocator.c
+  cflags = \$cflags \$test_cflags
+build \$builddir/test_allocator: link \$builddir/test_allocator.o | ${LINK_DEPS}
+  ldflags = \$ldflags ${TEST_ALLOCATOR_WRAP}
+build \$builddir/test_pages_only.o: cc tests/test_pages_only.c
+  cflags = \$cflags \$test_cflags
+build \$builddir/test_pages_only: link \$builddir/test_pages_only.o | ${LINK_DEPS}
+build \$builddir/over_pages.o: cc tests/over_pages.c
+build \$builddir/test_containers_pages: link \$builddir/test_containers.o \$builddir/over_pages.o | ${LINK_DEPS}
+  ldflags = \$ldflags -Wl,--wrap=lc_allocator_heap
+build \$builddir/test_check_pages: link \$builddir/test_check.o \$builddir/over_pages.o | ${LINK_DEPS}
+  ldflags = \$ldflags -Wl,--wrap=lc_allocator_heap
+
+# tests/heap_free.sh checks with nm that test_pages_only defines nothing of
+# lightc's heap.o, and that test_allocator, which makes containers with
+# the heap, does; ninja test runs it before the suites.
+rule heap_free_check
+  command = sh tests/heap_free.sh \$out \$builddir/test_pages_only \$builddir/test_allocator
+  description = CHECK test_pages_only links no heap.o
+
+build \$builddir/heap_free.ok: heap_free_check tests/heap_free.sh | \$builddir/test_pages_only \$builddir/test_allocator
+
 # --- The regress programs of tests/regress/manifest ---
 
 ${REGRESS_BUILDS}
@@ -880,12 +957,12 @@ build \$builddir/bench_containers: link \$builddir/bench_containers.o | ${LINK_D
 
 # --- What ninja and ninja test do ---
 
-build test: run_tests \$builddir/test_containers \$builddir/test_check \$builddir/test_probe_bound \$builddir/test_sort \$builddir/test_hash \$builddir/test_version${REGRESS_GATING} \$builddir/containers.example | ${LIGHTC}/tests/run.sh \$builddir/version.ok
+build test: run_tests \$builddir/test_containers \$builddir/test_check \$builddir/test_probe_bound \$builddir/test_sort \$builddir/test_hash \$builddir/test_version \$builddir/test_allocator \$builddir/test_pages_only \$builddir/test_containers_pages \$builddir/test_check_pages${REGRESS_GATING} \$builddir/containers.example | ${LIGHTC}/tests/run.sh \$builddir/version.ok \$builddir/heap_free.ok
 ${REGRESS_EDGE}
 ${PENDING_EDGE}
 build bench: run_benchmarks \$builddir/bench_containers
 
-build all: phony \$builddir/liblightdata.a \$builddir/test_containers \$builddir/test_check \$builddir/test_probe_bound \$builddir/test_sort \$builddir/test_hash \$builddir/test_version${REGRESS_GATING}${REGRESS_PENDING} \$builddir/containers.example \$builddir/bench_containers
+build all: phony \$builddir/liblightdata.a \$builddir/test_containers \$builddir/test_check \$builddir/test_probe_bound \$builddir/test_sort \$builddir/test_hash \$builddir/test_version \$builddir/test_allocator \$builddir/test_pages_only \$builddir/test_containers_pages \$builddir/test_check_pages${REGRESS_GATING}${REGRESS_PENDING} \$builddir/containers.example \$builddir/bench_containers
 default all
 EOF
 

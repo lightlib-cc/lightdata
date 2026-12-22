@@ -37,14 +37,35 @@
  *              refuse; 72 and 129, more than the 64 bytes insert swaps
  *              through at a time.
  *   HEAP_FAIL  the heap refuses its next allocation.
+ *   APPEND     ld_array_append of n elements: new ones, in a block of
+ *              malloc's of their exact size; a run of the array's own from
+ *              any index in the buffer, which may run on past the count
+ *              into the spare capacity, or past the buffer's end; the
+ *              bytes from any offset of its buffer; or a pointer so near
+ *              the end of the address space that the range wraps. n is 0, a few, a few
+ *              hundred, past the heap's budget, the most whose size in
+ *              bytes fits in a size_t, or past it, so that the size wraps.
+ *              The new elements must hold what the range held when append
+ *              was called.
+ *   INSERT_RANGE  ld_array_insert_range, at such an index, of such a range.
+ *   REMOVE_RANGE  ld_array_remove_range at such an index, of 0 to a few
+ *              hundred elements, or of a count near SIZE_MAX.
+ *   SWAP_REMOVE   ld_array_swap_remove at such an index: the last element
+ *              moves into the gap.
+ *   SHRINK     ld_array_shrink: the capacity becomes the count, and the
+ *              buffer is freed when there are no elements.
  *
  * Each error a call may give, against the model's: LC_ERR_INVAL for an
- * index out of range (insert past the count, remove at it or past it) and
- * for elements of size 0 (push, insert and reserve, before any index or
- * growth); LC_ERR_NOMEM when the buffer cannot grow, as its size in bytes
- * does not fit in a size_t, as doubling cannot reach what is asked, or as
- * the heap refuses it: tests/fuzz/heap.h's, which refuses any block above
- * HEAP_BUDGET bytes and the one after HEAP_FAIL. After an error the array
+ * index out of range (insert past the count, remove and swap_remove at it
+ * or past it, insert_range past it, remove_range of a range that runs
+ * past it), for elements of size 0 (push, insert, reserve, append and
+ * insert_range, before any index or growth), and for a range whose size
+ * in bytes wraps, or that lies partly in the buffer and partly out of it
+ * (append and insert_range); LC_ERR_NOMEM when the buffer cannot grow, as
+ * its size in bytes does not fit in a size_t, as doubling cannot reach
+ * what is asked, or as the heap refuses it: tests/fuzz/heap.h's, which
+ * refuses any block above HEAP_BUDGET bytes and the one after HEAP_FAIL;
+ * and when a shrink's reallocation is refused. After an error the array
  * must be as it was: its buffer, capacity, count and elements.
  *
  * After each operation the array must keep its invariants: ld_array_check,
@@ -56,11 +77,19 @@
  * 0, at the last element, at the count and at SIZE_MAX.
  *
  * The heap's calls, against each function's Promises: create, pop, get,
- * insert and remove out of range, clear and the observers make none;
- * push, insert and reserve make none unless they grow, and then one
- * lc_heap_reallocate of the buffer to the size the new capacity needs,
- * or none when that size does not fit in a size_t; destroy makes one
- * lc_heap_free, of the buffer when there is one. At the end of the input
+ * insert and remove out of range, clear, remove_range, swap_remove and
+ * the observers make none, nor does a call that gives LC_ERR_INVAL;
+ * shrink makes none when the count is the capacity, one lc_heap_free of
+ * the buffer when there are no elements, and else one lc_heap_reallocate
+ * of the buffer to the count's size; push, insert, reserve, append and
+ * insert_range make none unless they grow, and then one
+ * lc_heap_reallocate of the buffer to the size the new capacity needs, or
+ * one lc_heap_allocate of that size when there is no buffer yet, as the
+ * array grows through lightc's allocator (<lightc/allocator.h>), which
+ * allocates for a reallocation of no block; or none when that size does
+ * not fit in a size_t. destroy makes one lc_heap_free, of the buffer when
+ * there is one. The lane's tests/fuzz/heap_shim.c checks that each free
+ * and reallocate gives the block's own size. At the end of the input
  * ld_array_destroy must have freed every block, which LeakSanitizer
  * checks, and each element read from or popped into a block of malloc's
  * of the exact size is where ASan stops a read or a write past it.
@@ -115,6 +144,7 @@ static const size_t sizes[] = { 0, 1, 2, 3, 4, 5, 7, 8, 12, 16, 24, 33, 64, 72, 
 enum kind {
     ARR_PUSH, ARR_POP, ARR_GET, ARR_INSERT, ARR_REMOVE, ARR_RESERVE, ARR_CLEAR, ARR_FILL,
     ARR_DESTROY, ARR_CREATE, ARR_HEAP_FAIL,
+    ARR_APPEND, ARR_INSERT_RANGE, ARR_REMOVE_RANGE, ARR_SWAP_REMOVE, ARR_SHRINK,
     ARR_KINDS
 };
 
@@ -183,18 +213,21 @@ static bool expect_growth(const char *what, const growth *g, bool armed, const v
             fuzz_fail(TARGET, "%s, which needs no growth, made %zu heap calls", what, heap_calls());
         return true;
     }
-    if (heap.allocates != 0 || heap.frees != 0)
-        fuzz_fail(TARGET, "%s called the heap other than to reallocate its buffer: %zu allocations, %zu frees",
-                  what, heap.allocates, heap.frees);
+    /* The first buffer is allocated, and a buffer there is reallocated. */
+    size_t grown = old == NULL ? heap.allocates : heap.reallocates;
+    size_t other = old == NULL ? heap.reallocates : heap.allocates;
+    if (other != 0 || heap.frees != 0)
+        fuzz_fail(TARGET, "%s called the heap other than to %s its buffer: %zu allocations, %zu reallocations, %zu frees",
+                  what, old == NULL ? "allocate" : "reallocate", heap.allocates, heap.reallocates, heap.frees);
     if (!g->possible) {
-        if (heap.reallocates > 1)
-            fuzz_fail(TARGET, "%s, whose buffer cannot be had, made %zu reallocations", what, heap.reallocates);
+        if (grown > 1)
+            fuzz_fail(TARGET, "%s, whose buffer cannot be had, made %zu calls to grow it", what, grown);
         return false;
     }
-    if (heap.reallocates != 1 || heap.last_block != old || heap.last_size != g->bytes)
-        fuzz_fail(TARGET, "%s's growth to %zu elements of %zu bytes made %zu reallocations, the last of %p to %zu bytes, "
-                  "not one of %p to %zu", what, g->capacity, model_size, heap.reallocates, heap.last_block,
-                  heap.last_size, old, g->bytes);
+    if (grown != 1 || heap.last_size != g->bytes || (old != NULL && heap.last_block != old))
+        fuzz_fail(TARGET, "%s's growth to %zu elements of %zu bytes made %zu calls to grow the buffer at %p, the last "
+                  "of %p to %zu bytes, not one of it to %zu", what, g->capacity, model_size, grown, old,
+                  heap.last_block, heap.last_size, g->bytes);
     return !armed && g->bytes <= HEAP_BUDGET;
 }
 
@@ -297,6 +330,245 @@ static size_t take_capacity(fuzz_input *in) {
     case 4:  return SIZE_MAX / 2 - 2 + v % 5;
     default: return SIZE_MAX - v % 4;
     }
+}
+
+/* A count for append, insert_range and remove_range: 0, a few, a few
+ * hundred, past the heap's budget, the most whose size in bytes fits in a
+ * size_t, past it, or near SIZE_MAX. */
+static size_t take_count(fuzz_input *in) {
+    uint8_t mode = fuzz_take_u8(in);
+    uint16_t v = fuzz_take_u16(in);
+    size_t size = model_size != 0 ? model_size : 1;
+    switch (mode % 8) {
+    case 0:  return 0;
+    case 1:
+    case 2:
+    case 3:  return 1 + v % 16;
+    case 4:  return v % 400;
+    case 5:  return HEAP_BUDGET / size - 1 + v % 4;
+    case 6:  return size > 1 && (v & 1) ? SIZE_MAX / size + 1 : SIZE_MAX / size;   /* one past the most, or it */
+    default: return SIZE_MAX - v % 4;
+    }
+}
+
+/* A range of n elements for append and insert_range, and how the call
+ * must take it. */
+typedef enum {
+    RANGE_APART,    /* none of it in the buffer */
+    RANGE_INSIDE,   /* all of it in the buffer */
+    RANGE_ACROSS,   /* from in the buffer to past its end */
+    RANGE_WRAPS,    /* its end past the end of the address space */
+} range_kind;
+
+typedef struct {
+    const void *ptr;
+    size_t      n;
+    size_t      bytes;      /* n * model_size, when it fits */
+    bool        fits;       /* whether n * model_size fits in a size_t */
+    range_kind  kind;
+    uint8_t    *held;       /* a copy of its bytes when readable, of malloc's, or NULL */
+    uint8_t    *block;      /* the block of malloc's it is in, or NULL */
+    char        where[96];
+} range;
+
+/* Up to this many bytes, a range is read and kept; past it, no call can
+ * succeed, as no growth past HEAP_BUDGET can, and none reads it. */
+#define RANGE_READABLE ((size_t)2 * HEAP_BUDGET)
+
+static uint8_t never_read[1];
+
+static void take_range(fuzz_input *in, const ld_array *arr, range *r) {
+    uint8_t spec = fuzz_take_u8(in);
+    uint32_t v = fuzz_take_u32(in);
+    *r = (range){ .n = take_count(in) };
+    size_t size = model_size, span = model_capacity * model_size;
+    r->fits = !__builtin_mul_overflow(r->n, size, &r->bytes);
+    bool small = r->fits && r->bytes <= RANGE_READABLE;
+    if (spec % 5 == 4) {
+        r->ptr = (const void *)(UINTPTR_MAX - v % 64);
+        r->kind = r->fits && r->bytes <= v % 64 ? RANGE_APART : RANGE_WRAPS;
+        snprintf(r->where, sizeof r->where, "%zu elements at %p", r->n, r->ptr);
+        if (r->kind == RANGE_APART) r->ptr = never_read, r->n = 0, r->bytes = 0;   /* not past the end: none */
+        return;
+    }
+    if (spec % 5 >= 2 && span > 0 && small) {
+        /* The array's own from an index up to the count, which lies in
+         * the buffer while the count is below the capacity; or from any
+         * byte of the buffer. Never from its end: that range is no
+         * memory of the array's, and none of the caller's either. */
+        size_t most = model_count < model_capacity ? model_count + 1 : model_capacity;
+        size_t off = spec % 5 == 2 ? (size_t)(v % most) * size : v % span;
+        r->ptr = (const uint8_t *)ld_array_data(arr) + off;
+        if (r->bytes > span - off) {
+            r->kind = r->bytes == 0 ? RANGE_APART : RANGE_ACROSS;
+            snprintf(r->where, sizeof r->where, "%zu elements from offset %zu, past the buffer's end", r->n, off);
+            return;
+        }
+        r->kind = r->bytes == 0 ? RANGE_APART : RANGE_INSIDE;
+        snprintf(r->where, sizeof r->where, "%zu elements from offset %zu of the buffer", r->n, off);
+    } else if (small) {
+        r->block = malloc(r->bytes != 0 ? r->bytes : 1);
+        if (r->block == NULL) abort();
+        for (size_t i = 0; size > 0 && i < r->n; i++) new_element(r->block + i * size, size);
+        r->ptr = r->block;
+        r->kind = RANGE_APART;
+        snprintf(r->where, sizeof r->where, "%zu new elements", r->n);
+    } else {
+        uintptr_t end;
+        r->ptr = never_read;
+        r->kind = r->fits && __builtin_add_overflow((uintptr_t)never_read, r->bytes, &end) ? RANGE_WRAPS : RANGE_APART;
+        snprintf(r->where, sizeof r->where, "%zu elements, %s", r->n,
+                 r->fits ? "more than a buffer can hold" : "whose size in bytes wraps");
+        return;
+    }
+    r->held = malloc(r->bytes != 0 ? r->bytes : 1);
+    if (r->held == NULL) abort();
+    memcpy(r->held, r->ptr, r->bytes);
+}
+
+static void range_free(range *r) {
+    free(r->held);
+    free(r->block);
+}
+
+/* What append or insert_range must give: LC_ERR_INVAL, LC_ERR_NOMEM or 0,
+ * and with 0 whether the call adds the range, at index; heap_count_from
+ * is called by it, and the call made after it. */
+static void add_range(ld_array *arr, const char *what, bool at_end, size_t index, range *r) {
+    bool valid_index = at_end || index <= model_count;
+    growth g = { 0 };
+    size_t total = 0;
+    bool wraps = !r->fits || r->kind == RANGE_WRAPS || r->kind == RANGE_ACROSS;
+    bool too_many = __builtin_add_overflow(model_count, r->n, &total);
+    if (model_size != 0 && valid_index && r->n != 0 && !wraps && !too_many) g = growth_to(total);
+    bool armed = heap.fail_armed;
+    heap_count_from();
+    lc_result got = at_end ? ld_array_append(arr, r->ptr, r->n) : ld_array_insert_range(arr, index, r->ptr, r->n);
+    if (model_size == 0 || !valid_index || (r->n != 0 && wraps)) {
+        if (got.error != LC_ERR_INVAL || heap_calls() != 0)
+            fuzz_fail(TARGET, "%s at %zu of %zu elements of size %zu, of %s, gave %d, with %zu heap calls, not "
+                      "LC_ERR_INVAL", what, index, model_count, model_size, r->where, (int)got.error, heap_calls());
+        return;
+    }
+    if (r->n == 0) {
+        if (lc_is_err(got) || heap_calls() != 0)
+            fuzz_fail(TARGET, "%s of no elements gave %d, with %zu heap calls", what, (int)got.error, heap_calls());
+        return;
+    }
+    if (too_many) {
+        if (got.error != LC_ERR_NOMEM || heap_calls() != 0)
+            fuzz_fail(TARGET, "%s of %s to %zu elements gave %d, with %zu heap calls, not LC_ERR_NOMEM", what,
+                      r->where, model_count, (int)got.error, heap_calls());
+        return;
+    }
+    if (!expect_growth(what, &g, armed, model_data)) {
+        if (got.error != LC_ERR_NOMEM)
+            fuzz_fail(TARGET, "%s, whose buffer cannot grow to %zu elements, gave %d, not LC_ERR_NOMEM", what, total,
+                      (int)got.error);
+        return;
+    }
+    if (lc_is_err(got))
+        fuzz_fail(TARGET, "%s at %zu of %zu elements, of %s, failed with %d", what, index, model_count, r->where,
+                  (int)got.error);
+    if (g.grows) {
+        model_capacity = g.capacity;
+        model_data = ld_array_data(arr);
+    }
+    size_t size = model_size;
+    if (at_end) index = model_count;
+    memmove(model + (index + r->n) * size, model + index * size, (model_count - index) * size);
+    memcpy(model + index * size, r->held, r->bytes);
+    model_count = total;
+}
+
+static void append(fuzz_input *in, ld_array *arr) {
+    range r;
+    take_range(in, arr, &r);
+    add_range(arr, "ld_array_append", true, 0, &r);
+    range_free(&r);
+}
+
+static void insert_range(fuzz_input *in, ld_array *arr) {
+    size_t i = take_index(in);
+    range r;
+    take_range(in, arr, &r);
+    add_range(arr, "ld_array_insert_range", false, i, &r);
+    range_free(&r);
+}
+
+static void remove_range(fuzz_input *in, ld_array *arr) {
+    size_t i = take_index(in);
+    size_t n = take_count(in);
+    heap_count_from();
+    lc_result r = ld_array_remove_range(arr, i, n);
+    if (heap_calls() != 0) fuzz_fail(TARGET, "ld_array_remove_range made %zu heap calls", heap_calls());
+    if (i > model_count || n > model_count - i) {
+        if (r.error != LC_ERR_INVAL)
+            fuzz_fail(TARGET, "ld_array_remove_range of %zu at %zu of %zu elements gave %d, not LC_ERR_INVAL", n, i,
+                      model_count, (int)r.error);
+        return;
+    }
+    if (lc_is_err(r))
+        fuzz_fail(TARGET, "ld_array_remove_range of %zu at %zu of %zu elements failed with %d", n, i, model_count,
+                  (int)r.error);
+    size_t size = model_size;
+    memmove(model + i * size, model + (i + n) * size, (model_count - i - n) * size);
+    model_count -= n;
+}
+
+static void swap_remove(fuzz_input *in, ld_array *arr) {
+    size_t i = take_index(in);
+    heap_count_from();
+    lc_result r = ld_array_swap_remove(arr, i);
+    if (heap_calls() != 0) fuzz_fail(TARGET, "ld_array_swap_remove made %zu heap calls", heap_calls());
+    if (i >= model_count) {
+        if (r.error != LC_ERR_INVAL)
+            fuzz_fail(TARGET, "ld_array_swap_remove at %zu of %zu elements gave %d, not LC_ERR_INVAL", i, model_count,
+                      (int)r.error);
+        return;
+    }
+    if (lc_is_err(r))
+        fuzz_fail(TARGET, "ld_array_swap_remove at %zu of %zu elements failed with %d", i, model_count, (int)r.error);
+    model_count--;
+    memmove(model + i * model_size, model + model_count * model_size, model_size);
+}
+
+static void shrink(ld_array *arr) {
+    void *old = model_data;
+    bool armed = heap.fail_armed;
+    heap_count_from();
+    lc_result r = ld_array_shrink(arr);
+    if (model_count == model_capacity) {
+        if (lc_is_err(r) || heap_calls() != 0)
+            fuzz_fail(TARGET, "ld_array_shrink of a full array, %zu of %zu, gave %d, with %zu heap calls",
+                      model_count, model_capacity, (int)r.error, heap_calls());
+        return;
+    }
+    if (model_count == 0) {
+        if (lc_is_err(r) || heap.allocates != 0 || heap.reallocates != 0 || heap.frees != 1 || heap.last_block != old)
+            fuzz_fail(TARGET, "ld_array_shrink of an empty array, its buffer at %p, gave %d with %zu allocations, "
+                      "%zu reallocations and %zu frees, the last of %p, not one free of its buffer", old,
+                      (int)r.error, heap.allocates, heap.reallocates, heap.frees, heap.last_block);
+        model_capacity = 0;
+        model_data = NULL;
+        return;
+    }
+    size_t bytes = model_count * model_size;
+    if (heap.allocates != 0 || heap.frees != 0 || heap.reallocates != 1 || heap.last_block != old ||
+        heap.last_size != bytes)
+        fuzz_fail(TARGET, "ld_array_shrink to %zu elements of %zu bytes made %zu allocations, %zu reallocations, the "
+                  "last of %p to %zu bytes, and %zu frees, not one reallocation of its buffer at %p to %zu bytes",
+                  model_count, model_size, heap.allocates, heap.reallocates, heap.last_block, heap.last_size,
+                  heap.frees, old, bytes);
+    if (armed) {
+        if (r.error != LC_ERR_NOMEM)
+            fuzz_fail(TARGET, "ld_array_shrink, whose reallocation the heap refused, gave %d, not LC_ERR_NOMEM",
+                      (int)r.error);
+        return;
+    }
+    if (lc_is_err(r)) fuzz_fail(TARGET, "ld_array_shrink to %zu elements failed with %d", model_count, (int)r.error);
+    model_capacity = model_count;
+    model_data = ld_array_data(arr);
 }
 
 /* --- Operations --- */
@@ -523,6 +795,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     int fills = 0;
     static const char *const names[ARR_KINDS] = {
         "PUSH", "POP", "GET", "INSERT", "REMOVE", "RESERVE", "CLEAR", "FILL", "DESTROY", "CREATE", "HEAP_FAIL",
+        "APPEND", "INSERT_RANGE", "REMOVE_RANGE", "SWAP_REMOVE", "SHRINK",
     };
 
     for (size_t op = 0; op < MAX_OPS && !fuzz_is_done(&in); op++) {
@@ -571,6 +844,21 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             break;
         case ARR_HEAP_FAIL:
             heap_fail_next();
+            break;
+        case ARR_APPEND:
+            append(&in, &arr);
+            break;
+        case ARR_INSERT_RANGE:
+            insert_range(&in, &arr);
+            break;
+        case ARR_REMOVE_RANGE:
+            remove_range(&in, &arr);
+            break;
+        case ARR_SWAP_REMOVE:
+            swap_remove(&in, &arr);
+            break;
+        case ARR_SHRINK:
+            shrink(&arr);
             break;
         case ARR_KINDS:
             break;

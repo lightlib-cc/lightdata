@@ -989,7 +989,7 @@ static void test_hashmap_set_without_getrandom(void) {
  * bytes, and the map 80, as <lightdata/hashmap.h> says. */
 static void test_hashmap_growth_that_does_not_fit_fails(void) {
     TEST_ASSERT_EQ(sizeof(ld_hashmap_entry), (size_t)32);
-    TEST_ASSERT_EQ(sizeof(ld_hashmap), (size_t)80);
+    TEST_ASSERT_EQ(sizeof(ld_hashmap), (size_t)96);
     const size_t too_large[] = {
         ((size_t)1 << 59),          /* 2^60 slots fit, 2^60 * 32 bytes do not */
         ((size_t)1 << 63),          /* 2^64 slots do not */
@@ -3007,6 +3007,1159 @@ static void test_list_moved_by_popping_and_pushing(void) {
     TEST_ASSERT(list_holds(&old_place, NULL, 0));
 }
 
+/* ========================================================================
+ * The operations the five lacked: the array's ranges and shrink, the
+ * map's cursor and shrink, the list's inserts and splice, and the ring's
+ * spans and n elements at once
+ * ======================================================================== */
+
+/* ===== The array's ranges ===== */
+
+/* Whether arr holds the n uint32_t of want, in order. */
+static bool u32_array_is(const ld_array *arr, const uint32_t *want, size_t n) {
+    if (ld_array_count(arr) != n) return false;
+    for (size_t i = 0; i < n; i++)
+        if (*(const uint32_t *)ld_array_get(arr, i) != want[i]) return false;
+    return true;
+}
+
+/* append adds n elements with one growth at most, doubling from 8 as
+ * pushes would, and adds nothing for n of 0. */
+static void test_array_append_adds_n_at_once(void) {
+    ld_array arr = ld_array_create(sizeof(uint32_t));
+    uint32_t src[100];
+    for (uint32_t i = 0; i < 100; i++) src[i] = i * 3;
+    TEST_ASSERT_OK(ld_array_append(&arr, src, 0));
+    TEST_ASSERT_NULL(arr.data);
+    TEST_ASSERT_OK(ld_array_append(&arr, src, 5));
+    TEST_ASSERT_EQ(arr.capacity, (size_t)8);
+    TEST_ASSERT_OK(ld_array_append(&arr, src + 5, 95));
+    TEST_ASSERT_EQ(arr.capacity, (size_t)128);
+    TEST_ASSERT(u32_array_is(&arr, src, 100));
+    ld_array_check(&arr);
+    ld_array_destroy(&arr);
+}
+
+/* An array of `size`-byte elements, capacity elements filled with
+ * distinct bytes, then popped down to count: the bytes past the count are
+ * still those it held. */
+static bool make_spare_array(ld_array *arr, size_t size, size_t capacity, size_t count) {
+    *arr = ld_array_create(size);
+    uint8_t element[128];
+    for (size_t i = 0; i < capacity; i++) {
+        for (size_t b = 0; b < size; b++) element[b] = (uint8_t)(i * 31 + b * 7 + 1);
+        if (lc_ptr_is_err(ld_array_push(arr, element))) return false;
+    }
+    while (ld_array_count(arr) > count)
+        if (!ld_array_pop(arr, element)) return false;
+    return arr->capacity == capacity;
+}
+
+/* Every range of the array's own buffer, its spare capacity included,
+ * appended, and inserted at every index, into an array of every count up
+ * to its capacity, full or not, so that some grow and move the buffer:
+ * each call adds the bytes the range held when it began, where a copy of
+ * them would put them. Elements of 4 bytes, and of 67, more than the 64
+ * bytes an insert's rotation swaps at a time, in a buffer of 8, the first
+ * a growth gives. */
+static void ranges_of_its_own_buffer(size_t size, size_t capacity) {
+    uint8_t before[128 * 8], want[128 * 16];
+    for (size_t count = 0; count <= capacity; count++)
+    for (size_t index = 0; index <= count; index++)
+    for (size_t off = 0; off < capacity; off++)
+    for (size_t n = 1; off + n <= capacity; n++)
+    for (int insert = 0; insert < 2; insert++) {
+        if (!insert && index != count) continue;   /* append adds at the count */
+        ld_array arr;
+        TEST_REQUIRE(make_spare_array(&arr, size, capacity, count));
+        lc_bytes_copy(before, arr.data, capacity * size);
+        size_t w = 0;
+        lc_bytes_copy(want, before, index * size);
+        w += index * size;
+        lc_bytes_copy(want + w, before + off * size, n * size);
+        w += n * size;
+        lc_bytes_copy(want + w, before + index * size, (count - index) * size);
+        w += (count - index) * size;
+        const void *range = (const uint8_t *)ld_array_data(&arr) + off * size;
+        lc_result r = insert ? ld_array_insert_range(&arr, index, range, n) : ld_array_append(&arr, range, n);
+        TEST_ASSERT_OK(r);
+        TEST_ASSERT_EQ(ld_array_count(&arr), count + n);
+        TEST_ASSERT(lc_bytes_compare(arr.data, want, w) == 0);
+        ld_array_check(&arr);
+        ld_array_destroy(&arr);
+    }
+}
+
+static void test_array_ranges_of_its_own_buffer(void) {
+    ranges_of_its_own_buffer(sizeof(uint32_t), 8);
+    ranges_of_its_own_buffer(67, 8);
+}
+
+/* Appending the whole array to itself doubles it, full or not. */
+static void test_array_append_of_itself_doubles_it(void) {
+    for (uint32_t count = 1; count <= 20; count++) {
+        ld_array arr = ld_array_create(sizeof(uint32_t));
+        uint32_t want[40];
+        for (uint32_t i = 0; i < count; i++) {
+            TEST_REQUIRE_PTR_OK(ld_array_push(&arr, &i));
+            want[i] = want[count + i] = i;
+        }
+        TEST_ASSERT_OK(ld_array_append(&arr, ld_array_data(&arr), ld_array_count(&arr)));
+        TEST_ASSERT(u32_array_is(&arr, want, 2 * count));
+        ld_array_destroy(&arr);
+    }
+}
+
+/* An insert of a range from outside at the front, in the middle and at
+ * the end; a remove of ranges, and of 0 elements at the count. */
+static void test_array_insert_and_remove_ranges(void) {
+    ld_array arr = ld_array_create(sizeof(uint32_t));
+    uint32_t base[6] = { 0, 1, 2, 3, 4, 5 }, add[3] = { 70, 71, 72 };
+    TEST_REQUIRE_OK(ld_array_append(&arr, base, 6));
+    TEST_ASSERT_OK(ld_array_insert_range(&arr, 0, add, 2));
+    TEST_ASSERT_OK(ld_array_insert_range(&arr, 5, add, 3));
+    TEST_ASSERT_OK(ld_array_insert_range(&arr, ld_array_count(&arr), add + 2, 1));
+    TEST_ASSERT_OK(ld_array_insert_range(&arr, 3, add, 0));
+    const uint32_t inserted[12] = { 70, 71, 0, 1, 2, 70, 71, 72, 3, 4, 5, 72 };
+    TEST_ASSERT(u32_array_is(&arr, inserted, 12));
+
+    TEST_ASSERT_OK(ld_array_remove_range(&arr, 5, 3));
+    TEST_ASSERT_OK(ld_array_remove_range(&arr, 0, 2));
+    TEST_ASSERT_OK(ld_array_remove_range(&arr, 6, 1));
+    TEST_ASSERT_OK(ld_array_remove_range(&arr, 6, 0));
+    TEST_ASSERT(u32_array_is(&arr, base, 6));
+    size_t capacity = arr.capacity;
+    TEST_ASSERT_OK(ld_array_remove_range(&arr, 0, 6));
+    TEST_ASSERT_EQ(ld_array_count(&arr), (size_t)0);
+    TEST_ASSERT_EQ(arr.capacity, capacity);   /* the buffer stays */
+    ld_array_check(&arr);
+    ld_array_destroy(&arr);
+}
+
+/* swap_remove moves the last element into the gap, at every index. */
+static void test_array_swap_remove_moves_the_last_into_the_gap(void) {
+    for (uint32_t index = 0; index < 5; index++) {
+        ld_array arr = ld_array_create(sizeof(uint32_t));
+        uint32_t base[5] = { 10, 11, 12, 13, 14 }, want[4];
+        TEST_REQUIRE_OK(ld_array_append(&arr, base, 5));
+        for (uint32_t i = 0; i < 4; i++) want[i] = base[i];
+        if (index != 4) want[index] = 14;
+        TEST_ASSERT_OK(ld_array_swap_remove(&arr, index));
+        TEST_ASSERT(u32_array_is(&arr, want, 4));
+        ld_array_destroy(&arr);
+    }
+}
+
+/* Each refusal leaves the array as it was, and reads nothing of a range
+ * that does not fit. */
+static bool array_as_it_was(const ld_array *arr, const void *data, size_t count, size_t capacity) {
+    return arr->data == data && arr->count == count && arr->capacity == capacity &&
+           u32_array_is(arr, (const uint32_t[]){ 0, 1, 2 }, 3);
+}
+
+static void test_array_ranges_out_of_range_or_wrapping_are_refused(void) {
+    ld_array arr = ld_array_create(sizeof(uint32_t));
+    uint32_t three[3] = { 0, 1, 2 };
+    TEST_REQUIRE_OK(ld_array_append(&arr, three, 3));
+    const void *data = arr.data;
+    size_t capacity = arr.capacity;
+    uintptr_t base = (uintptr_t)arr.data;
+
+    /* An index past the count, a range past it, and n that wraps index + n. */
+    TEST_ASSERT_EQ(ld_array_insert_range(&arr, 4, three, 1).error, (int32_t)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(ld_array_insert_range(&arr, 4, three, 0).error, (int32_t)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(ld_array_remove_range(&arr, 4, 0).error, (int32_t)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(ld_array_remove_range(&arr, 1, 3).error, (int32_t)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(ld_array_remove_range(&arr, 1, SIZE_MAX).error, (int32_t)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(ld_array_remove_range(&arr, SIZE_MAX, 2).error, (int32_t)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(ld_array_swap_remove(&arr, 3).error, (int32_t)LC_ERR_INVAL);
+    TEST_ASSERT(array_as_it_was(&arr, data, 3, capacity));
+
+    /* A size that wraps: n * 4 past SIZE_MAX, and bytes past the end of
+     * the address space. Neither pointer is read. */
+    TEST_ASSERT_EQ(ld_array_append(&arr, three, SIZE_MAX / 4 + 1).error, (int32_t)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(ld_array_append(&arr, three, SIZE_MAX).error, (int32_t)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(ld_array_insert_range(&arr, 1, three, SIZE_MAX / 2).error, (int32_t)LC_ERR_INVAL);
+    const void *top = (const void *)(UINTPTR_MAX - 7);
+    TEST_ASSERT_EQ(ld_array_append(&arr, top, 4).error, (int32_t)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(ld_array_insert_range(&arr, 0, top, 4).error, (int32_t)LC_ERR_INVAL);
+    TEST_ASSERT(array_as_it_was(&arr, data, 3, capacity));
+
+    /* A range across the buffer's start, and across its end. */
+    const void *across_start = (const void *)(base - 4);
+    const void *across_end = (const void *)(base + (capacity - 1) * 4);
+    TEST_ASSERT_EQ(ld_array_append(&arr, across_start, 2).error, (int32_t)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(ld_array_insert_range(&arr, 1, across_start, 2).error, (int32_t)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(ld_array_append(&arr, across_end, 2).error, (int32_t)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(ld_array_insert_range(&arr, 3, across_end, 2).error, (int32_t)LC_ERR_INVAL);
+    TEST_ASSERT(array_as_it_was(&arr, data, 3, capacity));
+
+    /* The last element of the buffer alone is the array's own: no refusal. */
+    TEST_ASSERT_OK(ld_array_append(&arr, across_end, 1));
+    TEST_ASSERT_EQ(ld_array_count(&arr), (size_t)4);
+    ld_array_destroy(&arr);
+
+    /* An element size of 0. */
+    ld_array zero = ld_array_create(0);
+    TEST_ASSERT_EQ(ld_array_append(&zero, three, 1).error, (int32_t)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(ld_array_insert_range(&zero, 0, three, 1).error, (int32_t)LC_ERR_INVAL);
+    TEST_ASSERT_OK(ld_array_remove_range(&zero, 0, 0));
+    TEST_ASSERT_OK(ld_array_shrink(&zero));
+    TEST_ASSERT_NULL(zero.data);
+    ld_array_check(&zero);
+}
+
+/* shrink gives the buffer back down to the count: none for none, the
+ * count's size below the capacity, and nothing when they are equal. */
+static void test_array_shrink_gives_the_buffer_back(void) {
+    ld_array arr = ld_array_create(sizeof(uint32_t));
+    TEST_ASSERT_OK(ld_array_shrink(&arr));   /* no buffer */
+    TEST_ASSERT_NULL(arr.data);
+    uint32_t src[100];
+    for (uint32_t i = 0; i < 100; i++) src[i] = i;
+    TEST_REQUIRE_OK(ld_array_append(&arr, src, 100));
+    TEST_ASSERT_EQ(arr.capacity, (size_t)128);
+    TEST_ASSERT_OK(ld_array_remove_range(&arr, 10, 90));
+    TEST_ASSERT_OK(ld_array_shrink(&arr));
+    TEST_ASSERT_EQ(arr.capacity, (size_t)10);
+    TEST_ASSERT(u32_array_is(&arr, src, 10));
+    ld_array_check(&arr);
+
+    const void *data = arr.data;   /* full: nothing to give back */
+    TEST_ASSERT_OK(ld_array_shrink(&arr));
+    TEST_ASSERT(arr.data == data);
+    TEST_ASSERT_EQ(arr.capacity, (size_t)10);
+
+    TEST_REQUIRE_PTR_OK(ld_array_push(&arr, &src[10]));   /* grows again, doubling */
+    TEST_ASSERT_EQ(arr.capacity, (size_t)20);
+    TEST_ASSERT(u32_array_is(&arr, src, 11));
+
+    ld_array_clear(&arr);
+    TEST_ASSERT_OK(ld_array_shrink(&arr));   /* empty: no buffer */
+    TEST_ASSERT_NULL(arr.data);
+    TEST_ASSERT_EQ(arr.capacity, (size_t)0);
+    ld_array_check(&arr);
+    TEST_REQUIRE_PTR_OK(ld_array_push(&arr, &src[3]));
+    TEST_ASSERT_EQ(arr.capacity, (size_t)8);
+    ld_array_destroy(&arr);
+}
+
+/* ===== The map's cursor ===== */
+
+#define CURSOR_KEYS 300
+
+static const char *cursor_order[CURSOR_KEYS];
+static size_t cursor_seen;
+
+static bool collect_key(const char *key, void *value, void *user_data) {
+    (void)value, (void)user_data;
+    if (cursor_seen < CURSOR_KEYS) cursor_order[cursor_seen] = key;
+    cursor_seen++;
+    return true;
+}
+
+/* The number n of the key "p<n>", in 6 digits, whatever its size. */
+static uintptr_t p_key_number(const char *key) {
+    uintptr_t n = 0;
+    for (size_t i = 1; i < 7; i++) n = n * 10 + (uintptr_t)(key[i] - '0');
+    return n;
+}
+
+/* A loop of next gives the entries iterate gives, in its order, each with
+ * its value; its pass goes on from its first entry to the false that ends
+ * it, and next says false again after. */
+static void test_hashmap_next_gives_what_iterate_gives(void) {
+    ld_hashmap map;
+    TEST_REQUIRE(make_pass_map(&map, CURSOR_KEYS));
+    cursor_seen = 0;
+    ld_hashmap_iterate(&map, collect_key, NULL);
+    TEST_REQUIRE_EQ(cursor_seen, (size_t)CURSOR_KEYS);
+
+    ld_hashmap_cursor cursor = {};
+    const char *key;
+    void *value;
+    size_t n = 0;
+    while (ld_hashmap_next(&map, &cursor, &key, &value)) {
+        TEST_ASSERT_EQ(map.passes, (size_t)1);
+        if (n < CURSOR_KEYS) TEST_ASSERT(key == cursor_order[n]);
+        TEST_ASSERT(value == (void *)(p_key_number(key) + 1));
+        ld_hashmap_check(&map);
+        n++;
+    }
+    TEST_ASSERT_EQ(n, (size_t)CURSOR_KEYS);
+    TEST_ASSERT_NULL(key);
+    TEST_ASSERT_NULL(value);
+    TEST_ASSERT_EQ(map.passes, (size_t)0);
+    TEST_ASSERT_EQ(map.pass_slot, SIZE_MAX);
+    TEST_ASSERT(!ld_hashmap_next(&map, &cursor, &key, NULL));
+    TEST_ASSERT_NULL(key);
+    TEST_REQUIRE_OK(ld_hashmap_set(&map, "after", NULL));   /* no pass left going on */
+    ld_hashmap_destroy(&map);
+}
+
+/* Over an empty map, and one with no table, the first next says false
+ * and begins no pass. */
+static void test_hashmap_next_over_an_empty_map_begins_no_pass(void) {
+    ld_hashmap map = ld_hashmap_create_keyed(reference_key());
+    ld_hashmap_cursor cursor = {};
+    const char *key = "x";
+    TEST_ASSERT(!ld_hashmap_next(&map, &cursor, &key, NULL));
+    TEST_ASSERT_NULL(key);
+    TEST_ASSERT_EQ(map.passes, (size_t)0);
+    TEST_REQUIRE_OK(ld_hashmap_set(&map, "a", NULL));
+    TEST_ASSERT(ld_hashmap_remove(&map, "a", NULL));
+    ld_hashmap_cursor second = {};
+    TEST_ASSERT(!ld_hashmap_next(&map, &second, &key, NULL));
+    TEST_ASSERT_EQ(map.passes, (size_t)0);
+    ld_hashmap_stop(&map, &second);   /* over: nothing to do */
+    ld_hashmap_destroy(&map);
+}
+
+/* The loop may remove the key next gave last: the pass still gives every
+ * other key once, and none twice, removing every key, or every third. */
+static void test_hashmap_next_removing_the_key_given_gives_every_key_once(void) {
+    for (uintptr_t every = 1; every <= 3; every += 2) {
+        ld_hashmap map;
+        TEST_REQUIRE(make_pass_map(&map, CURSOR_KEYS));
+        uint8_t seen[CURSOR_KEYS] = {0};
+        ld_hashmap_cursor cursor = {};
+        const char *key;
+        void *value;
+        size_t removed = 0;
+        while (ld_hashmap_next(&map, &cursor, &key, &value)) {
+            uintptr_t n = p_key_number(key);
+            TEST_REQUIRE(n < CURSOR_KEYS);
+            seen[n]++;
+            if (n % every == 0) {
+                void *had = NULL;
+                TEST_ASSERT(ld_hashmap_remove(&map, key, &had));
+                TEST_ASSERT(had == value);
+                removed++;
+            }
+        }
+        for (uintptr_t n = 0; n < CURSOR_KEYS; n++) TEST_ASSERT_EQ(seen[n], 1);
+        TEST_ASSERT_EQ(ld_hashmap_count(&map), CURSOR_KEYS - removed);
+        TEST_ASSERT_EQ(map.passes, (size_t)0);
+        ld_hashmap_check(&map);
+        ld_hashmap_destroy(&map);
+    }
+}
+
+/* A new value set for a key the pass has not reached is given with it. */
+static void test_hashmap_next_gives_a_new_value_set_ahead(void) {
+    ld_hashmap map;
+    TEST_REQUIRE(make_pass_map(&map, 50));
+    ld_hashmap_cursor cursor = {};
+    const char *key;
+    void *value;
+    char buf[16];
+    size_t given = 0, renewed = 0;
+    TEST_REQUIRE(ld_hashmap_next(&map, &cursor, &key, &value));
+    uintptr_t first = p_key_number(key);
+    for (uintptr_t n = 0; n < 50; n++)
+        if (n != first) TEST_REQUIRE_OK(ld_hashmap_set(&map, numbered_key(buf, sizeof buf, "p", n), (void *)(1000 + n)));
+    do {
+        given++;
+        if (value == (void *)(1000 + p_key_number(key))) renewed++;
+    } while (ld_hashmap_next(&map, &cursor, &key, &value));
+    TEST_ASSERT_EQ(given, (size_t)50);
+    TEST_ASSERT_EQ(renewed, (size_t)49);
+    ld_hashmap_destroy(&map);
+}
+
+/* stop ends a pass left early, so the map allows every change again; on
+ * a cursor never begun or over it does nothing. */
+static void test_hashmap_stop_ends_a_pass_left_early(void) {
+    ld_hashmap map;
+    TEST_REQUIRE(make_pass_map(&map, 40));
+    ld_hashmap_cursor cursor = {};
+    const char *key;
+    for (int i = 0; i < 10; i++) TEST_REQUIRE(ld_hashmap_next(&map, &cursor, &key, NULL));
+    TEST_ASSERT_EQ(map.passes, (size_t)1);
+    TEST_ASSERT(map.pass_slot != SIZE_MAX);
+    ld_hashmap_stop(&map, &cursor);
+    TEST_ASSERT_EQ(map.passes, (size_t)0);
+    TEST_ASSERT_EQ(map.pass_slot, SIZE_MAX);
+    ld_hashmap_stop(&map, &cursor);
+    TEST_ASSERT(!ld_hashmap_next(&map, &cursor, &key, NULL));
+    TEST_REQUIRE_OK(ld_hashmap_set(&map, "new", NULL));
+    TEST_ASSERT_OK(ld_hashmap_shrink(&map));
+    ld_hashmap_cursor never = {};
+    ld_hashmap_stop(&map, &never);
+    TEST_ASSERT_EQ(map.passes, (size_t)0);
+    ld_hashmap_check(&map);
+    ld_hashmap_destroy(&map);
+}
+
+/* Cursors inside one another each give every entry, and may end in any
+ * order; one inside iterate's function that ends before it returns is
+ * allowed. */
+static size_t inner_given;
+
+static bool loop_a_cursor(const char *key, void *value, void *user_data) {
+    (void)key, (void)value;
+    ld_hashmap *map = user_data;
+    ld_hashmap_cursor cursor = {};
+    const char *k;
+    while (ld_hashmap_next(map, &cursor, &k, NULL)) inner_given++;
+    return false;
+}
+
+static void test_hashmap_cursors_inside_one_another(void) {
+    ld_hashmap map;
+    TEST_REQUIRE(make_pass_map(&map, 30));
+    ld_hashmap_cursor outer = {}, inner = {};
+    const char *key;
+    TEST_REQUIRE(ld_hashmap_next(&map, &outer, &key, NULL));
+    size_t given = 0;
+    while (ld_hashmap_next(&map, &inner, &key, NULL)) given++;
+    TEST_ASSERT_EQ(given, (size_t)30);
+    TEST_ASSERT_EQ(map.passes, (size_t)1);
+
+    /* The outer one ends first: the inner one goes on to its end. */
+    ld_hashmap_cursor second = {};
+    TEST_REQUIRE(ld_hashmap_next(&map, &second, &key, NULL));
+    TEST_ASSERT_EQ(map.passes, (size_t)2);
+    ld_hashmap_stop(&map, &outer);
+    TEST_ASSERT_EQ(map.passes, (size_t)1);
+    TEST_ASSERT_EQ(map.pass_slot, SIZE_MAX);
+    given = 1;
+    while (ld_hashmap_next(&map, &second, &key, NULL)) given++;
+    TEST_ASSERT_EQ(given, (size_t)30);
+    TEST_ASSERT_EQ(map.passes, (size_t)0);
+
+    inner_given = 0;
+    ld_hashmap_iterate(&map, loop_a_cursor, &map);
+    TEST_ASSERT_EQ(inner_given, (size_t)30);
+    TEST_ASSERT_EQ(map.passes, (size_t)0);
+    ld_hashmap_check(&map);
+    ld_hashmap_destroy(&map);
+}
+
+/* --- What the cursor refuses --- */
+
+static ld_hashmap cursor_map, other_map;
+static ld_hashmap_cursor misuse_cursor;
+
+/* cursor_map of 20 keys, and misuse_cursor's pass begun over it. */
+static int32_t cursor_setup(void) {
+    if (!make_pass_map(&cursor_map, 20)) return MISUSE_STEP_SETUP;
+    misuse_cursor = (ld_hashmap_cursor){};
+    const char *key;
+    return ld_hashmap_next(&cursor_map, &misuse_cursor, &key, NULL) ? 0 : MISUSE_STEP_SETUP;
+}
+
+static int32_t set_inside_a_cursor(void) {
+    if (cursor_setup() != 0) return MISUSE_STEP_SETUP;
+    (void)ld_hashmap_set(&cursor_map, "new", NULL);
+    return MISUSE_WENT_ON;
+}
+
+static int32_t remove_another_inside_a_cursor(void) {
+    if (cursor_setup() != 0) return MISUSE_STEP_SETUP;
+    char buf[16];
+    uintptr_t given = p_key_number(cursor_map.entries[misuse_cursor.slot].key);
+    (void)ld_hashmap_remove(&cursor_map, numbered_key(buf, sizeof buf, "p", (given + 1) % 20), NULL);
+    return MISUSE_WENT_ON;
+}
+
+static int32_t remove_given_inside_two_cursors(void) {
+    if (cursor_setup() != 0) return MISUSE_STEP_SETUP;
+    const char *given = cursor_map.entries[misuse_cursor.slot].key, *key;
+    ld_hashmap_cursor inner = {};
+    if (!ld_hashmap_next(&cursor_map, &inner, &key, NULL)) return MISUSE_STEP_SETUP;
+    (void)ld_hashmap_remove(&cursor_map, given, NULL);   /* two passes: none allowed */
+    return MISUSE_WENT_ON;
+}
+
+static int32_t shrink_inside_a_cursor(void) {
+    if (cursor_setup() != 0) return MISUSE_STEP_SETUP;
+    (void)ld_hashmap_shrink(&cursor_map);
+    return MISUSE_WENT_ON;
+}
+
+static bool shrink_in_iterate(const char *key, void *value, void *user_data) {
+    (void)key, (void)value, (void)user_data;
+    (void)ld_hashmap_shrink(&cursor_map);
+    return false;
+}
+
+static int32_t shrink_inside_iterate(void) {
+    if (!make_pass_map(&cursor_map, 20)) return MISUSE_STEP_SETUP;
+    ld_hashmap_iterate(&cursor_map, shrink_in_iterate, NULL);
+    return MISUSE_WENT_ON;
+}
+
+static int32_t destroy_inside_a_cursor(void) {
+    if (cursor_setup() != 0) return MISUSE_STEP_SETUP;
+    ld_hashmap_destroy(&cursor_map);
+    return MISUSE_WENT_ON;
+}
+
+static bool remove_none(const char *key, void *value, void *context) {
+    (void)key, (void)value, (void)context;
+    return false;
+}
+
+static int32_t remove_if_inside_a_cursor(void) {
+    if (cursor_setup() != 0) return MISUSE_STEP_SETUP;
+    (void)ld_hashmap_remove_if(&cursor_map, remove_none, NULL);
+    return MISUSE_WENT_ON;
+}
+
+static void test_hashmap_a_change_inside_a_cursor_stops_the_program(void) {
+    misuse_expect_panic(set_inside_a_cursor, "ld_hashmap_set");
+    misuse_expect_panic(remove_another_inside_a_cursor, "ld_hashmap_remove");
+    misuse_expect_panic(remove_given_inside_two_cursors, "ld_hashmap_remove");
+    misuse_expect_panic(shrink_inside_a_cursor, "ld_hashmap_shrink");
+    misuse_expect_panic(shrink_inside_iterate, "ld_hashmap_shrink");
+    misuse_expect_panic(destroy_inside_a_cursor, "ld_hashmap_destroy");
+    misuse_expect_panic(remove_if_inside_a_cursor, "ld_hashmap_remove_if");
+}
+
+static int32_t next_of_another_map(void) {
+    if (cursor_setup() != 0 || !make_pass_map(&other_map, 20)) return MISUSE_STEP_SETUP;
+    const char *key;
+    (void)ld_hashmap_next(&other_map, &misuse_cursor, &key, NULL);
+    return MISUSE_WENT_ON;
+}
+
+static int32_t stop_of_another_map(void) {
+    if (cursor_setup() != 0 || !make_pass_map(&other_map, 20)) return MISUSE_STEP_SETUP;
+    ld_hashmap_stop(&other_map, &misuse_cursor);
+    return MISUSE_WENT_ON;
+}
+
+static int32_t next_of_a_cursor_never_zeroed(void) {
+    if (!make_pass_map(&cursor_map, 20)) return MISUSE_STEP_SETUP;
+    ld_hashmap_cursor cursor;
+    lc_bytes_fill(&cursor, 0x5a, sizeof cursor);
+    const char *key;
+    (void)ld_hashmap_next(&cursor_map, &cursor, &key, NULL);
+    return MISUSE_WENT_ON;
+}
+
+static int32_t next_after_the_map_made_again(void) {
+    if (cursor_setup() != 0) return MISUSE_STEP_SETUP;
+    cursor_map = ld_hashmap_create_keyed(reference_key());   /* the table leaks: a mistake */
+    const char *key;
+    (void)ld_hashmap_next(&cursor_map, &misuse_cursor, &key, NULL);
+    return MISUSE_WENT_ON;
+}
+
+static int32_t next_after_the_generation_moved(void) {
+    if (cursor_setup() != 0) return MISUSE_STEP_SETUP;
+    cursor_map.generation++;   /* as a path that does not check the passes would */
+    const char *key;
+    (void)ld_hashmap_next(&cursor_map, &misuse_cursor, &key, NULL);
+    return MISUSE_WENT_ON;
+}
+
+static void test_hashmap_a_cursor_misused_stops_the_program(void) {
+    misuse_expect_panic(next_of_another_map, "ld_hashmap_next");
+    misuse_expect_panic(stop_of_another_map, "ld_hashmap_stop");
+    misuse_expect_panic(next_of_a_cursor_never_zeroed, "ld_hashmap_next");
+    misuse_expect_panic(next_after_the_map_made_again, "ld_hashmap_next");
+    misuse_expect_panic(next_after_the_generation_moved, "ld_hashmap_next");
+}
+
+/* A cursor begun inside a pass's function and left going on, or one
+ * begun outside ended inside it. */
+static bool begin_a_cursor(const char *key, void *value, void *user_data) {
+    (void)key, (void)value, (void)user_data;
+    const char *k;
+    (void)ld_hashmap_next(&cursor_map, &misuse_cursor, &k, NULL);
+    return false;
+}
+
+static void begin_a_cursor_in_clear(void *value) {
+    (void)value;
+    const char *k;
+    (void)ld_hashmap_next(&cursor_map, &misuse_cursor, &k, NULL);
+}
+
+static bool stop_the_cursor(const char *key, void *value, void *user_data) {
+    (void)key, (void)value, (void)user_data;
+    ld_hashmap_stop(&cursor_map, &misuse_cursor);
+    return true;
+}
+
+static int32_t cursor_left_in_iterate(void) {
+    if (!make_pass_map(&cursor_map, 20)) return MISUSE_STEP_SETUP;
+    misuse_cursor = (ld_hashmap_cursor){};
+    ld_hashmap_iterate(&cursor_map, begin_a_cursor, NULL);
+    return MISUSE_WENT_ON;
+}
+
+static int32_t cursor_left_in_remove_if(void) {
+    if (!make_pass_map(&cursor_map, 20)) return MISUSE_STEP_SETUP;
+    misuse_cursor = (ld_hashmap_cursor){};
+    (void)ld_hashmap_remove_if(&cursor_map, begin_a_cursor, NULL);
+    return MISUSE_WENT_ON;
+}
+
+static int32_t cursor_left_in_clear(void) {
+    if (!make_pass_map(&cursor_map, 20)) return MISUSE_STEP_SETUP;
+    misuse_cursor = (ld_hashmap_cursor){};
+    ld_hashmap_clear(&cursor_map, begin_a_cursor_in_clear);
+    return MISUSE_WENT_ON;
+}
+
+static int32_t cursor_ended_in_iterate(void) {
+    if (cursor_setup() != 0) return MISUSE_STEP_SETUP;
+    ld_hashmap_iterate(&cursor_map, stop_the_cursor, NULL);
+    return MISUSE_WENT_ON;
+}
+
+static void test_hashmap_a_pass_left_going_on_in_a_function_stops_the_program(void) {
+    misuse_expect_panic(cursor_left_in_iterate, "ld_hashmap_iterate");
+    misuse_expect_panic(cursor_left_in_remove_if, "ld_hashmap_remove_if");
+    misuse_expect_panic(cursor_left_in_clear, "ld_hashmap_clear");
+    misuse_expect_panic(cursor_ended_in_iterate, "ld_hashmap_iterate");
+}
+
+/* ===== The map's shrink ===== */
+
+/* The keys "p<n>", n from first up to end, that map does not hold with
+ * the value n + 1. */
+static size_t pass_keys_missing(const ld_hashmap *map, uintptr_t first, uintptr_t end) {
+    char buf[16];
+    size_t missing = 0;
+    for (uintptr_t n = first; n < end; n++) {
+        void *value = NULL;
+        missing += !ld_hashmap_find(map, numbered_key(buf, sizeof buf, "p", n), &value) || value != (void *)(n + 1);
+    }
+    return missing;
+}
+
+static bool count_an_entry(const char *key, void *value, void *user_data) {
+    (void)key, (void)value;
+    (*(size_t *)user_data)++;
+    return true;
+}
+
+/* After most keys are removed, a shrink gives the table back down to the
+ * smallest that holds the rest, which keep their values; the key, the
+ * caller's here, stays; the generation moves on; and the map grows again
+ * from there. */
+static void test_hashmap_shrink_gives_the_table_back(void) {
+    ld_hashmap map;
+    TEST_REQUIRE(make_pass_map(&map, 1000));
+    TEST_ASSERT_EQ(map.capacity, (size_t)2048);
+    char buf[16];
+    for (uintptr_t n = 10; n < 1000; n++) TEST_REQUIRE(ld_hashmap_remove(&map, numbered_key(buf, sizeof buf, "p", n), NULL));
+    TEST_ASSERT_EQ(map.capacity, (size_t)2048);   /* removals keep it */
+    uint8_t key[16];
+    lc_bytes_copy(key, map.hash_key, 16);
+    uint64_t generation = map.generation;
+    TEST_ASSERT_OK(ld_hashmap_shrink(&map));
+    TEST_ASSERT_EQ(map.capacity, (size_t)16);
+    TEST_ASSERT_EQ(ld_hashmap_count(&map), (size_t)10);
+    TEST_ASSERT_EQ(pass_keys_missing(&map, 0, 10), (size_t)0);
+    TEST_ASSERT(lc_bytes_compare(map.hash_key, key, 16) == 0);
+    TEST_ASSERT(map.generation != generation);
+    size_t walked = 0;
+    ld_hashmap_iterate(&map, count_an_entry, &walked);
+    TEST_ASSERT_EQ(walked, (size_t)10);
+    ld_hashmap_check(&map);
+
+    for (uintptr_t n = 10; n < 100; n++)   /* and grows again from there */
+        TEST_REQUIRE_OK(ld_hashmap_set(&map, numbered_key(buf, sizeof buf, "p", n), (void *)(n + 1)));
+    TEST_ASSERT_EQ(map.capacity, (size_t)256);
+    TEST_ASSERT_EQ(pass_keys_missing(&map, 0, 100), (size_t)0);
+    ld_hashmap_check(&map);
+    ld_hashmap_destroy(&map);
+}
+
+/* The table a shrink makes is the smallest that holds the entries no more
+ * than 3/4 full: 12 in 16 slots, 13 in 32, 96 in 128 and 97 in 256; and a
+ * table that is that already is kept as it is. */
+static void test_hashmap_shrink_makes_the_smallest_table(void) {
+    static const struct { uintptr_t count; size_t slots; } fits[] = {
+        { 1, 16 }, { 12, 16 }, { 13, 32 }, { 24, 32 }, { 25, 64 }, { 96, 128 }, { 97, 256 },
+    };
+    char buf[16];
+    for (size_t f = 0; f < sizeof fits / sizeof fits[0]; f++) {
+        ld_hashmap map;
+        TEST_REQUIRE(make_pass_map(&map, 800));
+        for (uintptr_t n = fits[f].count; n < 800; n++)
+            TEST_REQUIRE(ld_hashmap_remove(&map, numbered_key(buf, sizeof buf, "p", n), NULL));
+        TEST_ASSERT_OK(ld_hashmap_shrink(&map));
+        TEST_ASSERT_EQ(map.capacity, fits[f].slots);
+        TEST_ASSERT_EQ(pass_keys_missing(&map, 0, fits[f].count), (size_t)0);
+        ld_hashmap_check(&map);
+        const ld_hashmap_entry *entries = map.entries;
+        uint64_t generation = map.generation;
+        TEST_ASSERT_OK(ld_hashmap_shrink(&map));   /* nothing smaller */
+        TEST_ASSERT(map.entries == entries);
+        TEST_ASSERT_EQ(map.generation, generation);
+        ld_hashmap_destroy(&map);
+    }
+}
+
+/* With no entries a shrink frees the table and keeps the key: the next
+ * set allocates a table of 16 and places its key as the key says. A map
+ * with no table has nothing to give back. */
+static void test_hashmap_shrink_of_no_entries_frees_the_table(void) {
+    ld_hashmap map = ld_hashmap_create();
+    TEST_ASSERT_OK(ld_hashmap_shrink(&map));   /* no table */
+    TEST_ASSERT_NULL(map.entries);
+    TEST_REQUIRE_OK(ld_hashmap_set(&map, "a", (void *)1));
+    TEST_REQUIRE_OK(ld_hashmap_set(&map, "b", (void *)2));
+    uint8_t key[16];
+    lc_bytes_copy(key, map.hash_key, 16);
+    ld_hashmap_clear(&map, NULL);
+    TEST_ASSERT_OK(ld_hashmap_shrink(&map));
+    TEST_ASSERT_NULL(map.entries);
+    TEST_ASSERT_EQ(map.capacity, (size_t)0);
+    TEST_ASSERT(map.keyed);
+    TEST_ASSERT(lc_bytes_compare(map.hash_key, key, 16) == 0);
+    ld_hashmap_check(&map);
+    TEST_REQUIRE_OK(ld_hashmap_set(&map, "a", (void *)3));
+    TEST_ASSERT_EQ(map.capacity, (size_t)16);
+    TEST_ASSERT(lc_bytes_compare(map.hash_key, key, 16) == 0);   /* no new key taken */
+    void *value;
+    TEST_ASSERT(ld_hashmap_find(&map, "a", &value) && value == (void *)3);
+    ld_hashmap_destroy(&map);
+}
+
+/* ===== The list's inserts and splice ===== */
+
+/* Whether list holds the items of the values want, in order, linked both
+ * ways, with its count. */
+static bool list_is(const ld_list *list, const int *want, size_t n) {
+    if (ld_list_count(list) != n) return false;
+    size_t i = 0;
+    const ld_list_node *node;
+    ld_list_for_each(node, list) {
+        if (i >= n || ld_list_entry(node, test_item, node)->value != want[i]) return false;
+        i++;
+    }
+    ld_list_check(list);
+    return i == n;
+}
+
+static void test_list_insert_before_and_after_a_node(void) {
+    ld_list list;
+    ld_list_init(&list);
+    test_item items[7];
+    for (int i = 0; i < 7; i++) {
+        items[i].value = i;
+        ld_list_node_init(&items[i].node);
+    }
+    ld_list_push_back(&list, &items[0].node);
+    ld_list_insert_after(&list, &items[0].node, &items[2].node);     /* 0 2 */
+    ld_list_insert_before(&list, &items[2].node, &items[1].node);    /* 0 1 2 */
+    ld_list_insert_before(&list, &items[0].node, &items[3].node);    /* 3 0 1 2 */
+    ld_list_insert_after(&list, &items[2].node, &items[4].node);     /* 3 0 1 2 4 */
+    ld_list_insert_after(&list, &items[0].node, &items[5].node);     /* 3 0 5 1 2 4 */
+    TEST_ASSERT(list_is(&list, (const int[]){ 3, 0, 5, 1, 2, 4 }, 6));
+    TEST_ASSERT(ld_list_front(&list) == &items[3].node);
+    TEST_ASSERT(ld_list_back(&list) == &items[4].node);
+    ld_list_remove(&list, &items[5].node);
+    ld_list_insert_before(&list, &items[4].node, &items[5].node);    /* 3 0 1 2 5 4 */
+    TEST_ASSERT(list_is(&list, (const int[]){ 3, 0, 1, 2, 5, 4 }, 6));
+}
+
+/* A splice moves every node of the other list, in order, to the back, to
+ * the front, by ld_list_front, or before a node; the other list is left
+ * empty and may be used again; an empty one moves nothing. */
+static void test_list_splice_moves_a_whole_list(void) {
+    ld_list list, other;
+    test_item items[10];
+    for (int i = 0; i < 10; i++) items[i].value = i;
+    for (int round = 0; round < 4; round++) {
+        ld_list_init(&list);
+        ld_list_init(&other);
+        for (int i = 0; i < 10; i++) ld_list_node_init(&items[i].node);
+        for (int i = 0; i < 3; i++) ld_list_push_back(&list, &items[i].node);
+        for (int i = 3; i < 5; i++) ld_list_push_back(&other, &items[i].node);
+        switch (round) {
+        case 0:
+            ld_list_splice(&list, NULL, &other);
+            TEST_ASSERT(list_is(&list, (const int[]){ 0, 1, 2, 3, 4 }, 5));
+            break;
+        case 1:
+            ld_list_splice(&list, ld_list_front(&list), &other);
+            TEST_ASSERT(list_is(&list, (const int[]){ 3, 4, 0, 1, 2 }, 5));
+            break;
+        case 2:
+            ld_list_splice(&list, &items[2].node, &other);
+            TEST_ASSERT(list_is(&list, (const int[]){ 0, 1, 3, 4, 2 }, 5));
+            break;
+        case 3:
+            ld_list_splice(&other, ld_list_front(&other), &list);   /* into the other */
+            TEST_ASSERT(list_is(&other, (const int[]){ 0, 1, 2, 3, 4 }, 5));
+            TEST_ASSERT(list_is(&list, NULL, 0));
+            ld_list_splice(&list, ld_list_front(&list), &other);   /* into an empty one */
+            TEST_ASSERT(list_is(&list, (const int[]){ 0, 1, 2, 3, 4 }, 5));
+            break;
+        }
+        TEST_ASSERT(list_is(&other, NULL, 0));
+        ld_list_splice(&list, NULL, &other);   /* empty: nothing moves */
+        TEST_ASSERT_EQ(ld_list_count(&list), (size_t)5);
+        ld_list_push_back(&other, &items[9].node);   /* used again */
+        TEST_ASSERT(list_is(&other, (const int[]){ 9 }, 1));
+    }
+}
+
+/* --- What the inserts and the splice refuse --- */
+
+static ld_list misuse_list, misuse_other;
+static test_item misuse_items[8];
+
+/* misuse_list of items 0 to 3, misuse_other of items 4 and 5, and items
+ * 6 and 7 not linked. */
+static void list_misuse_setup(void) {
+    ld_list_init(&misuse_list);
+    ld_list_init(&misuse_other);
+    for (int i = 0; i < 8; i++) {
+        misuse_items[i].value = i;
+        ld_list_node_init(&misuse_items[i].node);
+    }
+    for (int i = 0; i < 4; i++) ld_list_push_back(&misuse_list, &misuse_items[i].node);
+    for (int i = 4; i < 6; i++) ld_list_push_back(&misuse_other, &misuse_items[i].node);
+}
+
+static int32_t insert_before_a_linked_node(void) {
+    list_misuse_setup();
+    ld_list_insert_before(&misuse_list, &misuse_items[1].node, &misuse_items[4].node);
+    return MISUSE_WENT_ON;
+}
+
+static int32_t insert_after_a_linked_node(void) {
+    list_misuse_setup();
+    ld_list_insert_after(&misuse_list, &misuse_items[1].node, &misuse_items[2].node);
+    return MISUSE_WENT_ON;
+}
+
+static int32_t insert_before_a_node_not_linked(void) {
+    list_misuse_setup();
+    ld_list_insert_before(&misuse_list, &misuse_items[6].node, &misuse_items[7].node);
+    return MISUSE_WENT_ON;
+}
+
+static int32_t insert_after_the_head(void) {
+    list_misuse_setup();
+    ld_list_insert_after(&misuse_list, &misuse_list.head, &misuse_items[7].node);
+    return MISUSE_WENT_ON;
+}
+
+static int32_t insert_before_a_broken_link(void) {
+    list_misuse_setup();
+    misuse_items[0].node.next = &misuse_items[3].node;   /* 1 no longer follows 0 */
+    ld_list_insert_before(&misuse_list, &misuse_items[1].node, &misuse_items[7].node);
+    return MISUSE_WENT_ON;
+}
+
+static int32_t insert_after_a_node_of_another_list(void) {
+    list_misuse_setup();
+    misuse_items[6].node = (ld_list_node){};
+    ld_list_push_back(&misuse_other, &misuse_items[6].node);   /* other: 4 5 6, 5 in its middle */
+    ld_list_remove(&misuse_list, &misuse_items[3].node);       /* list: 0 1 2 */
+    ld_list_remove(&misuse_list, &misuse_items[2].node);       /* list: 0 1, fewer than 3 */
+    ld_list_insert_after(&misuse_list, &misuse_items[5].node, &misuse_items[7].node);
+    return MISUSE_WENT_ON;
+}
+
+static void test_list_inserts_refuse_a_bad_node_or_position(void) {
+    misuse_expect_panic(insert_before_a_linked_node, "ld_list_insert_before");
+    misuse_expect_panic(insert_after_a_linked_node, "ld_list_insert_after");
+    misuse_expect_panic(insert_before_a_node_not_linked, "ld_list_insert_before");
+    misuse_expect_panic(insert_after_the_head, "ld_list_insert_after");
+    misuse_expect_panic(insert_before_a_broken_link, "ld_list_insert_before");
+    misuse_expect_panic(insert_after_a_node_of_another_list, "ld_list_insert_after");
+}
+
+static int32_t splice_into_itself(void) {
+    list_misuse_setup();
+    ld_list_splice(&misuse_list, NULL, &misuse_list);
+    return MISUSE_WENT_ON;
+}
+
+static int32_t splice_before_a_node_of_the_other(void) {
+    list_misuse_setup();
+    for (int i = 0; i < 2; i++) ld_list_push_back(&misuse_other, &misuse_items[6 + i].node);   /* other: 4 5 6 7 */
+    ld_list_splice(&misuse_list, &misuse_items[4].node, &misuse_other);   /* its first */
+    return MISUSE_WENT_ON;
+}
+
+static int32_t splice_of_a_copy(void) {
+    list_misuse_setup();
+    ld_list copy = misuse_other;   /* its nodes link back to misuse_other */
+    ld_list_splice(&misuse_list, NULL, &copy);
+    return MISUSE_WENT_ON;
+}
+
+static int32_t splice_into_a_copy(void) {
+    list_misuse_setup();
+    ld_list copy = misuse_list;
+    ld_list_splice(&copy, NULL, &misuse_other);
+    return MISUSE_WENT_ON;
+}
+
+static int32_t splice_before_a_node_not_linked(void) {
+    list_misuse_setup();
+    ld_list_splice(&misuse_list, &misuse_items[7].node, &misuse_other);
+    return MISUSE_WENT_ON;
+}
+
+static void test_list_splice_refuses_a_bad_list_or_position(void) {
+    misuse_expect_panic(splice_into_itself, "ld_list_splice");
+    misuse_expect_panic(splice_before_a_node_of_the_other, "ld_list_splice");
+    misuse_expect_panic(splice_of_a_copy, "ld_list_splice");
+    misuse_expect_panic(splice_into_a_copy, "ld_list_splice");
+    misuse_expect_panic(splice_before_a_node_not_linked, "ld_list_splice");
+}
+
+/* ===== The ring's spans and n elements ===== */
+
+/* push_n pushes what fits and says how many, pop_n pops what there is,
+ * both in order and round the end of the buffer. */
+static void test_ringbuf_push_n_and_pop_n(void) {
+    ld_ringbuf ring;
+    TEST_REQUIRE_OK(ld_ringbuf_init(&ring, sizeof(uint32_t), 8));
+    uint32_t in[20], out[20] = {0};
+    for (uint32_t i = 0; i < 20; i++) in[i] = 100 + i;
+    lc_result r = ld_ringbuf_push_n(&ring, in, 5);   /* tail 5 */
+    TEST_ASSERT_OK(r);
+    TEST_ASSERT_EQ(r.value, 5);
+    r = ld_ringbuf_pop_n(&ring, out, 3);   /* head 3 */
+    TEST_ASSERT_EQ(r.value, 3);
+    r = ld_ringbuf_push_n(&ring, in + 5, 9);   /* room for 6, round the end */
+    TEST_ASSERT_OK(r);
+    TEST_ASSERT_EQ(r.value, 6);
+    r = ld_ringbuf_push_n(&ring, in + 11, 1);
+    TEST_ASSERT_OK(r);
+    TEST_ASSERT_EQ(r.value, 0);   /* full */
+    r = ld_ringbuf_pop_n(&ring, out + 3, 20);   /* 8, round the end */
+    TEST_ASSERT_EQ(r.value, 8);
+    for (uint32_t i = 0; i < 11; i++) TEST_ASSERT_EQ(out[i], in[i]);
+    r = ld_ringbuf_pop_n(&ring, out, 4);
+    TEST_ASSERT_OK(r);
+    TEST_ASSERT_EQ(r.value, 0);   /* empty */
+    TEST_ASSERT_EQ(ld_ringbuf_push_n(&ring, in, 0).value, 0);
+    ld_ringbuf_check(&ring);
+    ld_ringbuf_destroy(&ring);
+
+    ld_ringbuf none = {};
+    r = ld_ringbuf_pop_n(&none, out, 4);   /* no buffer: none to pop */
+    TEST_ASSERT_OK(r);
+    TEST_ASSERT_EQ(r.value, 0);
+}
+
+/* A count whose size in bytes wraps is refused, and moves nothing. */
+static void test_ringbuf_n_whose_size_wraps_is_refused(void) {
+    ld_ringbuf ring;
+    TEST_REQUIRE_OK(ld_ringbuf_init(&ring, sizeof(uint32_t), 8));
+    uint32_t in[4] = { 1, 2, 3, 4 }, out[4] = {0};
+    TEST_REQUIRE_EQ(ld_ringbuf_push_n(&ring, in, 2).value, 2);
+    TEST_ASSERT_EQ(ld_ringbuf_push_n(&ring, in, SIZE_MAX / 4 + 1).error, (int32_t)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(ld_ringbuf_push_n(&ring, in, SIZE_MAX).error, (int32_t)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(ld_ringbuf_pop_n(&ring, out, SIZE_MAX / 2).error, (int32_t)LC_ERR_INVAL);
+    TEST_ASSERT_EQ(ld_ringbuf_count(&ring), (size_t)2);
+    TEST_ASSERT_EQ(out[0], 0u);
+    ld_ringbuf_destroy(&ring);
+}
+
+/* reserve gives the free slots from the tail to the end of the buffer,
+ * commit counts what was written there; peek_span gives the elements from
+ * the head to the end, release frees what was read: each agrees with push
+ * and pop, round the end of the buffer. */
+static void test_ringbuf_spans_write_and_read_in_place(void) {
+    ld_ringbuf ring;
+    TEST_REQUIRE_OK(ld_ringbuf_init(&ring, sizeof(uint32_t), 8));
+    size_t count = 99;
+    uint32_t *span = ld_ringbuf_reserve(&ring, &count);
+    TEST_ASSERT_EQ(count, (size_t)8);
+    TEST_ASSERT(span == (uint32_t *)ring.data);
+    for (uint32_t i = 0; i < 3; i++) span[i] = 10 + i;
+    TEST_ASSERT(ld_ringbuf_peek_span(&ring, &count) == NULL);   /* not committed */
+    TEST_ASSERT_EQ(count, (size_t)0);
+    ld_ringbuf_commit(&ring, 3);
+    TEST_ASSERT_EQ(ld_ringbuf_count(&ring), (size_t)3);
+    span = ld_ringbuf_reserve(&ring, &count);
+    TEST_ASSERT_EQ(count, (size_t)5);
+    TEST_ASSERT(span == (uint32_t *)ring.data + 3);
+    for (uint32_t i = 0; i < 5; i++) span[i] = 13 + i;
+    ld_ringbuf_commit(&ring, 5);
+    TEST_ASSERT(ld_ringbuf_reserve(&ring, &count) == NULL);   /* full */
+    TEST_ASSERT_EQ(count, (size_t)0);
+    ld_ringbuf_commit(&ring, 0);
+
+    uint32_t v;
+    for (uint32_t i = 0; i < 6; i++) {   /* head 6 */
+        TEST_REQUIRE(ld_ringbuf_pop(&ring, &v));
+        TEST_ASSERT_EQ(v, 10 + i);
+    }
+    span = ld_ringbuf_reserve(&ring, &count);   /* tail 8: slot 0, 6 free */
+    TEST_ASSERT_EQ(count, (size_t)6);
+    TEST_ASSERT(span == (uint32_t *)ring.data);
+    for (uint32_t i = 0; i < 4; i++) span[i] = 18 + i;
+    ld_ringbuf_commit(&ring, 4);   /* tail 12 */
+
+    const uint32_t *read = ld_ringbuf_peek_span(&ring, &count);   /* head 6: to the end */
+    TEST_ASSERT_EQ(count, (size_t)2);
+    TEST_ASSERT_EQ(read[0], 16u);
+    TEST_ASSERT_EQ(read[1], 17u);
+    ld_ringbuf_release(&ring, 1);
+    read = ld_ringbuf_peek_span(&ring, &count);
+    TEST_ASSERT_EQ(count, (size_t)1);
+    TEST_ASSERT_EQ(read[0], 17u);
+    ld_ringbuf_release(&ring, 1);   /* head 8: round to slot 0 */
+    read = ld_ringbuf_peek_span(&ring, &count);
+    TEST_ASSERT_EQ(count, (size_t)4);
+    for (uint32_t i = 0; i < 4; i++) TEST_ASSERT_EQ(read[i], 18 + i);
+    ld_ringbuf_release(&ring, 0);
+    TEST_ASSERT(ld_ringbuf_pop(&ring, &v));
+    TEST_ASSERT_EQ(v, 18u);
+    ld_ringbuf_release(&ring, 3);
+    TEST_ASSERT(ld_ringbuf_is_empty(&ring));
+    TEST_ASSERT(ld_ringbuf_peek_span(&ring, &count) == NULL);
+    ld_ringbuf_check(&ring);
+    ld_ringbuf_destroy(&ring);
+
+    ld_ringbuf none = {};
+    TEST_ASSERT(ld_ringbuf_peek_span(&none, &count) == NULL);
+    TEST_ASSERT_EQ(count, (size_t)0);
+    ld_ringbuf_release(&none, 0);
+    ld_ringbuf_check(&none);
+}
+
+/* --- What the spans refuse: traps, with no system call --- */
+
+static ld_ringbuf misuse_ring;
+
+/* misuse_ring of 8 slots, with 6 elements from slot 4 on: the producer's
+ * span is the 2 slots 2 and 3, the consumer's the 4 elements of slots 4
+ * to 7. */
+static int32_t ring_misuse_setup(void) {
+    if (lc_is_err(ld_ringbuf_init(&misuse_ring, sizeof(uint32_t), 8))) return MISUSE_STEP_SETUP;
+    uint32_t v[8] = {0};
+    if (ld_ringbuf_push_n(&misuse_ring, v, 4).value != 4) return MISUSE_STEP_SETUP;
+    if (ld_ringbuf_pop_n(&misuse_ring, v, 4).value != 4) return MISUSE_STEP_SETUP;
+    if (ld_ringbuf_push_n(&misuse_ring, v, 6).value != 6) return MISUSE_STEP_SETUP;
+    return 0;
+}
+
+static int32_t commit_past_the_span(void) {
+    if (ring_misuse_setup() != 0) return MISUSE_STEP_SETUP;
+    ld_ringbuf_commit(&misuse_ring, 3);
+    return MISUSE_WENT_ON;
+}
+
+static int32_t commit_a_failed_read(void) {
+    if (ring_misuse_setup() != 0) return MISUSE_STEP_SETUP;
+    int64_t got = -1;   /* a read that failed */
+    ld_ringbuf_commit(&misuse_ring, (size_t)got);
+    return MISUSE_WENT_ON;
+}
+
+static int32_t release_past_the_span(void) {
+    if (ring_misuse_setup() != 0) return MISUSE_STEP_SETUP;
+    ld_ringbuf_release(&misuse_ring, 5);   /* 6 held, but 4 before the end */
+    return MISUSE_WENT_ON;
+}
+
+static int32_t release_of_an_empty_ring(void) {
+    if (lc_is_err(ld_ringbuf_init(&misuse_ring, sizeof(uint32_t), 8))) return MISUSE_STEP_SETUP;
+    ld_ringbuf_release(&misuse_ring, 1);
+    return MISUSE_WENT_ON;
+}
+
+static int32_t reserve_without_a_buffer(void) {
+    misuse_ring = (ld_ringbuf){};
+    size_t count;
+    (void)ld_ringbuf_reserve(&misuse_ring, &count);
+    return MISUSE_WENT_ON;
+}
+
+static int32_t commit_without_a_buffer(void) {
+    misuse_ring = (ld_ringbuf){};
+    ld_ringbuf_commit(&misuse_ring, 0);
+    return MISUSE_WENT_ON;
+}
+
+static int32_t push_n_without_a_buffer(void) {
+    misuse_ring = (ld_ringbuf){};
+    uint32_t v = 1;
+    (void)ld_ringbuf_push_n(&misuse_ring, &v, 1);
+    return MISUSE_WENT_ON;
+}
+
+static void test_ringbuf_spans_past_their_end_trap(void) {
+    misuse_expect_trap(commit_past_the_span, "ld_ringbuf_commit");
+    misuse_expect_trap(commit_a_failed_read, "ld_ringbuf_commit");
+    misuse_expect_trap(release_past_the_span, "ld_ringbuf_release");
+    misuse_expect_trap(release_of_an_empty_ring, "ld_ringbuf_release");
+    misuse_expect_trap(reserve_without_a_buffer, "ld_ringbuf_reserve");
+    misuse_expect_trap(commit_without_a_buffer, "ld_ringbuf_commit");
+    misuse_expect_trap(push_n_without_a_buffer, "ld_ringbuf_push_n");
+}
+
+/* ===== The spans and n elements across threads =====
+ *
+ * As test_ringbuf_spsc_concurrent, with the producer writing in place,
+ * through reserve and commit, and pushing n at a time, by turns, and the
+ * consumer reading in place, through peek_span and release, and popping n
+ * at a time: every number arrives once, in order, with what was written
+ * into its slot before the commit that counted it. Spans and counts of
+ * every size from 1 to the capacity are taken, so commits and releases of
+ * part of a span, and spans cut by the end of the buffer, come often.
+ */
+#define SPAN_N 200000
+static ld_ringbuf span_ring;
+
+static int32_t span_producer(void *arg) {
+    (void)arg;
+    uint32_t next = 0, chunk[16];
+    for (uint32_t turn = 0; next < SPAN_N; turn++) {
+        size_t want = 1 + turn % 13;
+        if (want > SPAN_N - next) want = SPAN_N - next;
+        if (turn % 2 == 0) {
+            size_t count;
+            uint32_t *span = ld_ringbuf_reserve(&span_ring, &count);
+            if (count > want) count = want;
+            for (size_t i = 0; i < count; i++) span[i] = next + (uint32_t)i;
+            ld_ringbuf_commit(&span_ring, count);
+            next += (uint32_t)count;
+        } else {
+            for (size_t i = 0; i < want; i++) chunk[i] = next + (uint32_t)i;
+            lc_result r = ld_ringbuf_push_n(&span_ring, chunk, want);
+            next += (uint32_t)r.value;
+        }
+    }
+    return 0;
+}
+
+static void test_ringbuf_spans_across_threads(void) {
+    TEST_REQUIRE_OK(ld_ringbuf_init(&span_ring, sizeof(uint32_t), 16));
+    lc_thread prod;
+    TEST_REQUIRE_OK(lc_thread_create(&prod, span_producer, NULL));
+    uint32_t expected = 0, chunk[16];
+    bool in_order = true;
+    for (uint32_t turn = 0; expected < SPAN_N; turn++) {
+        size_t want = 1 + turn % 11;
+        if (turn % 2 == 0) {
+            size_t count;
+            const uint32_t *span = ld_ringbuf_peek_span(&span_ring, &count);
+            if (count > want) count = want;
+            for (size_t i = 0; i < count; i++) in_order &= span[i] == expected + (uint32_t)i;
+            ld_ringbuf_release(&span_ring, count);
+            expected += (uint32_t)count;
+        } else {
+            lc_result r = ld_ringbuf_pop_n(&span_ring, chunk, want);
+            for (int64_t i = 0; i < r.value; i++) in_order &= chunk[i] == expected + (uint32_t)i;
+            expected += (uint32_t)r.value;
+        }
+    }
+    lc_thread_join(&prod);
+    TEST_ASSERT(in_order);
+    TEST_ASSERT_EQ(expected, (uint32_t)SPAN_N);
+    TEST_ASSERT(ld_ringbuf_is_empty(&span_ring));
+    ld_ringbuf_destroy(&span_ring);
+}
+
 /* ===== main ===== */
 
 int main(int argc, char **argv, char **envp) {
@@ -3117,6 +4270,36 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_list_remove_at_each_position_beside_another_list);
     TEST_RUN(test_list_for_each_safe_removes_the_node_it_is_at);
     TEST_RUN(test_list_moved_by_popping_and_pushing);
+
+    /* The operations the five lacked */
+    TEST_RUN(test_array_append_adds_n_at_once);
+    TEST_RUN(test_array_ranges_of_its_own_buffer);
+    TEST_RUN(test_array_append_of_itself_doubles_it);
+    TEST_RUN(test_array_insert_and_remove_ranges);
+    TEST_RUN(test_array_swap_remove_moves_the_last_into_the_gap);
+    TEST_RUN(test_array_ranges_out_of_range_or_wrapping_are_refused);
+    TEST_RUN(test_array_shrink_gives_the_buffer_back);
+    TEST_RUN(test_hashmap_next_gives_what_iterate_gives);
+    TEST_RUN(test_hashmap_next_over_an_empty_map_begins_no_pass);
+    TEST_RUN(test_hashmap_next_removing_the_key_given_gives_every_key_once);
+    TEST_RUN(test_hashmap_next_gives_a_new_value_set_ahead);
+    TEST_RUN(test_hashmap_stop_ends_a_pass_left_early);
+    TEST_RUN(test_hashmap_cursors_inside_one_another);
+    TEST_RUN(test_hashmap_a_change_inside_a_cursor_stops_the_program);
+    TEST_RUN(test_hashmap_a_cursor_misused_stops_the_program);
+    TEST_RUN(test_hashmap_a_pass_left_going_on_in_a_function_stops_the_program);
+    TEST_RUN(test_hashmap_shrink_gives_the_table_back);
+    TEST_RUN(test_hashmap_shrink_makes_the_smallest_table);
+    TEST_RUN(test_hashmap_shrink_of_no_entries_frees_the_table);
+    TEST_RUN(test_list_insert_before_and_after_a_node);
+    TEST_RUN(test_list_splice_moves_a_whole_list);
+    TEST_RUN(test_list_inserts_refuse_a_bad_node_or_position);
+    TEST_RUN(test_list_splice_refuses_a_bad_list_or_position);
+    TEST_RUN(test_ringbuf_push_n_and_pop_n);
+    TEST_RUN(test_ringbuf_n_whose_size_wraps_is_refused);
+    TEST_RUN(test_ringbuf_spans_write_and_read_in_place);
+    TEST_RUN(test_ringbuf_spans_past_their_end_trap);
+    TEST_RUN(test_ringbuf_spans_across_threads);
 
     return test_main();
 }

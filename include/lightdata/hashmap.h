@@ -1,6 +1,7 @@
 #ifndef LIGHTDATA_HASHMAP_H
 #define LIGHTDATA_HASHMAP_H
 
+#include <lightc/allocator.h>
 #include <lightc/types.h>
 #include <lightdata/version.h>
 
@@ -24,6 +25,17 @@
  * value, so a key held with a NULL value is never taken for one the map
  * does not hold; ld_hashmap_contains says whether it holds a key, without
  * its value.
+ *
+ * Memory. The map's table and its copies of the keys come from the
+ * allocator it was made with (<lightc/allocator.h>): lightc's heap for
+ * ld_hashmap_create and ld_hashmap_create_keyed, the caller's choice for
+ * their _with twins, of pages, an arena or a buffer the caller gives. The
+ * map keeps that allocator until it is made again, through destroy too,
+ * and passes each block's size to its free, as lightc's allocator asks.
+ * Each key's copy is a block of its own: over pages, a mapping of a page
+ * at least, so pages suit a map of few keys. An arena or a buffer frees
+ * nothing until it is reset, so there each growth and each rekey leaves
+ * the old table behind, and each removal its key's copy.
  *
  * Hostile input. Each map hashes its keys with SipHash-1-3 under a 16-byte
  * key of its own: one from the kernel's random pool, which a map of
@@ -68,6 +80,17 @@
  *   iterate, remove_if,    O(c), as each reads every slot, and the
  *   clear                  caller's function for each entry; remove_if
  *                          and clear free the copy of each key removed.
+ *   next                   The slots from the one after the entry it gave
+ *                          last to the next entry: O(c) over a whole pass,
+ *                          as iterate's, and O(c) for one call at most.
+ *                          The first call also finds the table's first
+ *                          empty slot, O(c) at most.
+ *   shrink                 O(c) to place every entry in the smaller table
+ *                          of c' slots, with no key hashed again, and to
+ *                          walk it for the bounds, O(c'). When the new
+ *                          table passes a bound, a rekey: O(c'), and every
+ *                          key's bytes hashed again.
+ *   stop                   O(1).
  *   check                  O(c), and every key's bytes, hashed again.
  *   destroy                O(c), and the free of each key's copy.
  *   create, create_keyed,  O(1).
@@ -109,10 +132,16 @@
  * of at least 16, no more than 3/4 full, and more than 3/8 full just after
  * a growth; each key has a copy of its own, its L bytes and its NUL. A
  * growth holds the old table and the new one at once, three times the
- * old's size, and a rekey two tables of c slots. The table never shrinks:
- * remove, remove_if and clear keep it, and only destroy frees it, so its
- * size is set by the most entries the map has held at once: fewer than
- * 8/3 slots for each, or 16. The map has no limit yet, on its entries, its
+ * old's size, and a rekey two tables of c slots; in an arena or a buffer
+ * the old ones stay until it is reset. The table shrinks only when
+ * ld_hashmap_shrink asks: remove, remove_if and clear keep it, so its size
+ * is set by the most entries the map has held at once since it was made,
+ * destroyed or shrunk: fewer than 8/3 slots for each, or 16. A shrink
+ * gives it back down to the smallest table that holds the entries, or to
+ * none, and so the time of each later pass, which reads every slot. It
+ * holds the old table and the new at once, at most 3/2 of the old's size,
+ * and in an arena or a buffer the old one stays until it is reset, so
+ * there a shrink takes more memory, not less. The map has no limit yet, on its entries, its
  * bytes or a key's length: a program whose input adds keys bounds their
  * number and their length itself.
  *
@@ -131,13 +160,18 @@
  *
  * Passes. ld_hashmap_iterate, ld_hashmap_remove_if and ld_hashmap_clear
  * each call a function of the caller's for the map's entries: while one
- * of them runs, a pass is going on over the map. Inside a pass, the
- * caller's function may read the map, with ld_hashmap_find,
- * ld_hashmap_contains, ld_hashmap_count, ld_hashmap_check and a pass of
- * ld_hashmap_iterate of its own, and it may make two changes. In a pass
- * of ld_hashmap_iterate or ld_hashmap_remove_if, it may give a key the
- * map holds a new value, with ld_hashmap_set, which moves no entry. And
- * ld_hashmap_iterate's function may remove the key it was given, with
+ * of them runs, a pass is going on over the map. A cursor of
+ * ld_hashmap_next makes a pass too, which the caller's own loop runs: from
+ * the ld_hashmap_next that gives its first entry to the one that returns
+ * false, or the ld_hashmap_stop that ends it sooner. Inside a pass, the
+ * caller's function, or the loop of a cursor, may read the map, with
+ * ld_hashmap_find, ld_hashmap_contains, ld_hashmap_count,
+ * ld_hashmap_check, and a pass of ld_hashmap_iterate or a cursor of its
+ * own, and it may make two changes. In a pass of ld_hashmap_iterate,
+ * ld_hashmap_remove_if or a cursor, it may give a key the map holds a new
+ * value, with ld_hashmap_set, which moves no entry. And
+ * ld_hashmap_iterate's function may remove the key it was given, and the
+ * loop of a cursor the key ld_hashmap_next gave last, with
  * ld_hashmap_remove, when no other pass over the map is going on. The
  * pass of ld_hashmap_clear allows neither, nor any other change, through
  * every pass its value_free makes inside it: value_free would never be
@@ -148,17 +182,31 @@
  * key the map does not hold, the key iterate's function has just removed
  * among them, and inside clear's pass of any key; ld_hashmap_remove of
  * any other key the map holds; ld_hashmap_remove_if; ld_hashmap_clear;
- * and ld_hashmap_destroy. Only a mistake of the program makes such a
+ * ld_hashmap_shrink; and ld_hashmap_destroy. Only a mistake of the
+ * program makes such a
  * change: an insert may grow the table, and a removal moves the entries
  * after it back a slot, so the pass would skip entries or give some
  * twice. A new value moves nothing, so the pass still gives each entry
  * once, with the value it holds when the pass reaches it.
  * ld_hashmap_remove of a key the map does not hold changes nothing, and
  * returns false, in a pass as outside one. Each pass also checks, after
- * each call of the caller's function, that the map's generation, which
- * each entry added or removed moves on, but for the removal the pass
- * allows, has not moved, and stops the program with lc_panic, naming the
- * pass's own function, if it has.
+ * each call of the caller's function, and a cursor at each call of
+ * ld_hashmap_next and ld_hashmap_stop, that the map's generation, which
+ * each entry added or removed and each shrink moves on, but for the
+ * removal the pass allows, has not moved, and stops the program with
+ * lc_panic, naming the pass's own function, if it has.
+ *
+ * A pass of a cursor ends when the caller's loop ends it, so passes may
+ * overlap other than one inside another: a cursor begun inside another
+ * cursor's pass may end after it. But a function of the caller's that a
+ * pass calls must end each cursor it begins before it returns, and end
+ * none begun outside it: else the pass that called it stops the program
+ * with lc_panic, naming its own function, as it returns. So a cursor
+ * begun inside remove_if's predicate is over before remove_if removes an
+ * entry, which would move the entries under it. A cursor not stopped
+ * leaves its pass going on, and every change the passes forbid stops the
+ * program until it ends: end with ld_hashmap_stop every cursor whose loop
+ * is left early.
  *
  * The fields of both structs are the map's own: a program reads and
  * writes none of them but through these functions, and ld_hashmap_check
@@ -169,11 +217,11 @@
  * a probe compares, in that order, before it compares any of the key's
  * bytes. How far an entry lies past its home slot, which Robin Hood
  * hashing compares, is not kept, as its slot and its hash give it. The
- * map is 80 bytes on both: seven fields of 8, its 16-byte key, then four
+ * map is 96 bytes on both: seven fields of 8, its 16-byte key, then four
  * flags and two counts of a byte each in the 8 bytes after it: whether it
  * holds its key, whether ld_hashmap_clear's pass is going on, whether its
  * key is the caller's, whether its table's rekey is spent, and the rekeys
- * it made and skipped.
+ * it made and skipped; then its allocator, of 16 bytes.
  *
  * Misuse, and the answer each function gives it, the same in every build
  * but for what LD_PARANOID adds; README.md's "Misuse" gives the rule. An
@@ -190,15 +238,25 @@
  *                                map is as it was. A set of a key it holds
  *                                never grows the table.
  *   No memory                    set of a key the map does not hold:
- *                                LC_ERR_NOMEM; the map is as it was. A set
- *                                of a key it holds allocates nothing. A
- *                                rekey's table: none; the rekey is
- *                                skipped, and the set succeeds.
+ *                                LC_ERR_NOMEM, when the allocator cannot
+ *                                give the key's copy or the table; the map
+ *                                is as it was, and holds no block more. A
+ *                                set of a key it holds allocates nothing.
+ *                                shrink: LC_ERR_NOMEM, when the allocator
+ *                                cannot give the smaller table; the map
+ *                                is as it was. A rekey's table: none; the
+ *                                rekey is skipped, and the set or the
+ *                                shrink succeeds.
+ *   An allocator that is none    create_with and create_keyed_with keep
+ *   of lightc's, as a zeroed     it. The first call that allocates or
+ *   one                          frees through it stops the program, in
+ *                                lightc, by a trap; check traps on it,
+ *                                naming it.
  *   No key from the kernel       set, on a map of ld_hashmap_create with no
  *                                table yet: lc_random_bytes's error; the
  *                                map is as it was. A rekey's key: none;
- *                                the rekey is skipped, and the set
- *                                succeeds.
+ *                                the rekey is skipped, and the set or the
+ *                                shrink succeeds.
  *   A full map                   None: a set of a key the map does not
  *                                hold grows it, or fails as above.
  *   A key the map does not hold  find and remove: false, with *value NULL,
@@ -207,11 +265,24 @@
  *   A change during a pass       A trap, before the call changes anything,
  *                                naming it: set of a key the map does not
  *                                hold, remove of any key but the one
- *                                iterate's function was given, remove_if,
- *                                clear and destroy (Passes, above); and
+ *                                iterate's function was given, or a
+ *                                cursor's loop by next, remove_if, clear,
+ *                                shrink and destroy (Passes, above); and
  *                                inside clear's pass, a set of any key. A
  *                                set of a key it holds is no misuse in
- *                                the passes of iterate and remove_if.
+ *                                the passes of iterate, remove_if and a
+ *                                cursor. A function of a pass that leaves
+ *                                a cursor's pass going on, or ends one
+ *                                begun outside it: a trap as it returns,
+ *                                naming the pass's function.
+ *   A cursor misused             next and stop: a trap, naming the call,
+ *                                on a cursor whose pass is over another
+ *                                map, or over this one made again, and on
+ *                                one not all zero before its first next.
+ *                                next after the pass ended: false again,
+ *                                with no trap. A cursor left going on: no
+ *                                trap of its own, but every change the
+ *                                passes forbid traps until stop ends it.
  *   A broken map, such as a      check: a trap, which names the
  *   count that is not the        invariant that broke. Each pass: a trap,
  *   number of entries            naming its function, when the generation
@@ -222,64 +293,79 @@
  *                                so.
  *   Threads                      One thread at a time, or any number that
  *                                only read, with find, contains, count
- *                                and check; iterate is no read, as it
- *                                records its pass in the map. Calls that
+ *                                and check; iterate, next and stop are no
+ *                                read, as they record their pass in the
+ *                                map. Calls that
  *                                overlap otherwise are a data race:
  *                                undefined, and not detected.
  *   After destroy                Empty, as ld_hashmap_create makes it: it
  *                                may be used, and destroyed, again.
  *   Never made                   Undefined.
  *
- * Promises, for each function: whether it calls lightc's heap, which
- * system calls it may make, whether a signal handler and the child of a
- * raw clone may call it, and which threads may.
+ * Promises, for each function: whether it calls the map's allocator,
+ * which system calls it may make, whether a signal handler and the child
+ * of a raw clone may call it, and which threads may.
  *
- *                  Heap          System calls      Handler, clone  Threads
- *   create         no            none              yes             any
- *   create_keyed   no            none              yes             any
- *   destroy        frees         heap, trap        no              one
- *   set            copies,       heap, getrandom,  no              one
+ *                  Allocator     System calls      Handler, clone  Threads
+ *   create, and    no            none              yes             any
+ *   its _with
+ *   create_keyed,  no            none              yes             any
+ *   and its _with
+ *   destroy        frees         alloc, trap       alloc           one
+ *   set            copies,       alloc, getrandom, no              one
  *                  grows, rekeys trap
  *   find           no            none              yes             readers
- *   remove         frees         heap, trap        no              one
+ *   remove         frees         alloc, trap       alloc           one
  *   contains       no            none              yes             readers
  *   count          no            none              yes             readers
  *   iterate        no            trap              yes, as func    one
- *   remove_if      frees         heap, trap        no              one
- *   clear          frees         heap, trap        no              one
+ *   remove_if      frees         alloc, trap       alloc           one
+ *   clear          frees         alloc, trap       alloc           one
+ *   next, stop     no            trap              yes             one
+ *   shrink         shrinks,      alloc, getrandom, no              one
+ *                  rekeys        trap
  *   check          no            trap              yes             readers
  *
- *   frees      lc_heap_free: of the table and every key's copy in
+ *   frees      lc_allocator_free: of the table and every key's copy in
  *              destroy, of the key's copy in remove, when the map holds
  *              the key, and of the copies of the keys removed in
  *              remove_if and clear.
  *   copies     a set of a key the map does not hold allocates its copy;
- *              a set of a key it holds makes no heap call.
+ *              a set of a key it holds makes no call of the allocator.
  *   grows      it allocates a table of twice the slots, or the first, of
  *              16, and frees the old, when one more entry would fill more
  *              than 3/4 of the slots.
  *   rekeys     a map of ld_hashmap_create allocates a second table of its
  *              size, and frees the old, at the probe bound or the shift
  *              bound (Hostile input, above).
- *   heap       the heap's, as it maps and unmaps memory, when the function
- *              calls it. Neither a signal handler nor the child of a raw
- *              clone may make a heap call (<lightc/heap.h>), so neither
- *              may call a function that may make one.
+ *   shrinks    when a smaller table holds the entries: it allocates that
+ *              table, and frees the old; or, with no entries, frees the
+ *              table. Else no call of the allocator.
+ *   alloc      the allocator's, when the function calls it: the heap's, as
+ *              it maps and unmaps memory; mmap and munmap for pages; none
+ *              for an arena or a buffer. A signal handler or the child of
+ *              a raw clone may call the function only where the
+ *              allocator's kind may be used (<lightc/allocator.h>): never
+ *              with the heap (<lightc/heap.h>) or pages; with an arena or
+ *              a buffer that nothing else uses meanwhile. set may also
+ *              call getrandom, which keeps it from them in any case.
  *   getrandom  lc_random_bytes's, in a map of ld_hashmap_create: at the
  *              set that allocates its first table, after create or
  *              destroy, and at a rekey, which any later set of a key the
- *              map does not hold may make (ld_hashmap_create says what a
- *              seccomp filter makes of it).
+ *              map does not hold, or shrink, may make (ld_hashmap_create
+ *              says what a seccomp filter makes of it).
  *   trap       lc_panic's, to stop the program: on a change a pass does
  *              not allow, on a generation that moved in a pass, on a
- *              broken map in check, and, in a build with LD_PARANOID, in
+ *              cursor misused, on a broken map in check, and, in a build
+ *              with LD_PARANOID, in
  *              each function that may change the map, as it checks it on
  *              return. A write to fd 2 and SIGABRT, which a signal handler
  *              and the child of a raw clone may make.
  *   as func    when the caller's function may be called there too.
  *   one        the one thread that uses the map, while no other call on it
  *              goes on, but those the caller's function makes inside a
- *              pass (Passes, above).
+ *              pass (Passes, above). The loop of a cursor is that
+ *              thread's, between the cursor's calls too.
  *   readers    any number of threads at once, while no function of one
  *              runs on the map.
  *
@@ -299,13 +385,16 @@ typedef struct {
     size_t            capacity;     /* total slots: 0, or a power of two of at least 16 */
     size_t            count;        /* occupied slots */
     uint64_t          generation;   /* moves on with each entry added or removed, but the
-                                       removal a pass allows; a new value does not move it */
+                                       removal a pass allows, and with each shrink; a new
+                                       value does not move it */
     size_t            passes;       /* the passes going on over the map, one inside another */
     size_t            pass_slot;    /* the slot of the entry the one pass of ld_hashmap_iterate
-                                       gave its function, or SIZE_MAX: none, or it was removed */
+                                       gave its function, or of a cursor gave last, or
+                                       SIZE_MAX: none, or it was removed */
     size_t            longest;      /* no entry lies more slots past its home slot: the most any
-                                       did since the table was filled, by a growth or a rekey,
-                                       or emptied, by ld_hashmap_clear; 0 with no table */
+                                       did since the table was filled, by a growth, a shrink
+                                       or a rekey, or emptied, by ld_hashmap_clear; 0 with no
+                                       table */
     uint8_t           hash_key[16]; /* the SipHash key when keyed, else zeros */
     bool              keyed;        /* hash_key is the map's key; always so with entries */
     bool              clearing;     /* ld_hashmap_clear's pass is going on: no change at all */
@@ -313,16 +402,36 @@ typedef struct {
                                        which the map never replaces */
     bool              rekey_spent;  /* the table passed the probe bound or the shift bound, and
                                        had its one rekey, made or skipped */
-    uint8_t           rekeys;       /* rekeys made since the map was made or destroyed */
-    uint8_t           rekeys_skipped; /* rekeys the bounds called for and the map did not make:
-                                       their table or key could not be had, or the key is the
-                                       caller's */
+    uint8_t           rekeys;       /* rekeys made since the map was made, destroyed or shrunk */
+    uint8_t           rekeys_skipped; /* rekeys the bounds called for and the map did not make,
+                                       since it was made, destroyed or shrunk: their table or
+                                       key could not be had, or the key is the caller's */
+    lc_allocator      allocator;    /* where the table and the keys' copies come from: the one
+                                       the map was made with */
 } ld_hashmap;
+
+/* A pass of ld_hashmap_next over a map, which the caller's loop runs. A
+ * cursor all zero, as `ld_hashmap_cursor cursor = {};` makes it, has begun
+ * none. Its fields are the map's to write, as the map's own are: a
+ * program writes them only by zeroing the cursor before its first
+ * ld_hashmap_next. It is 40 bytes on x86_64 and aarch64, and holds no
+ * memory: it needs no destroy, only ld_hashmap_stop when its loop ends
+ * before ld_hashmap_next says false. */
+typedef struct {
+    const ld_hashmap *map;        /* the map of its pass, from the ld_hashmap_next that began it */
+    size_t            start;      /* the empty slot the pass began after, and ends at */
+    size_t            slot;       /* the slot of the entry ld_hashmap_next gave last */
+    uint64_t          generation; /* the map's when the pass began, which it checks at each call */
+    uint32_t          phase;      /* none begun, going on alone or inside another pass, or over */
+} ld_hashmap_cursor;
 
 /*
  * An empty map, which takes its key from the kernel's random pool, with
  * lc_random_bytes, when its first ld_hashmap_set allocates its table.
- * It allocates nothing and makes no system call, and it cannot fail.
+ * Its table and keys' copies will come from lightc's heap: it is
+ * ld_hashmap_create_with of lc_allocator_heap(), so a program that calls
+ * it links the heap. It allocates nothing and makes no system call, and it
+ * cannot fail.
  *
  * Its sets call getrandom, through lc_random_bytes: the set that allocates
  * its first table, for its key, and, at any time after, the set of a key
@@ -337,6 +446,14 @@ typedef struct {
  * of ld_hashmap_create.
  */
 ld_hashmap ld_hashmap_create(void);
+
+/* An empty map as ld_hashmap_create makes it, whose table and keys'
+ * copies will come from allocator, one of lightc's
+ * (<lightc/allocator.h>), which the map keeps: an arena or a buffer must
+ * outlive the map. It allocates nothing and makes no system call, and it
+ * cannot fail: an allocator that is none of lightc's gives a map whose
+ * first allocation traps. */
+ld_hashmap ld_hashmap_create_with(lc_allocator allocator);
 
 /*
  * An empty map that hashes with the caller's 16-byte key, which it copies:
@@ -367,12 +484,20 @@ ld_hashmap ld_hashmap_create(void);
 [[gnu::nonnull(1)]]
 ld_hashmap ld_hashmap_create_keyed(const uint8_t key[16]);
 
+/* An empty map as ld_hashmap_create_keyed makes it, with the caller's
+ * 16-byte key, whose table and keys' copies will come from allocator, as
+ * ld_hashmap_create_with says. It allocates nothing and makes no system
+ * call, and it cannot fail. A NULL key is undefined. */
+[[gnu::nonnull(1)]]
+ld_hashmap ld_hashmap_create_keyed_with(const uint8_t key[16], lc_allocator allocator);
+
 /*
- * Free the map's entries and its keys' copies, and wipe its key, with
- * stores that the compiler keeps. The map is then empty, as
- * ld_hashmap_create makes it: its next ld_hashmap_set takes a new key from
- * the kernel's random pool, even when ld_hashmap_create_keyed made it.
- * It makes no system call but the heap's. Inside a pass over the map it
+ * Free the map's entries and its keys' copies, to its allocator, and wipe
+ * its key, with stores that the compiler keeps. The map is then empty, as
+ * ld_hashmap_create_with makes it, with the same allocator: its next
+ * ld_hashmap_set takes a new key from the kernel's random pool, even when
+ * ld_hashmap_create_keyed made it. It makes no system call but the
+ * allocator's and lc_panic's. Inside a pass over the map it
  * stops the program with lc_panic, and frees nothing (see Passes above).
  * A NULL map is undefined.
  */
@@ -391,7 +516,8 @@ void ld_hashmap_destroy(ld_hashmap *map);
  *
  * A key the map does not hold is copied, and may first make the map
  * allocate a larger table, which it does when one more entry would fill
- * more than 3/4 of the slots. A map of ld_hashmap_create with no table yet
+ * more than 3/4 of the slots, both from the map's allocator. A map of
+ * ld_hashmap_create with no table yet
  * also takes its key from the kernel's random pool, with lc_random_bytes.
  *
  * When the new entry, or one it moves on, then lies further past its home
@@ -410,14 +536,14 @@ void ld_hashmap_destroy(ld_hashmap *map);
  *
  * Returns error 0, or:
  *
- *   LC_ERR_NOMEM  the key's copy or the larger table could not be
- *                 allocated, or the size of a larger table does not fit
- *                 in a size_t
+ *   LC_ERR_NOMEM  the map's allocator could not give the key's copy or the
+ *                 larger table, or the size of a larger table does not
+ *                 fit in a size_t
  *   lc_random_bytes's error, as LC_ERR_PERM or LC_ERR_NOSYS when a
  *                 seccomp filter refuses getrandom
  *
- * On an error the map is as it was: the same table, keys and values, and
- * no key taken. Inside a pass over the map, a set of a key the map does
+ * On an error the map is as it was: the same table, keys and values, no
+ * key taken, and each block it allocated for the set freed. Inside a pass over the map, a set of a key the map does
  * not hold stops the program with lc_panic, and changes nothing, and so
  * does a set of any key inside the pass of ld_hashmap_clear (see Passes
  * above). A NULL map or key is undefined; value may be NULL.
@@ -446,7 +572,7 @@ bool ld_hashmap_find(const ld_hashmap *map, const char *key, void **value);
  * over the map; the pass then goes on as ld_hashmap_iterate says. Removing
  * any other key the map holds inside a pass stops the program with
  * lc_panic, and removes nothing (see Passes above). It allocates nothing,
- * and makes no system call but the heap's and lc_panic's. A NULL map or
+ * and makes no system call but the allocator's and lc_panic's. A NULL map or
  * key is undefined. value is checked for NULL, so it is not declared
  * nonnull: that would let the compiler drop the check.
  */
@@ -507,9 +633,10 @@ void ld_hashmap_iterate(ld_hashmap *map,
  * another pass over the map, it stops the program too, and removes
  * nothing.
  *
- * The map keeps its table, which does not shrink, and its key. It
- * allocates nothing, and makes no system call but the heap's, as it frees
- * the keys' copies, and lc_panic's. It takes time in proportion to the
+ * The map keeps its table, which does not shrink until ld_hashmap_shrink
+ * asks, and its key. It
+ * allocates nothing, and makes no system call but the allocator's, as it
+ * frees the keys' copies, and lc_panic's. It takes time in proportion to the
  * table's capacity. It returns the count, and not an error, because it
  * cannot fail: the count tells the caller how many values it gave up,
  * without counting them in predicate. A NULL map or predicate is
@@ -523,10 +650,12 @@ size_t ld_hashmap_remove_if(ld_hashmap *map,
 /*
  * Remove every entry: call value_free(value) once for each entry, NULL
  * values too, when value_free is not NULL, then free each key's copy.
- * lc_heap_free is such a value_free, for values of the heap.
+ * lc_heap_free is such a value_free, for values of the heap, which need
+ * not be where the map's own blocks come from.
  *
  * The map keeps its table, its slots all empty, and its key, so the sets
  * that follow allocate no table until it fills again and take no new key;
+ * ld_hashmap_shrink frees the table and keeps the key, and
  * ld_hashmap_destroy frees the one and wipes the other. The table keeps
  * its rekey too, spent or not: only a growth gives a new one (see "The
  * probe bound" above). value_free is called before any entry is removed,
@@ -540,9 +669,9 @@ size_t ld_hashmap_remove_if(ld_hashmap *map,
  * program with lc_panic. Called inside another pass over the map, it
  * stops the program too, and removes nothing.
  *
- * It allocates nothing, and makes no system call but the heap's, as it
- * frees the keys' copies, and lc_panic's. It takes time in proportion to
- * the table's capacity. It returns nothing, as it cannot fail and
+ * It allocates nothing, and makes no system call but the allocator's, as
+ * it frees the keys' copies, and lc_panic's. It takes time in proportion
+ * to the table's capacity. It returns nothing, as it cannot fail and
  * ld_hashmap_count before it tells how many entries it removed. A NULL map
  * is undefined. value_free may be NULL, which it checks, so it is not
  * declared nonnull: that would let the compiler drop the check.
@@ -551,11 +680,112 @@ size_t ld_hashmap_remove_if(ld_hashmap *map,
 void ld_hashmap_clear(ld_hashmap *map, void (*value_free)(void *value));
 
 /*
+ * The next entry of the cursor's pass over the map: true, with its key in
+ * *key and its value in *value, or false, with NULL in both, once every
+ * entry the map held when the pass began has been given, once each. A
+ * loop of it gives the entries ld_hashmap_iterate would, in its order,
+ * with no function to call:
+ *
+ *   ld_hashmap_cursor cursor = {};
+ *   const char *key;
+ *   void *value;
+ *   while (ld_hashmap_next(&map, &cursor, &key, &value)) {
+ *       if (done(key, value)) { ld_hashmap_stop(&map, &cursor); break; }
+ *   }
+ *
+ * The cursor's first call begins its pass over the map, under the rules
+ * of ld_hashmap_iterate's (see Passes above), and the call that says false
+ * ends it, as does ld_hashmap_stop. While it goes on, the loop may read the
+ * map, give a key the map holds a new value, with ld_hashmap_set, and
+ * remove the key ld_hashmap_next gave last, with ld_hashmap_remove, when
+ * no other pass over the map is going on; key is the map's own copy, which
+ * that removal frees, so the loop must not use key after it. The pass then
+ * still gives every other entry once, and none twice. Any other change,
+ * or the removal of any other key, stops the program with lc_panic, in
+ * the call that would make it, before it changes anything. A cursor that
+ * is not stopped when its loop is left early keeps its pass going on, and
+ * so every such change refused: end it with ld_hashmap_stop. A cursor
+ * begun inside a pass of ld_hashmap_iterate, ld_hashmap_remove_if or
+ * ld_hashmap_clear, by their function, must end before the function
+ * returns, else the pass stops the program as it returns.
+ *
+ * Over an empty map the first call says false and begins no pass. A
+ * cursor whose pass is over says false again at each call, with no trap:
+ * a new pass takes a cursor set to zero again. Each call checks that the
+ * cursor's pass is over this map, that the map was not made again during
+ * it, and that the map's generation has not moved since the pass began,
+ * and stops the program with lc_panic, naming ld_hashmap_next, when one
+ * does not hold: a cursor of another map, one never set to zero, or a
+ * change made by a path that did not check the passes.
+ *
+ * It allocates nothing and makes no system call but lc_panic's. Over a
+ * whole pass it reads each slot once, so the pass takes time in
+ * proportion to the table's capacity, as ld_hashmap_iterate does, and one
+ * call reads the slots up to the next entry, all of them at most; the
+ * first also looks for the table's first empty slot. A NULL map, cursor or
+ * key is undefined; value may be NULL, when the loop needs no value.
+ */
+[[nodiscard, gnu::nonnull(1, 2, 3)]]
+bool ld_hashmap_next(ld_hashmap *map, ld_hashmap_cursor *cursor, const char **key, void **value);
+
+/*
+ * End the cursor's pass before ld_hashmap_next has said false, as a loop
+ * left early must, so that the map allows the changes a pass forbids
+ * again. On a cursor that has begun no pass, or whose pass is over, it
+ * does nothing but mark the cursor over, so it may be called after any
+ * loop. It checks the cursor as ld_hashmap_next does, and stops the
+ * program with lc_panic, naming ld_hashmap_stop, as that would. It takes
+ * O(1) time, allocates nothing and makes no system call but lc_panic's. A
+ * NULL map or cursor is undefined.
+ */
+[[gnu::nonnull(1, 2)]]
+void ld_hashmap_stop(ld_hashmap *map, ld_hashmap_cursor *cursor);
+
+/*
+ * Give the table back down to the smallest one that holds the map's
+ * entries, no more than 3/4 full: a power of two of at least 16 slots, or
+ * none, when the map holds no entry. Removals never make the table
+ * smaller, so after many keys are removed the map keeps the table of the
+ * most it held, and each pass reads all of its slots; a shrink gives that
+ * memory, and that time, back. It does nothing when no smaller table
+ * would do.
+ *
+ * Each entry moves to the new table by the hash it holds, under the map's
+ * key, which it keeps, so no key is hashed again. The new table has its
+ * own rekey, not spent, as a growth's does, and is held to the probe bound
+ * and the shift bound as a set of a new key is (see "The probe bound"
+ * above): when an entry of it lies past the probe bound, or a stretch
+ * passes the shift bound, as keys placed at random make with a chance
+ * below 2^-50, a map of ld_hashmap_create rekeys, with lc_random_bytes,
+ * and one of ld_hashmap_create_keyed counts its rekey skipped. A rekey
+ * that cannot be done is skipped, and the shrink still succeeds. The
+ * rekeys made and skipped are counted anew from the shrink, as from
+ * destroy. With no entries, the table is freed and the key kept, so the
+ * next set allocates a table of 16 slots and takes no new key.
+ *
+ * Returns error 0, or LC_ERR_NOMEM when the allocator cannot give the
+ * smaller table; the map is then as it was, with no block more. Inside a
+ * pass over the map it stops the program with lc_panic, and changes
+ * nothing, as it moves every entry (see Passes above). Pointers to the
+ * map's copies of its keys stay good; the order of a pass changes.
+ *
+ * It holds the old table and the new at once, and takes time in
+ * proportion to the old table's capacity, and the new's, and a rekey's
+ * when there is one. Over an arena or a buffer, which free nothing until
+ * they are reset, the old table stays, so there a shrink takes more
+ * memory, not less. A NULL map is undefined.
+ */
+[[nodiscard, gnu::nonnull(1)]]
+lc_result ld_hashmap_shrink(ld_hashmap *map);
+
+/*
  * Check the map's invariants: return when each holds, and stop the
  * program with lc_panic, naming ld_hashmap_check and the invariant that
  * does not, when one does not, as a stray write into the map or its table
  * can make. They are, in the order it checks them:
  *
+ *   - Its allocator is one of lightc's: a kind lightc has, with a context
+ *     for an arena or a buffer and none for the heap or pages.
  *   - A map of capacity 0 has no table, no entries and no pass going on
  *     over it, a longest distance of 0, and no rekey spent or counted. One
  *     of a capacity above 0 has a table and its key; the capacity is a
@@ -566,8 +796,9 @@ void ld_hashmap_clear(ld_hashmap *map, void (*value_free)(void *value));
  *     the table's rekey is spent; and the rekeys made and skipped, for it
  *     or for the shift bound, count one for each table that spent its
  *     rekey, so at least 1 when this one has, and at most one for each
- *     table the map has had since it was made or destroyed, of 16 slots up
- *     to its capacity.
+ *     table the map has had since it was made, destroyed or shrunk, each
+ *     larger than the one before, so no more than one for each size from
+ *     16 slots up to its capacity.
  *   - A map with no key has 16 zeros for one, as made and as destroy
  *     wipes it. A map with the caller's key has a key, and made no rekey.
  *   - The passes' marks (see Passes above): the slot of the entry

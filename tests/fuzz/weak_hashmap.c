@@ -40,7 +40,12 @@
  *
  * It wraps ld_hashmap_destroy too, to add up the rekeys made and skipped
  * of each map as it is destroyed, and prints the totals to stderr when
- * the process ends, so a run over the corpus shows that the map rekeyed.
+ * the process ends, so a run over the corpus shows that the map rekeyed;
+ * and ld_hashmap_shrink, which counts a map's rekeys anew from its new
+ * table, so that those made and skipped before a shrink that changed the
+ * table are added up as it returns. A shrink places the keys in a smaller
+ * table, where a pile or a run may pass a bound it did not pass in the
+ * larger one, which rekeys or counts the rekey skipped as a growth does.
  */
 #define TARGET "weak_hashmap"
 #include "model_hashmap.c"
@@ -53,6 +58,8 @@ uint64_t __real_ld_siphash13(const uint8_t key[16], const void *data, size_t len
 uint64_t __wrap_ld_siphash13(const uint8_t key[16], const void *data, size_t length);
 void     __real_ld_hashmap_destroy(ld_hashmap *map);
 void     __wrap_ld_hashmap_destroy(ld_hashmap *map);
+lc_result __real_ld_hashmap_shrink(ld_hashmap *map);
+lc_result __wrap_ld_hashmap_shrink(ld_hashmap *map);
 
 static uint64_t weak_hash(const uint8_t key[16], const void *data, size_t length) {
     uint64_t hash = __real_ld_siphash13(key, data, length);
@@ -78,8 +85,23 @@ void __wrap_ld_hashmap_destroy(ld_hashmap *map) {
     __real_ld_hashmap_destroy(map);
 }
 
+static size_t shrinks_made;
+
+lc_result __wrap_ld_hashmap_shrink(ld_hashmap *map) {
+    size_t skipped;
+    size_t made = ld_hashmap_rekeys(map, &skipped);
+    uint64_t generation = map->generation;
+    lc_result r = __real_ld_hashmap_shrink(map);
+    if (map->generation != generation) {
+        rekeys_made += made;
+        rekeys_skipped += skipped;
+        shrinks_made++;
+    }
+    return r;
+}
+
 [[gnu::destructor]]
 static void print_totals(void) {
-    fprintf(stderr, "%s: %zu maps destroyed, with %zu rekeys made and %zu skipped\n", TARGET, maps_destroyed,
-            rekeys_made, rekeys_skipped);
+    fprintf(stderr, "%s: %zu maps destroyed and %zu tables shrunk, with %zu rekeys made and %zu skipped\n", TARGET,
+            maps_destroyed, shrinks_made, rekeys_made, rekeys_skipped);
 }

@@ -21,6 +21,12 @@
  * only create, the program makes its rings with create, which says
  * nothing: a ring it made counts as made, so the program fails by its
  * first assertion, and a push on a ring that has no buffer returns.
+ * A weak reference takes no object out of liblightdata.a, and init is in
+ * an object of its own from the change that made the containers allocate
+ * through lightc's allocator, src/plain.c, which nothing else here names:
+ * so tests/regress/DS-ringbuf-create-silent.ldflags names it to the
+ * linker as undefined, -Wl,--undefined=ld_ringbuf_init, which takes that
+ * object out where the library has it, and is nothing where it does not.
  *
  * A buffer that cannot be had is one of 2^60 bytes: it fits in a size_t,
  * but no address space of x86_64 or aarch64 holds it.
