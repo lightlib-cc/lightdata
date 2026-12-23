@@ -4,7 +4,7 @@ lightdata is the container library for programs built on lightc, a freestanding 
 
 ## Freestanding
 
-A program on lightc has no C library: lightc starts it, and its system calls are lightc's own. So the library, its suites, its regress programs, the example and the benchmark include no libc header and call no libc function. They use lightc's headers and the compiler's own freestanding ones, such as `<stdint.h>`, `<stddef.h>` and `<stdatomic.h>`. `configure` compiles each with `-ffreestanding`, with `-fstack-protector-strong`, whose canary lightc seeds, and with the hardening flags below, and links each program statically with `-nostdlib`, lightc's linker script, `liblightdata.a` and then `liblightc.a`.
+A program on lightc has no C library: lightc starts it, and its system calls are lightc's own. So the library, its suites, its regress programs, the example and the benchmark include no libc header and call no libc function. They use lightc's headers and the compiler's own freestanding ones, such as `<stdint.h>`, `<stddef.h>` and `<stdatomic.h>`. `configure` compiles each with `-ffreestanding`, with `-fstack-protector-strong`, whose canary lightc seeds, and with the hardening flags below, and with `-fPIE`, and links each program statically with `-nostdlib`, lightc's linker script, `liblightdata.a` and then `liblightc.a`: as a static PIE (`-static-pie`, entering at `_start_pie`, with the script's `-pie` twin) in every mode but tiny, whose programs are static executables, as lightc's own are.
 
 The one exception is the hosted lane, `./configure hosted`, which builds nothing but the fuzz targets of `tests/fuzz/`, with clang against glibc, under ASan, UBSan and libFuzzer, and with `LD_PARANOID`, so that each change a target makes checks the structure; and the threaded tests of `tests/tsan/`, under ThreadSanitizer. It compiles the sources of lightdata that its `hosted_source` lines in `configure` name, unchanged, with the sources of lightc's that they call, `src/allocator.c`, `src/memory.c`, `src/string.c` and `src/random.c`, and lightc's `tests/fuzz/shim.c`, which makes lightc's heap glibc's malloc and its system calls syscall(2), and lightdata's `tests/fuzz/heap_shim.c`, which gives the two functions of lightc's heap that the shim does not, `lc_allocator_heap` and `lc_heap_check_block`, once for each sanitizer. There a fuzz target may use glibc, for its oracle, as `tests/fuzz/model_hashmap.c` uses malloc and snprintf, and a threaded test glibc's threads, as lightc's are not in the lane; a source of the library still may not.
 
@@ -21,7 +21,7 @@ Every object of lightdata's own, in every mode and in the hosted lane, is compil
 
 A system call, a thread primitive or anything else a runtime should give goes into lightc, as a change of lightc's, made and released there, and lightdata uses it once a lightc release has it.
 
-The submodule, `lightc/`, pins a lightc release, v0.2.1, and moves only to another release's tag. `configure` stops on a lightc older than 0.2.1.
+The submodule, `lightc/`, pins a lightc release, v0.2.3, and moves only to another release's tag. `configure` stops on a lightc older than 0.2.3, or one whose `<lightc/version.h>` lacks `LC_HAS_ALLOCATOR`.
 
 ## Names, errors and comments
 

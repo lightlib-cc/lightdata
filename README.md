@@ -54,11 +54,11 @@ Each container that allocates, the array, the hash map and the ring buffer, does
 
 ## Building
 
-lightdata builds on lightc 0.2.1 or newer that has `<lightc/allocator.h>`, which lightc 0.2.3 brings. `configure` finds it as `LIGHTC=/path`, then the submodule `lightc/`, which pins v0.2.1, then a sibling checkout `../lightc/`. It configures and builds only the submodule, in lightdata's mode; another tree must already have its `build/liblightc.a`.
+lightdata builds on lightc 0.2.3 or newer, the first with `<lightc/allocator.h>` (`LC_HAS_ALLOCATOR`). `configure` finds it as `LIGHTC=/path`, then the submodule `lightc/`, which pins v0.2.3, then a sibling checkout `../lightc/`. It configures and builds only the submodule, in lightdata's mode; another tree must already have its `build/liblightc.a`.
 
 ```sh
 git submodule update --init
-./configure debug          # or release (the default), tiny, ubsan; ./configure clean removes build/
+./configure debug          # or release (the default), tiny, ubsan; --pie or --no-pie; ./configure clean removes build/
 ninja                      # build/liblightdata.a, the suites, the regress programs, the example and the benchmark
 ninja test                 # the suites, the regress programs of fixed defects and the example
 ninja bench                # the benchmark
@@ -66,6 +66,8 @@ ninja bench                # the benchmark
 sh ci/headers.sh gcc clang # each public header alone, as C23 and as C17
 CFLAGS=-DLD_PARANOID ./configure ubsan && ninja test   # the paranoid build, below
 ```
+
+The suites, the regress programs, the example and the benchmark link as lightc 0.2.2 and later link their own: static PIEs, which the kernel loads at a random base, but in tiny, which links static executables. `--pie` or `--no-pie` links them as one kind in any freestanding mode, and the submodule is configured with it too. Every object of lightdata's is position-independent code (`-fPIE`), so `liblightdata.a` links into either kind of program.
 
 `configure` compiles every object of lightdata's own, in every mode, with `-fstack-protector-strong`, `-fstack-clash-protection` and `-ftrivial-auto-var-init=zero` (`=pattern` in the hosted lane, so that the fuzzing sees a read of a local never written), and with GCC on aarch64 also with `--param=stack-clash-protection-guard-size=12`, so that a frame larger than a page is touched a page at a time even on a coroutine's stack, whose guard is one page, and the bytes of a local that a path reads before writing them are zeros, never what an earlier call left on the stack. It stops, naming the flag, when the compiler does not take one of them: `-ftrivial-auto-var-init=zero` needs GCC 12 or clang 16, or newer. The flags change lightdata's objects only: lightc's library keeps lightc's flags, and a program's own code those of its own build.
 

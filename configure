@@ -13,6 +13,11 @@
 #                              tests/tsan/ under ThreadSanitizer (see "The
 #                              hosted lane" below)
 #   ./configure clean        — remove build artifacts, the submodule's too
+# A freestanding mode may be given --pie or --no-pie, before or after it,
+# as lightc's configure takes them: --pie links every program as a static
+# PIE, and --no-pie as a static executable at a fixed address. Without
+# either, the programs link as lightc's own do from 0.2.2 on: static PIEs
+# in every mode but tiny, whose programs are static executables.
 #
 # Then, in the tree root:
 #   ninja                    — build the library, build/liblightdata.a, its
@@ -77,7 +82,23 @@ BUILDDIR="build"
 # CDPATH= keeps cd from looking up the path in the caller's CDPATH.
 CDPATH= cd -- "$(dirname -- "$0")"
 
-MODE="${1:-release}"
+# The mode, and --pie or --no-pie, in any order.
+MODE=""
+PIE=""
+for arg in "$@"; do
+    case "$arg" in
+        --pie)    PIE=yes ;;
+        --no-pie) PIE=no ;;
+        *)
+            if [ -n "$MODE" ]; then
+                echo "Two modes: $MODE and $arg"
+                exit 1
+            fi
+            MODE=$arg
+            ;;
+    esac
+done
+MODE=${MODE:-release}
 
 if [ "$MODE" = clean ]; then
     echo "Cleaning ${BUILDDIR}/"
@@ -95,10 +116,16 @@ case "$MODE" in
     debug|release|tiny|ubsan|hosted) ;;
     *)
         echo "Unknown mode: $MODE"
-        echo "Usage: $0 [debug|release|tiny|ubsan|hosted|clean]"
+        echo "Usage: $0 [debug|release|tiny|ubsan|hosted|clean] [--pie|--no-pie]"
         exit 1
         ;;
 esac
+# The hosted lane links against the C library, with its own start, never
+# with lightc's linker scripts: --pie and --no-pie mean nothing there.
+if [ "$MODE" = hosted ] && [ -n "$PIE" ]; then
+    echo "configure: hosted builds the fuzz targets against the C library, which --pie and --no-pie do not apply to"
+    exit 1
+fi
 
 # --- lightdata's version ---
 
@@ -158,20 +185,22 @@ LIGHTC_MINOR=${LIGHTC_VERSION#*.}
 LIGHTC_PATCH=${LIGHTC_MINOR#*.}
 LIGHTC_MINOR=${LIGHTC_MINOR%%.*}
 
-# 0.2.1 is the first lightc with the stack protector's canary and
-# __stack_chk_fail, which every freestanding object here is built to use.
-# The submodule pins 0.2.1.
-if [ $((LIGHTC_MAJOR * 10000 + LIGHTC_MINOR * 100 + LIGHTC_PATCH)) -lt 201 ]; then
-    echo "$LIGHTC is lightc $LIGHTC_VERSION; lightdata needs 0.2.1 or newer"
+# 0.2.3 is the first lightc with <lightc/allocator.h>, the allocator every
+# container is made with, which its version.h announces as
+# LC_HAS_ALLOCATOR. It also has what 0.2.1 brought, the stack protector's
+# canary and __stack_chk_fail, which every freestanding object here is
+# built to use, and what 0.2.2 did, the static PIE start that the programs
+# here link with ("Static PIE or not" below). The submodule pins 0.2.3.
+if [ $((LIGHTC_MAJOR * 10000 + LIGHTC_MINOR * 100 + LIGHTC_PATCH)) -lt 203 ]; then
+    echo "$LIGHTC is lightc $LIGHTC_VERSION; lightdata needs 0.2.3 or newer, the first with"
+    echo "<lightc/allocator.h> (LC_HAS_ALLOCATOR): git submodule update --init, or LIGHTC=/path/to/lightc ./configure"
     exit 1
 fi
-# And <lightc/allocator.h>, the allocator every container is made with,
-# which lightc 0.2.3 brings: a tree of lightc's on its way to 0.2.3 has it
-# before its version says so, so the header is looked for, not the
-# version. The submodule moves to 0.2.3's tag once it is out.
-if [ ! -f "$LIGHTC/include/lightc/allocator.h" ]; then
-    echo "$LIGHTC is lightc $LIGHTC_VERSION, without <lightc/allocator.h>; lightdata needs"
-    echo "lightc 0.2.3 or newer, or a lightc tree that has it: LIGHTC=/path/to/lightc ./configure"
+if ! awk '$1 == "#define" && $2 == "LC_HAS_ALLOCATOR" { found = 1 } END { exit !found }' \
+        "$LIGHTC/include/lightc/version.h" ||
+   [ ! -f "$LIGHTC/include/lightc/allocator.h" ]; then
+    echo "$LIGHTC is lightc $LIGHTC_VERSION, but its <lightc/version.h> does not define LC_HAS_ALLOCATOR"
+    echo "or it has no <lightc/allocator.h>; lightdata needs lightc 0.2.3 or newer, which has both"
     exit 1
 fi
 
@@ -629,12 +658,16 @@ hardening "$CC"
 # What lightc gives a program on it: no C library, and math that gives the
 # same bits on both arches. Each function and variable of the library is in
 # a section of its own, as each of lightc's is, so a program keeps only
-# what it calls. A program links as a static executable with lightc's
-# linker script and the flags of lightc.pc's libs_nopie: a GNU build ID,
-# which the script keeps, and --gc-sections, which keeps only what the
-# program reaches.
-FREESTANDING="-ffreestanding $PROTECT $HARDEN -fno-math-errno -ffp-contract=off -ffunction-sections -fdata-sections${ARCH_FLAGS:+ ${ARCH_FLAGS}}"
-LINK_LIGHTC="-static -no-pie -nostdlib -nostartfiles -nodefaultlibs -Wl,--build-id=sha1 -Wl,--gc-sections"
+# what it calls. Position-independent code, as lightc.pc's cflags_pie
+# gives it and as lightc builds its own, so that liblightdata.a and the
+# programs link into a static PIE and into a static executable alike. GCC
+# and clang make it by default on most distributions, where this changes
+# nothing; it makes it so where they do not. A program links with lightc's
+# linker script and the flags of lightc.pc's libs_pie or libs_nopie ("Static
+# PIE or not" below): a GNU build ID, which the script keeps, and
+# --gc-sections, which keeps only what the program reaches.
+FREESTANDING="-ffreestanding $PROTECT $HARDEN -fno-math-errno -ffp-contract=off -ffunction-sections -fdata-sections -fPIE${ARCH_FLAGS:+ ${ARCH_FLAGS}}"
+LINK_LIGHTC="-nostdlib -nostartfiles -nodefaultlibs -Wl,--build-id=sha1 -Wl,--gc-sections"
 LDSCRIPT="lightc.ld"
 
 case "$MODE" in
@@ -658,7 +691,40 @@ case "$MODE" in
         DESC="ubsan (undefined behavior traps, debug symbols)"
         ;;
 esac
-MODE_LDFLAGS="$LINK_LIGHTC -T $LIGHTC/$LDSCRIPT"
+
+# --- Static PIE or not ---
+
+# lightdata's own programs, the suites, regress programs, example and
+# benchmark, link as lightc 0.2.2 and later link their own, and as lightio
+# links its own (ROADMAP.md, decision D-15): a static PIE, which the kernel
+# loads at a random base, linked with -static-pie and the mode's script's
+# -pie twin, lightc-pie.ld or lightc-tiny-pie.ld, as lightc.pc's libs_pie
+# links one. It enters at _start_pie, which relocates the program before
+# anything else runs and goes on as _start. Or a static executable at a
+# fixed address, with -static -no-pie and lightc.ld or lightc-tiny.ld, as
+# libs_nopie links one. Without --pie or --no-pie every mode links static
+# PIEs but tiny, as lightc's: a static PIE adds a dynamic section, its
+# relocations and their code to every program, which one built to be small
+# does without.
+if [ -z "$PIE" ]; then
+    case "$MODE" in
+        tiny) PIE=no ;;
+        *)    PIE=yes ;;
+    esac
+fi
+if [ "$PIE" = yes ]; then
+    LDSCRIPT="${LDSCRIPT%.ld}-pie.ld"
+    MODE_LDFLAGS="-static-pie -Wl,-e,_start_pie $LINK_LIGHTC -T $LIGHTC/$LDSCRIPT"
+    DESC="$DESC, static PIE"
+    PIE_FLAG="--pie"
+else
+    MODE_LDFLAGS="-static -no-pie $LINK_LIGHTC -T $LIGHTC/$LDSCRIPT"
+    PIE_FLAG="--no-pie"
+fi
+if [ ! -f "$LIGHTC/$LDSCRIPT" ]; then
+    echo "$LIGHTC has no $LDSCRIPT, which this mode links with"
+    exit 1
+fi
 
 # Whether CFLAGS defines LD_PARANOID, as the compiler reads them: the
 # paranoid build, in which the library checks each structure with its
@@ -679,12 +745,12 @@ LINK_DEPS="\$builddir/liblightdata.a $LIGHTC_LIB \$ldscript"
 
 # --- lightc's library ---
 
-# The submodule is configured here, in this mode, with this compiler, and
-# ninja builds its library as a step of lightdata's build. lightc gets
-# none of lightdata's CFLAGS and LDFLAGS.
+# The submodule is configured here, in this mode and the same --pie or
+# --no-pie, with this compiler, and ninja builds its library as a step of
+# lightdata's build. lightc gets none of lightdata's CFLAGS and LDFLAGS.
 LIGHTC_EDGES=""
 if [ "$LIGHTC_KIND" = submodule ]; then
-    if ! (cd "$LIGHTC" && CFLAGS= LDFLAGS= CC="$CC" ./configure "$MODE" > ../"$BUILDDIR"/lightc-configure.log 2>&1); then
+    if ! (cd "$LIGHTC" && CFLAGS= LDFLAGS= CC="$CC" ./configure "$MODE" "$PIE_FLAG" > ../"$BUILDDIR"/lightc-configure.log 2>&1); then
         echo "lightc's configure failed; its output is in $BUILDDIR/lightc-configure.log"
         exit 1
     fi
@@ -702,7 +768,7 @@ build always: phony
 elif [ ! -f "$LIGHTC_LIB" ]; then
     echo "$LIGHTC_LIB does not exist."
     echo "  $LIGHTC is not lightdata's own submodule, so lightdata won't configure or build it."
-    echo "  Build it yourself:   (cd $LIGHTC && ./configure $MODE && ninja build/liblightc.a)"
+    echo "  Build it yourself:   (cd $LIGHTC && ./configure $MODE $PIE_FLAG && ninja build/liblightc.a)"
     echo "  or use the pinned copy:   git submodule update --init"
     exit 1
 fi
@@ -797,7 +863,7 @@ fi
 # --- Generate build.ninja ---
 
 cat > build.ninja << EOF
-# lightdata ${VERSION} — generated by ./configure ${MODE}. Do not edit.
+# lightdata ${VERSION} — generated by ./configure ${MODE} ${PIE_FLAG}. Do not edit.
 # Mode: ${DESC}${PARANOID}
 # Arch: ${ARCH}
 # lightc: ${LIGHTC}, ${LIGHTC_VERSION} (${LIGHTC_HOW})
