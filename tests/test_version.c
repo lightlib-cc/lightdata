@@ -6,8 +6,8 @@
  * numbers, in decimal, with dots between them; ld_version() is the three
  * as one number, with the minor and the patch under 100 so that no two
  * versions share it; and the ABI tag is ld_abi_MAJOR_MINOR of the same
- * numbers. Each feature macro of 0.0.1 is defined, as 0.0.1's number, 199,
- * and what it covers is there, with the type it has here: the names and
+ * numbers. Each feature macro of 0.1.0 is defined, as 0.1.0's number,
+ * 10099, and what it covers is there, with the type it has here: the names and
  * types are checked as this file compiles, the values as it runs. A macro
  * keeps its value once its release is out.
  *
@@ -33,7 +33,7 @@ _Static_assert(LD_VERSION_MINOR < 100 && LD_VERSION_PATCH < 100,
 
 #if !defined(LD_HAS_ARRAY) || !defined(LD_HAS_HASHMAP) || !defined(LD_HAS_LIST) || \
     !defined(LD_HAS_RINGBUF) || !defined(LD_HAS_SORT)
-#error "<lightdata/version.h> lacks a feature macro of lightdata 0.0.1"
+#error "<lightdata/version.h> lacks a feature macro of lightdata 0.1.0"
 #endif
 
 /* What each covers, by its type. */
@@ -100,12 +100,12 @@ static void test_each_feature_macro_is_its_releases_number(void) {
     TEST_ASSERT(is_release_number(LD_HAS_LIST));
     TEST_ASSERT(is_release_number(LD_HAS_RINGBUF));
     TEST_ASSERT(is_release_number(LD_HAS_SORT));
-    /* 0.0.1's, which each keeps. */
-    TEST_ASSERT_EQ(LD_HAS_ARRAY, 199);
-    TEST_ASSERT_EQ(LD_HAS_HASHMAP, 199);
-    TEST_ASSERT_EQ(LD_HAS_LIST, 199);
-    TEST_ASSERT_EQ(LD_HAS_RINGBUF, 199);
-    TEST_ASSERT_EQ(LD_HAS_SORT, 199);
+    /* 0.1.0's, which each keeps. */
+    TEST_ASSERT_EQ(LD_HAS_ARRAY, 10099);
+    TEST_ASSERT_EQ(LD_HAS_HASHMAP, 10099);
+    TEST_ASSERT_EQ(LD_HAS_LIST, 10099);
+    TEST_ASSERT_EQ(LD_HAS_RINGBUF, 10099);
+    TEST_ASSERT_EQ(LD_HAS_SORT, 10099);
 }
 
 /* #if takes each macro, as a program may test it. */

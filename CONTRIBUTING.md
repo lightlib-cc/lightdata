@@ -35,9 +35,13 @@ The submodule, `lightc/`, pins a lightc release, v0.2.3, and moves only to anoth
 
 The version is written in one place, `include/lightdata/version.h`, as `LD_VERSION_MAJOR`, `_MINOR` and `_PATCH`. `LD_VERSION_STRING`, `ld_version()` and the ABI tag are made from them, and `configure` reads them from there. A tree between two releases says the last one, and the release commit sets the next. A release that changes the layout of a struct, or the form of a function, raises the minor version, and with it the ABI tag, `ld_abi_MAJOR_MINOR`, which `src/version.c` defines: a program built with the headers of one minor version then does not link with the library of another. A patch release keeps the ABI.
 
+README's "Versions" gives the rule a program relies on, and a change keeps it. While lightdata is 0.x, a change that removes or renames a function, changes the form of one, or changes the layout of a struct goes only into a minor release. A patch release fixes defects and may add a function or a macro, and changes none of those. A change says in `CHANGELOG.md`, in the section of the release it goes into, what it adds, changes or fixes, and, under that section's "Upgrading", what a program must change for it. lightdata has no snapshot of its API yet, so that section is the one record of a change of the API, and a review checks it against the headers' diff.
+
 Each public header includes `<lightdata/version.h>`, and has a feature macro there, `LD_HAS_<NAME>`, named as the header is. A new structure's header adds its macro, with the number of the release that brings it, as `version.h` says, and `tests/test_version.c` checks that value once the release is out, as the macro keeps it from then on. `ninja test` runs `tests/version.sh`, which fails when a header lacks its macro or its include of `version.h`, or a macro names no header, and which links a program with a header and a library of two minor versions to see that they do not link; `tests/test_version.c` checks that the macros agree with each other.
 
 ## Fixing a defect
+
+A defect that could affect security is reported as `SECURITY.md` says, and stays out of every committed file, commit message, issue and pull request until it is fixed: the commit that fixes it is the first to describe it, and carries its regress program.
 
 A fixed defect gets a regress program, `tests/regress/<id>.c`, named by the defect's id, which has only letters, digits and dashes; an id that came from lightc keeps the id it had there. The program is written as a suite is, with lightc's `tests/test.h`, and has no wait without a bound. Its tests assert the defect's symptom, so it fails while the defect is there and passes once it is fixed. The comment at its top says what the code must do, the contract that the defect broke, then what went wrong and what the fix changed: it describes the defect in terms of that contract, not of how to make use of it.
 
@@ -58,7 +62,7 @@ Each structure has a model target, `model_WHAT`: `model_hashmap`, `model_array`,
 ./configure hosted && ninja
 sh ci/fuzz.sh fuzz NAME 600 build/fuzz-run/NAME        # fuzz it for ten minutes
 sh ci/fuzz.sh merge NAME build/fuzz-run/NAME/merged    # fold what it found into its corpus
-ninja hosted-test                                      # every target over its corpus, as CI does
+ninja hosted-fuzz                                      # every target over its corpus, as CI does
 ```
 
 `ci/fuzz.sh` says what each command does, and `configure`, under "The hosted lane", how the lane is built.

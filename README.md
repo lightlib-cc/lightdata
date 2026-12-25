@@ -2,7 +2,7 @@
 
 Containers for programs built on lightc: a growable array, a hash map, a doubly linked list, a ring buffer and an in-place sort, under the prefix `ld_`.
 
-Only `ld_sort` is ready for use. The array, the hash map, the list and the ring buffer will change before 0.1.0, in their interfaces as well as in their code.
+0.1.0 is the first release, and each of the five is ready for use. Each header says what its functions do with each kind of misuse, what hostile input can cost them and what they promise, and the suites, a regress program for each defect fixed, a checker for each structure, a model of each that the fuzzing drives every night, and CI on x86_64 and aarch64 hold them to it. While lightdata is 0.x, a minor release may still change the API and the ABI, as "Versions" below says. `CHANGELOG.md` says what each release changed, and `SECURITY.md` how to report a defect privately.
 
 | Header                  | What it gives                                                                                                                                                                             |
 | ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -15,6 +15,16 @@ Only `ld_sort` is ready for use. The array, the hash map, the list and the ring 
 A function that can fail returns lightc's `lc_result` or `lc_result_ptr`, whose `.error` is 0 on success, and each result that must be checked is `[[nodiscard]]`.
 
 `<lightdata/version.h>`, which every header includes, gives the version, `LD_VERSION_MAJOR`, `_MINOR`, `_PATCH`, `LD_VERSION_STRING` and `ld_version()`, and a feature macro for each header, such as `LD_HAS_SORT`, which a program may test with `#ifdef` or `#if`. Each object compiled with it refers to the ABI tag `ld_abi_MAJOR_MINOR`, which `liblightdata.a` defines, so a program built with the headers of one minor version does not link with the library of another.
+
+## Versions
+
+The version is MAJOR.MINOR.PATCH. While lightdata is 0.x:
+
+- A minor release, such as 0.2.0, may change the API and the ABI: it may rename or remove a function, change the form of one, or change the layout of a struct, as each struct's fields are visible, though private. Its ABI tag changes with it, so a program built with the headers of an earlier minor version does not link with its library, and is built again. Its section of `CHANGELOG.md` says, under "Upgrading", each change a program must act on, and what to write in its place.
+- A patch release, such as 0.1.1, fixes defects and may add a function or a macro. It changes no layout and the form of no function, and removes nothing, so it keeps the ABI tag, and a program built with the headers of an earlier patch release of the same minor version links with its library and works.
+- A feature macro, once its release is out, keeps its value and what it covers. It goes only with what it covers, in a minor release.
+
+lightdata has no snapshot of its API yet, as lightc has in its `api/`. Until it does, the "Upgrading" part of each release's section of `CHANGELOG.md` is where a change of the API is written: for 0.1.0, every change since lightc's copies of these containers.
 
 ## Misuse
 
@@ -60,7 +70,7 @@ lightdata builds on lightc 0.2.3 or newer, the first with `<lightc/allocator.h>`
 git submodule update --init
 ./configure debug          # or release (the default), tiny, ubsan; --pie or --no-pie; ./configure clean removes build/
 ninja                      # build/liblightdata.a, the suites, the regress programs, the example and the benchmark
-ninja test                 # the suites, the regress programs of fixed defects and the example
+ninja test                 # the suites, the regress programs of fixed defects, the example, and the checks of version.h and of a program over pages alone
 ninja bench                # the benchmark
 ./configure hosted && ninja hosted-test   # the fuzz targets, with clang against glibc, over their corpora, and the threaded tests under ThreadSanitizer
 sh ci/headers.sh gcc clang # each public header alone, as C23 and as C17
