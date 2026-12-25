@@ -1,0 +1,813 @@
+#!/bin/sh
+# tests/fuzz/seeds.sh — write the hand-made seed inputs of the fuzz targets.
+#
+# Usage: sh tests/fuzz/seeds.sh DIR
+#
+# Writes DIR/WHAT/SEED for each target, WHAT being the name of its corpus,
+# as hashmap for model_hashmap: a few inputs of the form the comment at the top of
+# the target gives, that reach each of its operations and the cases that
+# matter. The committed corpus, tests/fuzz/corpus/WHAT/, is these seeds and
+# what fuzzing found, minimized with libFuzzer's -merge=1:
+# `sh ci/fuzz.sh merge NAME DIR...` makes it again from them, itself and
+# the directories given. A target that joins the lane adds a block here,
+# or none when it starts from a corpus of files, as of a format's samples.
+
+set -eu
+[ $# -eq 1 ] || { echo "usage: sh tests/fuzz/seeds.sh DIR" >&2; exit 2; }
+out=$1
+
+# b N...: the bytes of the numbers given, 0 to 255.
+b() {
+    for v in "$@"; do
+        printf "\\$(printf '%03o' "$v")"
+    done
+}
+# u16 N, u32 N: a number, little-endian.
+u16() { b $(($1 & 255)) $(($1 >> 8 & 255)); }
+u32() { b $(($1 & 255)) $(($1 >> 8 & 255)) $(($1 >> 16 & 255)) $(($1 >> 24 & 255)); }
+# u64 LO HI: a 64-bit number from its two 32-bit halves.
+u64() { u32 "$1"; u32 "$2"; }
+# t TEXT: the text's bytes.
+t() { printf '%s' "$1"; }
+
+# seed WHAT NAME: the file of seed NAME of corpus WHAT, made empty.
+seed() {
+    mkdir -p "$out/$1"
+    file="$out/$1/$2"
+    : > "$file"
+}
+
+# --- model_hashmap: operations (see model_hashmap.c) ---
+#
+# Kinds: 0 SET (a key, a value byte, NULL when 0 modulo 8), 1 FIND,
+# 2 CONTAINS, 3 REMOVE (a key each), 4 ITERATE (a byte, where to stop),
+# 5 ITERATE_REMOVE (8 bytes, which keys to remove; the others get new
+# values), 6 FILL (a base and a count), 7 DESTROY (a byte, even for a map
+# of ld_hashmap_create, odd for one of ld_hashmap_create_keyed with the 16
+# bytes after it as its key), 8 REMOVE_IF (8 bytes, which keys to remove;
+# the others get new values), 9 CLEAR (a byte, odd for a value_free, even
+# for none), 10 NEXT (a byte, where to stop, then 8 bytes, which keys to
+# remove; of the others every fourth runs a whole cursor's pass inside,
+# and the rest get new values), 11 SHRINK (a byte, from 0xC0 up the heap
+# refusing the shrink's first allocation when it is even, its second when
+# odd). A key is a byte, odd for "k" and a byte's
+# number, even for (byte >> 1) % 17 bytes of the input. The first map is
+# of the caller's key 00 01 .. 0f.
+#
+# A SET's value byte from 0xF8 up has the heap refuse the set's first
+# allocation, the key's copy, when its bit 1 is clear (0xF8, 0xF9, 0xFC,
+# 0xFD), or its second, a new table or a rekey's, when it is set (0xFA,
+# 0xFB, 0xFE, 0xFF).
+
+seed hashmap basics
+{
+    b 0 1 1 1          # SET k1
+    b 0 1 2 8          # SET k2 to NULL
+    b 0 6; t abc; b 1  # SET "abc"
+    b 1 1 1            # FIND k1
+    b 1 1 2            # FIND k2: NULL, but there
+    b 2 1 2            # CONTAINS k2
+    b 2 1 3            # CONTAINS k3
+    b 0 1 1 1          # SET k1 again
+    b 3 1 1            # REMOVE k1
+    b 3 1 1            # REMOVE k1 again
+    b 1 6; t abc       # FIND "abc"
+    b 0 0 1            # SET ""
+    b 1 0              # FIND ""
+    b 4 0              # ITERATE
+    b 7 0              # DESTROY, to a map of ld_hashmap_create
+    b 1 1 2            # FIND k2 after DESTROY
+} >> "$file"
+
+seed hashmap growth
+{
+    b 6 0 200          # FILL f0 to f199
+    b 4 0              # ITERATE
+    b 4 5              # ITERATE, stopping after 5
+    b 3 1 7            # REMOVE k7, not there
+    b 6 100 200        # FILL f100 to f299, half of them again
+    b 5; u64 0x55555555 0x55555555   # ITERATE_REMOVE every other one
+    b 4 0
+    b 5; u64 0xffffffff 0xffffffff   # ITERATE_REMOVE all
+    b 4 0
+    b 7 0
+} >> "$file"
+
+seed hashmap churn
+{
+    i=0
+    while [ $i -lt 64 ]; do
+        b 0 1 $i 1
+        b 3 1 $(((i * 7) % 64))
+        i=$((i + 1))
+    done
+    b 4 0
+} >> "$file"
+
+seed hashmap kinds
+{
+    b 6 0 100          # FILL f0 to f99, in the first map, of key 00 01 .. 0f
+    b 7 1              # DESTROY, to a map of the key ff fe .. f0
+    i=255
+    while [ $i -ge 240 ]; do b $i; i=$((i - 1)); done
+    b 6 0 100          # FILL again: the same keys, placed otherwise
+    b 3 1 7            # REMOVE k7, not there
+    b 3 4; t f0        # REMOVE f0
+    b 4 0              # ITERATE
+    b 7 0              # DESTROY, to a map of ld_hashmap_create
+    b 0 1 1 1          # SET k1: it takes its key
+    b 6 50 100         # FILL f50 to f149
+    b 7 2              # DESTROY, to another map of ld_hashmap_create
+    b 6 0 200          # FILL: its key must not be the one before
+    b 5; u64 0x0f0f0f0f 0x0f0f0f0f   # ITERATE_REMOVE some
+    b 7 3              # DESTROY, to a map of the caller's key, which the
+    b 0 1 2 1          # input's end cuts short: 00 01 02 01, then zeros
+} >> "$file"
+
+seed hashmap bulk
+{
+    b 6 0 200          # FILL f0 to f199
+    b 0 1 9 0          # SET k9 to NULL
+    b 8; u64 0x33333333 0x33333333   # REMOVE_IF some
+    b 4 0              # ITERATE
+    b 8; u64 0 0       # REMOVE_IF none
+    b 9 1              # CLEAR, with a value_free: k9's NULL among them
+    b 4 0              # ITERATE the empty table
+    b 6 0 100          # FILL again: the same table, the same key
+    b 8; u64 0xffffffff 0xffffffff   # REMOVE_IF all
+    b 9 1              # CLEAR an empty map
+    b 0 1 1 1          # SET k1
+    b 9 0              # CLEAR, with no value_free
+    b 7 0              # DESTROY, to a map of ld_hashmap_create
+    b 9 1              # CLEAR a map with no table
+    b 8; u64 0xffffffff 0xffffffff   # REMOVE_IF of a map with no table
+} >> "$file"
+
+seed hashmap pass-removals
+{
+    # Many keys of a few home slots, in runs that wrap past the table's
+    # end, each removed inside a pass, by turns.
+    b 6 0 12           # FILL f0 to f11: 12 keys in 16 slots
+    b 5; u64 0x00000001 0   # ITERATE_REMOVE the first given
+    b 5; u64 0x00000002 0   # the second
+    b 5; u64 0x00000aaa 0   # every other one
+    b 6 12 9           # FILL f12 to f20, to 12 keys again
+    b 5; u64 0x00000fff 0   # ITERATE_REMOVE all
+    b 6 0 96           # FILL f0 to f95: 96 keys in 128 slots
+    b 5; u64 0x92492492 0x24924924   # ITERATE_REMOVE every third
+    b 8; u64 0x92492492 0x24924924   # REMOVE_IF every third of the rest
+    b 4 0
+} >> "$file"
+
+seed hashmap overwrites
+{
+    # Sets of keys the map holds at the growth threshold, 12 keys in 16
+    # slots, where a set of a new key grows the table and theirs must not;
+    # then new values inside passes.
+    b 6 0 11           # FILL f0 to f10
+    b 0 1 5 0          # SET k5 to NULL: 12 keys
+    b 0 1 5 1          # SET k5 again: an overwrite
+    b 1 1 5            # FIND k5
+    b 6 0 11           # FILL f0 to f10 again: each an overwrite
+    b 0 1 5 0          # SET k5 to NULL again
+    b 1 1 5            # FIND k5: NULL, but there
+    b 5; u64 0 0       # ITERATE_REMOVE none: every key gets new values
+    b 8; u64 0x00000001 0   # REMOVE_IF the first given; the others get new values
+    b 3 1 5            # REMOVE k5
+    b 3 1 5            # REMOVE k5 again
+    b 4 0              # ITERATE
+} >> "$file"
+
+# run N: the 3 bytes of the key "r" and N, below 2^14, as 7 bits a byte,
+# each with its high bit set, so no byte is 0. Under weak_hashmap's hash
+# (tests/fuzz/weak_hashmap.c), in a map whose key's first byte is even, as
+# the first map's is, its home slot is N in every table of more slots;
+# under model_hashmap's, it is a key like any other. With more bytes after
+# it, to an odd length, it is another key of the same home slot.
+run() { b 114 $((128 | ($1 >> 7 & 127))) $((128 | ($1 & 127))); }
+
+seed hashmap shift-run
+{
+    # 1,300 keys, of home slots 0 to 1,299 under weak_hashmap's hash, each
+    # in its home slot in a table of 2,048 slots; then one more of home
+    # slot 0, which moves the 1,299 after slot 0 on a slot, into a stretch
+    # past the shift bound, and the first map, of the caller's key, notes
+    # its rekey skipped. Then that key removed, which moves them back, and
+    # set again.
+    i=0
+    while [ $i -lt 1300 ]; do
+        b 0 6; run $i; b 1     # SET "r" and i
+        i=$((i + 1))
+    done
+    b 0 10; run 0; t zz; b 1   # SET another key of home slot 0
+    b 3 10; run 0; t zz        # REMOVE it
+    b 0 10; run 0; t zz; b 1   # SET it again
+    b 1 6; run 650             # FIND one of the run
+    b 8; u64 0x11111111 0x11111111   # REMOVE_IF some
+    b 4 0                      # ITERATE
+} >> "$file"
+
+seed hashmap shift-run-random-key
+{
+    # As shift-run, in a map of ld_hashmap_create, whose key from the
+    # kernel lays out the run, or not, as its first byte is even or odd:
+    # where it does, the map rekeys at the key that passes the shift bound.
+    b 7 0                      # DESTROY, to a map of ld_hashmap_create
+    i=0
+    while [ $i -lt 1300 ]; do
+        b 0 6; run $i; b 1
+        i=$((i + 1))
+    done
+    b 0 10; run 0; t zz; b 1
+    b 3 10; run 0; t zz
+    b 4 0
+} >> "$file"
+
+seed hashmap shift-stretch
+{
+    # Keys of home slots 0, 0, 1, 2 and on, set in that order: each lies a
+    # slot past its home but the first, in one stretch, and no set moves an
+    # entry; the set that makes the stretch longer than the shift bound
+    # notes the rekey skipped. Then the first key removed, which moves the
+    # stretch back, each entry to its home slot.
+    b 0 6; run 0; b 1          # SET "r" and 0
+    b 0 10; run 0; t zz; b 1   # SET another key of home slot 0
+    i=1
+    while [ $i -lt 1200 ]; do
+        b 0 6; run $i; b 1
+        i=$((i + 1))
+    done
+    b 3 6; run 0               # REMOVE the first
+    b 0 6; run 0; b 1          # SET it again
+    b 4 0
+} >> "$file"
+
+seed hashmap refusals
+{
+    b 0 1 1 249        # SET k1, its copy refused: no memory
+    b 2 1 1            # CONTAINS k1: not there
+    b 0 1 1 250        # SET k1, its table refused: no memory
+    b 0 1 1 1          # SET k1
+    b 0 1 1 251        # SET k1 again: an overwrite, which allocates nothing
+    b 6 0 11           # FILL f0 to f10: 12 entries, all a table of 16 holds
+    b 0 1 2 254        # SET k2, the table of 32 refused: no memory
+    b 0 1 2 252        # SET k2, its copy refused: no memory
+    b 0 1 2 2          # SET k2
+    b 7 0              # DESTROY, to a map of ld_hashmap_create
+    b 0 1 3 250        # SET k3, its first table refused: no memory, and no key
+    b 0 1 3 3          # SET k3
+    b 4 0
+} >> "$file"
+
+seed hashmap cursor
+{
+    b 6 0 100                          # FILL f0 to f99
+    b 10 0; u64 0 0                    # NEXT: every key, new values, and passes inside
+    b 10 10; u64 0 0                   # NEXT, stopped after 10
+    b 10 0; u64 0x55555555 0x55555555  # NEXT, removing every other key it gives
+    b 10 7; u64 0xffffffff 0xffffffff  # NEXT, removing 7, then stopped
+    b 10 0; u64 0xffffffff 0xffffffff  # NEXT, removing every key
+    b 10 0; u64 0 0                    # NEXT of an empty map: no pass
+    b 0 1 1 1                          # SET k1
+    b 10 1; u64 1 0                    # NEXT: k1 removed, then stopped
+    b 4 0
+} >> "$file"
+
+seed hashmap shrink
+{
+    b 6 0 200                          # FILL f0 to f199: 512 slots
+    b 5; u64 0xfffffffe 0xffffffff     # ITERATE_REMOVE all but every 64th: 4 left
+    b 11 192                           # SHRINK, its table refused: no memory
+    b 11 193                           # SHRINK, its second allocation refused: there is none
+    b 11 0                             # SHRINK again: 16 slots already, nothing
+    b 6 0 100                          # FILL: it grows again
+    b 9 0                              # CLEAR
+    b 11 0                             # SHRINK of no entries: no table
+    b 0 1 1 1                          # SET k1: a table again
+    b 10 0; u64 0 0
+    b 7 0                              # DESTROY, to a map of ld_hashmap_create
+    b 11 0                             # SHRINK of a map with no table
+    b 6 0 100                          # FILL f0 to f99
+    b 3 4; t f0                        # REMOVE f0
+    b 8; u64 0xfffffff0 0xffffffff     # REMOVE_IF most
+    b 11 0                             # SHRINK
+    b 4 0
+} >> "$file"
+
+seed hashmap shrink-pile
+{
+    # Under weak_hashmap, keys of even length pile up in slot 0 under the
+    # first map's key: f100 to f299, 200 of them, then half removed, and
+    # the shrink to 256 slots, where the 100 left lie past the probe bound,
+    # notes the rekey skipped; a map of ld_hashmap_create whose key piles
+    # them rekeys, or skips the rekey whose table the heap refuses.
+    b 6 100 200                        # FILL f100 to f299
+    b 5; u64 0x55555555 0x55555555     # ITERATE_REMOVE every other: 100 left
+    b 11 0                             # SHRINK to 256 slots
+    b 11 193                           # SHRINK again: nothing
+    b 7 0                              # DESTROY, to a map of ld_hashmap_create
+    b 6 100 200
+    b 5; u64 0x55555555 0x55555555
+    b 11 193                           # SHRINK, a rekey's table refused
+    b 10 0; u64 0 0
+} >> "$file"
+
+# --- diff_siphash: a key, an offset and a message (see diff_siphash.c) ---
+#
+# 16 bytes of key, a byte whose low 3 bits are the offset of the key and
+# the message in their blocks, then the message, of any length: each of
+# its prefixes of 0 to 256 bytes is hashed, and the whole of it.
+
+# bytes FIRST COUNT: COUNT bytes, FIRST, FIRST + 1, .. modulo 256.
+bytes() {
+    i=0
+    while [ $i -lt "$2" ]; do
+        b $((($1 + i) & 255))
+        i=$((i + 1))
+    done
+}
+
+seed siphash empty
+seed siphash key-only
+bytes 0 16 >> "$file"
+seed siphash short
+{ bytes 0 16; b 3; bytes 0 7; } >> "$file"
+seed siphash words
+{ bytes 16 16; b 5; bytes 100 64; } >> "$file"
+seed siphash long
+{ bytes 200 16; b 7; bytes 1 300; } >> "$file"
+
+# --- model_array: operations (see model_array.c) ---
+#
+# Kinds: 0 PUSH (an element), 1 POP (a byte, odd for out in the buffer,
+# at the offset of a u32 after it, even for a block), 2 GET (an index),
+# 3 INSERT (an index, an element), 4 REMOVE (an index), 5 RESERVE (a
+# byte, modulo 6: 0 small, 1 past the capacity, 2 at the heap's budget,
+# 3 at SIZE_MAX / size, 4 at SIZE_MAX / 2, 5 at SIZE_MAX; then a u32, a few
+# either side), 6 CLEAR, 7 FILL (a count), 8 DESTROY, 9 CREATE (a byte,
+# the size: 0 1 2 3 4 5 7 8 12 16 24 33 64 72 100 129, by its value modulo
+# 16), 10 HEAP_FAIL, 11 APPEND (a range), 12 INSERT_RANGE (an index, a
+# range), 13 REMOVE_RANGE (an index, a count), 14 SWAP_REMOVE (an index),
+# 15 SHRINK. An element is a byte, modulo 4: 0 or 1 a new one, 2
+# element (a u16) modulo the count, 3 the bytes at offset (a u32) of the
+# buffer. An index is a byte, modulo 4: 0 or 1 (a u16) modulo the count,
+# 2 the count and (a u16) modulo 3, 3 SIZE_MAX less (a u16) modulo 3. A
+# range is a byte, modulo 5: 0 or 1 new elements, 2 the array's own from
+# element (a u32) modulo the count and 1, 3 from offset (a u32) of the
+# buffer, 4 at UINTPTR_MAX less (a u32) modulo 64; the u32 comes before
+# the count. A count is a byte, modulo 8: 0 none, 1 to 3 one and (a u16)
+# modulo 16, 4 (a u16) modulo 400, 5 the heap's budget in elements less
+# 1, and (a u16) modulo 4, 6 SIZE_MAX / size, one past it when (a u16) is
+# odd, 7 SIZE_MAX less (a u16) modulo 4. The first array is of 8-byte
+# elements.
+
+seed array basics
+{
+    b 0 0              # PUSH
+    b 0 0              # PUSH
+    b 2 0; u16 1       # GET 1
+    b 2 2; u16 0       # GET at the count: NULL
+    b 2 3; u16 0       # GET at SIZE_MAX: NULL
+    b 3 0; u16 0; b 0  # INSERT at 0
+    b 3 2; u16 0; b 0  # INSERT at the count
+    b 3 2; u16 1; b 0  # INSERT past the count: LC_ERR_INVAL
+    b 4 0; u16 1       # REMOVE 1
+    b 4 2; u16 0       # REMOVE at the count: LC_ERR_INVAL
+    b 4 3; u16 0       # REMOVE at SIZE_MAX: LC_ERR_INVAL
+    b 1 0              # POP
+    b 6                # CLEAR
+    b 1 0              # POP of an empty array: false
+    b 8                # DESTROY
+    b 0 0              # PUSH after DESTROY
+    b 8                # DESTROY
+    b 8                # DESTROY again
+} >> "$file"
+
+seed array growth
+{
+    b 7 8              # FILL 8: the first buffer, full
+    b 0 0              # PUSH: 16
+    b 7 200            # FILL 200: 32, 64, 128 and 256
+    b 5 0; u32 10      # RESERVE 10: no growth
+    b 5 1; u32 1000    # RESERVE past the capacity
+    b 5 2; u32 2       # RESERVE 8,192 of 8 bytes: the heap's budget, whole
+    b 5 2; u32 3       # RESERVE 8,193: past it, refused
+    b 5 3; u32 2       # RESERVE SIZE_MAX / 8: its size does not fit
+    b 5 4; u32 2       # RESERVE SIZE_MAX / 2
+    b 5 5; u32 0       # RESERVE SIZE_MAX
+    b 6                # CLEAR: the buffer kept
+    b 7 20             # FILL 20
+    b 9 0              # CREATE, of 0-byte elements
+    b 5 0; u32 0       # RESERVE 0: LC_ERR_INVAL
+    b 0 0              # PUSH: LC_ERR_INVAL
+    b 3 0; u16 0; b 0  # INSERT: LC_ERR_INVAL
+    b 1 0              # POP: false
+    b 9 15             # CREATE, of 129-byte elements
+    b 5 2; u32 2       # RESERVE at the heap's budget
+    b 7 255            # FILL 255
+    b 7 255            # FILL 255: to the budget, then refused
+} >> "$file"
+
+seed array alias
+{
+    b 7 5              # FILL 5
+    b 0 2; u16 1       # PUSH element 1
+    b 0 3; u32 3       # PUSH the bytes across slots 0 and 1
+    b 3 0; u16 0; b 2; u16 4    # INSERT at 0 element 4, in the tail
+    b 3 0; u16 2; b 3; u32 60   # INSERT at 2 the bytes at 60, full: a growth
+    b 1 0              # POP: the slot past the count holds it
+    b 0 3; u32 64      # PUSH the slot just popped
+    b 1 0              # POP
+    b 3 0; u16 1; b 3; u32 68   # INSERT at 1 the bytes across the count
+    b 1 1; u32 0       # POP into the buffer, at 0
+    b 1 1; u32 4       # POP into the buffer, across two slots
+    b 1 1; u32 56      # POP into the slot popped
+    b 6                # CLEAR
+    b 0 3; u32 8       # PUSH the bytes CLEAR left
+    b 3 0; u16 0; b 3; u32 9    # INSERT at 0 the bytes across 1 and 2
+} >> "$file"
+
+seed array sizes
+{
+    i=0
+    while [ $i -lt 16 ]; do
+        b 9 $i             # CREATE of each size
+        b 7 9              # FILL 9: a growth
+        b 3 0; u16 3; b 3; u32 7    # INSERT at 3 the bytes at 7
+        b 3 0; u16 0; b 2; u16 8    # INSERT at 0 the last element
+        b 4 0; u16 0       # REMOVE 0
+        b 1 1; u32 5       # POP into the buffer at 5
+        b 2 0; u16 2       # GET 2
+        b 5 3; u32 3       # RESERVE past SIZE_MAX / size
+        i=$((i + 1))
+    done
+} >> "$file"
+
+seed array nomem
+{
+    b 10               # HEAP_FAIL
+    b 0 0              # PUSH: the first growth refused
+    b 0 0              # PUSH
+    b 7 7              # FILL 7: full
+    b 10               # HEAP_FAIL
+    b 3 0; u16 0; b 0  # INSERT at 0: refused
+    b 10               # HEAP_FAIL
+    b 5 0; u32 4       # RESERVE 4: no growth, so the heap stays armed
+    b 4 0; u16 0       # REMOVE 0
+    b 0 2; u16 2       # PUSH element 2: no growth
+    b 5 1; u32 100     # RESERVE past the capacity: refused
+    b 5 1; u32 100     # RESERVE again
+    b 10               # HEAP_FAIL
+    b 8                # DESTROY: no allocation, so it stays armed
+    b 0 0              # PUSH: refused
+} >> "$file"
+
+seed array ranges
+{
+    b 11 0; u32 0; b 1; u16 4          # APPEND 5 new: a buffer of 8
+    b 11 2; u32 0; b 1; u16 4          # APPEND its own 5, across a growth to 16
+    b 11 2; u32 3; b 1; u16 15         # APPEND 16 from element 3, past the buffer's end
+    b 12 0; u16 2; b 2; u32 1; b 1; u16 6        # INSERT_RANGE at 2 its own 7 from 1, across a growth
+    b 12 0; u16 0; b 3; u32 13; b 1; u16 2       # INSERT_RANGE at 0 the 3 from byte 13
+    b 13 0; u16 1; b 1; u16 3          # REMOVE_RANGE of 4 at 1
+    b 13 2; u16 0; b 1; u16 0          # REMOVE_RANGE of 1 at the count
+    b 13 0; u16 0; b 7; u16 0          # REMOVE_RANGE of SIZE_MAX at 0
+    b 14 0; u16 0                      # SWAP_REMOVE 0
+    b 14 2; u16 0                      # SWAP_REMOVE at the count
+    b 15                               # SHRINK: 15 of 32
+    b 11 0; u32 0; b 1; u16 0          # APPEND 1: a growth from 15, to 30
+    b 15                               # SHRINK to 16
+    b 6 15                             # CLEAR, SHRINK: the buffer freed
+    b 11 0; u32 0; b 0; u16 0          # APPEND none
+    b 13 0; u16 0; b 0; u16 0          # REMOVE_RANGE of none
+    b 7 9                              # FILL 9
+    b 12 2; u16 0; b 2; u32 9; b 1; u16 3        # INSERT_RANGE at the count of 4 from its spare capacity
+} >> "$file"
+
+seed array range-wraps
+{
+    b 7 20                             # FILL 20
+    b 11 0; u32 0; b 6; u16 1          # APPEND SIZE_MAX / 8 + 1: its size wraps
+    b 11 0; u32 0; b 6; u16 0          # APPEND SIZE_MAX / 8, from no memory
+    b 11 0; u32 0; b 7; u16 0          # APPEND SIZE_MAX
+    b 11 4; u32 10; b 1; u16 3         # APPEND 4 from 10 bytes below the top: wraps
+    b 11 4; u32 63; b 1; u16 3         # APPEND 4 from 63 bytes below the top: none
+    b 11 0; u32 0; b 5; u16 0          # APPEND the budget's elements: no memory
+    b 12 0; u16 0; b 0; u32 0; b 6; u16 1        # INSERT_RANGE whose size wraps
+    b 12 3; u16 0; b 0; u32 0; b 1; u16 0        # INSERT_RANGE at SIZE_MAX
+    b 10                               # HEAP_FAIL
+    b 11 0; u32 0; b 1; u16 15         # APPEND 16: its growth refused
+    b 10 15                            # HEAP_FAIL, SHRINK: refused
+    b 15                               # SHRINK
+    b 9 0                              # CREATE of size 0
+    b 11 0; u32 0; b 1; u16 1          # APPEND to elements of size 0
+    b 12 0; u16 0; b 0; u32 0; b 1; u16 1        # INSERT_RANGE of them
+    b 15                               # SHRINK: nothing
+} >> "$file"
+
+# --- model_list: operations (see model_list.c) ---
+#
+# Kinds: 0 PUSH_FRONT, 1 PUSH_BACK (a list, a node), 2 REMOVE (a node, a
+# list for a node not linked), 3 POP_FRONT, 4 POP_BACK (a list), 5
+# NODE_INIT, 6 ZERO (a node), 7 INIT (a list), 8 REMOVE_SAFE (a list, 8
+# bytes, which nodes to remove), 9 INSERT_BEFORE, 10 INSERT_AFTER (a
+# list, a place, a node), 11 SPLICE (a list, which the other is spliced
+# into, a place: 0 modulo 4 for the back, else before the node at the
+# byte divided by 4). A list is a byte, even for A and odd for
+# B; a node a byte, modulo 128; a place a byte, modulo the list's length. The pool's even nodes start zeroed, its
+# odd ones never initialized; a push of a node that is not ready pushes
+# the next that is.
+
+seed list basics
+{
+    b 0 0 0            # PUSH_FRONT A 0
+    b 1 0 2            # PUSH_BACK A 2
+    b 1 1 4            # PUSH_BACK B 4
+    b 0 0 6            # PUSH_FRONT A 6
+    b 3 0              # POP_FRONT A: 6
+    b 4 1              # POP_BACK B: 4
+    b 4 1              # POP_BACK B, empty: NULL
+    b 2 2 0            # REMOVE 2, from A
+    b 2 2 1            # REMOVE 2, not linked, from B: nothing
+    b 3 0              # POP_FRONT A: 0
+    b 3 0              # POP_FRONT A, empty: NULL
+} >> "$file"
+
+seed list ready
+{
+    b 0 0 1            # PUSH_FRONT A 1, never initialized: 2 instead
+    b 5 1              # NODE_INIT 1
+    b 0 0 1            # PUSH_FRONT A 1
+    b 6 3              # ZERO 3
+    b 1 1 3            # PUSH_BACK B 3
+    b 5 3              # NODE_INIT 3, in B: nothing
+    b 2 1 0            # REMOVE 1
+    b 2 3 0            # REMOVE 3
+    b 1 0 3            # PUSH_BACK A 3
+    b 4 0              # POP_BACK A
+} >> "$file"
+
+seed list init-again
+{
+    i=0
+    # 20 nodes in A
+    while [ $i -lt 20 ]; do b 1 0 $((i * 2)); i=$((i + 1)); done
+    b 7 0              # INIT A: the 20 keep their links, out of both
+    b 1 0 0            # PUSH_BACK A 0: not ready, so another
+    b 5 2              # NODE_INIT 2
+    b 1 1 2            # PUSH_BACK B 2
+    b 6 4              # ZERO 4
+    b 0 1 4            # PUSH_FRONT B 4
+    b 7 1              # INIT B
+    b 7 1              # INIT B again, empty
+    b 3 0              # POP_FRONT A
+} >> "$file"
+
+seed list remove-safe
+{
+    i=0
+    while [ $i -lt 30 ]; do b $((i % 2)) 0 $((i * 2)); i=$((i + 1)); done
+    b 8 0; u64 0x55555555 0x55555555   # every other one
+    b 8 0; u64 0x00000001 0            # the first
+    b 8 0; u64 0 0x80000000            # the 64th, past the end
+    b 8 0; u64 0xffffffff 0xffffffff   # all
+    b 8 1; u64 0xffffffff 0xffffffff   # all of an empty list
+} >> "$file"
+
+seed list churn
+{
+    i=0
+    while [ $i -lt 64 ]; do
+        b $((i % 2)) $((i % 3 == 0)) $((i * 2))   # push onto A or B
+        b 2 $(((i * 14) % 128)) 0                 # REMOVE another, where it is
+        i=$((i + 1))
+    done
+    b 3 0; b 4 0; b 3 1; b 4 1
+} >> "$file"
+
+seed list insert-splice
+{
+    b 1 0 0  1 0 2  1 0 4              # PUSH_BACK 0, 2 and 4 onto A
+    b 9 0 0 6                          # INSERT_BEFORE A's first: 6
+    b 10 0 3 8                         # INSERT_AFTER A's last: 8
+    b 10 0 1 10                        # INSERT_AFTER A's second: 10
+    b 9 1 0 12                         # INSERT_BEFORE in B, which is empty: nothing
+    b 1 1 14  1 1 16                   # PUSH_BACK 14 and 16 onto B
+    b 11 0 0                           # SPLICE B into A, at its back
+    b 11 1 0                           # SPLICE A into B, which is empty
+    b 11 0 1                           # SPLICE B into A, which is empty: at its back
+    b 1 1 18                           # PUSH_BACK 18 onto B
+    b 11 0 5                           # SPLICE B into A, before its second
+    b 11 0 6                           # SPLICE B, empty, into A: nothing
+    b 11 1 2                           # SPLICE A into B
+    b 9 1 9 20                         # INSERT_BEFORE B's first: 20
+    b 4 1 3 1                          # POP_BACK, POP_FRONT of B
+    b 8 1; u64 0x55555555 0x55555555   # REMOVE_SAFE of B
+} >> "$file"
+
+# --- model_ringbuf: operations (see model_ringbuf.c) ---
+#
+# Kinds: 0 PUSH, 1 POP, 2 PEEK, 3 FILL (a count), 4 DRAIN (a count), 5
+# CLEAR, 6 INIT (a byte, the size: 0 1 2 3 4 7 8 16 24 33 64 100, by its
+# value modulo 12; a byte, modulo 6: 0 small, 1 a power of 2 or one
+# either side, 2 at the heap's budget, 3 at SIZE_MAX / 2, 4 past the
+# elements whose size fits, 5 SIZE_MAX; then a u16), 7 DESTROY, 8 ZERO,
+# 9 ADVANCE (a byte: head and tail at SIZE_MAX less it), 10 HEAP_FAIL,
+# 11 PUSH_N, 12 POP_N (a count), 13 RESERVE, 14 PEEK_SPAN (a byte: the
+# elements to commit or release, modulo the span and 1). A count is a
+# byte, modulo 6: 0 none, 1 or 2 one and (a u16) modulo the capacity and
+# 4, 3 (a u16) modulo 300, 4 SIZE_MAX / size, one past it when (a u16) is
+# odd, 5 SIZE_MAX less (a u16) modulo 4.
+# The first ring is of 8-byte elements and capacity 4.
+
+seed ringbuf basics
+{
+    b 0 0 2 1 2        # PUSH, PUSH, PEEK, POP, PEEK
+    b 0 0 0            # PUSH three: full
+    b 0                # PUSH: LC_ERR_FULL
+    b 2 1 1 1 1        # PEEK, POP all
+    b 1 2              # POP and PEEK of an empty ring
+    b 3 9 4 9          # FILL, DRAIN
+    b 0 0 5            # PUSH two, CLEAR
+    b 2 1              # PEEK, POP: empty
+    b 7 1 2 0 7        # DESTROY; POP, PEEK, PUSH of no buffer; DESTROY
+} >> "$file"
+
+seed ringbuf wrap
+{
+    i=0
+    while [ $i -lt 20 ]; do
+        b 3 3 2 4 2 2 0 2   # FILL 3, PEEK, DRAIN 2, PEEK, PUSH, PEEK
+        i=$((i + 1))
+    done
+    b 6 1 1; u16 5      # INIT of 1-byte elements, capacity 32
+    b 3 255 4 255
+    b 6 11 0; u16 1     # INIT of 100-byte elements, capacity 1
+    b 0 0 2 1 1         # PUSH, PUSH: full, PEEK, POP, POP
+} >> "$file"
+
+seed ringbuf init
+{
+    b 6 0 0; u16 5      # INIT of size 0: LC_ERR_INVAL
+    b 0 1               # PUSH (not made), POP
+    b 6 6 0; u16 0      # INIT of 8 bytes, min 0: capacity 1
+    b 6 6 1; u16 10     # min 1023: capacity 1024
+    b 6 6 1; u16 266    # min 1025: 2048
+    b 6 6 2; u16 1      # min 8192: the heap's budget, whole
+    b 6 6 2; u16 2      # min 8193: past it, refused
+    b 6 6 3; u16 0      # min SIZE_MAX / 2: its size does not fit
+    b 6 6 3; u16 1      # min SIZE_MAX / 2 + 1: the same
+    b 6 6 3; u16 2      # min SIZE_MAX / 2 + 2: above the bound
+    b 6 2 4; u16 0      # 2-byte elements, min 2^62: 2^63 bytes, refused
+    b 6 3 4; u16 0      # 3-byte elements: the size does not fit
+    b 6 6 5; u16 0      # min SIZE_MAX
+    b 10                # HEAP_FAIL
+    b 6 6 0; u16 7      # INIT: refused
+    b 6 6 0; u16 7      # INIT
+    b 3 9               # FILL
+    b 8                 # ZERO, after DESTROY
+    b 0 1 2 7           # PUSH, POP, PEEK, DESTROY of a zeroed ring
+} >> "$file"
+
+seed ringbuf spans
+{
+    b 13 2              # RESERVE: 4 slots from 0; commit 2
+    b 14 1              # PEEK_SPAN: 2 from 0; release 1
+    b 13 9              # RESERVE: 2 slots, to the end; commit none
+    b 13 2              # RESERVE: commit 2, the tail round the end
+    b 13 1              # RESERVE: 1 slot, at 0; commit it: full
+    b 13 1              # RESERVE of a full ring: NULL and 0
+    b 14 5              # PEEK_SPAN: 3 from 1, to the end; release 1
+    b 14 2              # PEEK_SPAN: 2 to the end; release them
+    b 14 1              # PEEK_SPAN: 1 at 0; release it
+    b 14 1              # PEEK_SPAN of an empty ring: NULL and 0
+    b 11 1; u16 9       # PUSH_N 2
+    b 11 2; u16 6       # PUSH_N 7: 2 taken, full
+    b 12 1; u16 2       # POP_N 3
+    b 12 3; u16 200     # POP_N 200: 1 given
+    b 11 4; u16 1       # PUSH_N SIZE_MAX / 8 + 1: its size wraps
+    b 11 4; u16 0       # PUSH_N SIZE_MAX / 8: 4 taken
+    b 12 5; u16 0       # POP_N SIZE_MAX: its size wraps
+    b 12 4; u16 0       # POP_N SIZE_MAX / 8: 4 given
+    b 9 1               # ADVANCE to SIZE_MAX - 1
+    b 11 1; u16 3       # PUSH_N 4: the tail past SIZE_MAX
+    b 14 9              # PEEK_SPAN: 2, to the end
+    b 12 1; u16 2       # POP_N 3
+    b 6 9 1; u16 4      # INIT of 33-byte elements, capacity 16
+    b 13 7 13 255 14 4 14 255
+    b 11 3; u16 100     # PUSH_N 100: to full
+    b 7                 # DESTROY
+    b 12 1; u16 3       # POP_N of no buffer: none
+    b 14 0              # PEEK_SPAN of no buffer: NULL and 0
+    b 11 1; u16 3       # PUSH_N of no buffer: not made, as it traps
+} >> "$file"
+
+seed ringbuf advance
+{
+    b 9 0               # ADVANCE: head and tail at SIZE_MAX
+    b 3 4 2             # FILL 4: the tail past SIZE_MAX; PEEK
+    b 4 2 2             # DRAIN 2, PEEK
+    b 3 2 4 9 2         # FILL 2, DRAIN all, PEEK
+    b 9 2               # ADVANCE to SIZE_MAX - 2
+    b 0 0 0 0 0 2 1 2   # PUSH 4, and one too many; PEEK, POP, PEEK
+    b 5                 # CLEAR
+    b 6 9 1; u16 4      # INIT of 33-byte elements, capacity 16
+    b 9 7               # ADVANCE to SIZE_MAX - 7
+    b 3 20 4 3 3 20 4 20
+} >> "$file"
+
+# --- model_sort: sorts (see model_sort.c) ---
+#
+# Kinds: 0 SORT, 1 CHAOS, then: the comparison, a byte (SORT's, modulo
+# 7: 0 memcmp, 1 memcmp reversed, 2 the first byte, 3 the last byte, 4 the
+# first byte's class, 5 all equal, 6 memcmp's sign as INT32_MIN and
+# INT32_MAX; CHAOS's, modulo 6: 0 by chance, 1 rock, paper and scissors,
+# 2 before both ways, 3 after both ways, 4 each before itself, 5 memcmp
+# turning round); a byte, the class's modulus or the calls before memcmp
+# turns, eight to one; a u64, the seed of chance; a byte, the size: 1 2 3
+# 4 5 7 8 9 12 15 16 17 24 31 32 33 64 100, by its value modulo 18; a
+# u16, the count, modulo 41, or with its two high bits set, of as many as
+# fit; a byte, base's offset past 16 bytes; a byte, the layout (0 from the
+# input, 1 rising, 2 falling, 3 all equal, 4 a few values, 5 rising then
+# falling, 6 rising with a few swapped); a byte, modulo 7, plus 2: how
+# few values, or how many swaps; then the elements' bytes for layout 0, or
+# two u16s for each swap of layout 6. 2 NOTHING: a byte (below). At most
+# 16 sorts an input.
+
+# one_sort KIND HOW SIZE COUNT LAYOUT: a sort with these and a seed of 1,
+# a parameter of 3, base 5 bytes past a 16-byte boundary, and 6 values or
+# swaps.
+one_sort() { b "$1" "$2" 3; u64 1 0; b "$3"; u16 "$4"; b 5 "$5" 4; }
+
+seed sort orders
+{
+    o=0
+    while [ $o -lt 4 ]; do
+        one_sort 0 $o 6 40 1; one_sort 0 $o 6 40 2
+        one_sort 0 $o 6 40 3; one_sort 0 $o 2 40 4
+        o=$((o + 1))
+    done
+} >> "$file"
+
+seed sort more-orders
+{
+    o=4
+    while [ $o -lt 7 ]; do
+        one_sort 0 $o 6 40 1; one_sort 0 $o 6 40 2
+        one_sort 0 $o 6 40 3; one_sort 0 $o 2 40 4
+        o=$((o + 1))
+    done
+} >> "$file"
+
+seed sort layouts
+{
+    one_sort 0 0 6 $((0xC000 + 1024)) 1   # 1,024 8-byte elements, rising
+    one_sort 0 0 6 $((0xC000 + 1024)) 2   # falling
+    one_sort 0 0 6 $((0xC000 + 1024)) 3   # all equal
+    one_sort 0 4 6 $((0xC000 + 1024)) 4   # a few values, a few classes
+    one_sort 0 1 5 $((0xC000 + 1000)) 5   # rising then falling, reversed
+    one_sort 0 0 6 $((0xC000 + 500)) 6    # rising, with 6 pairs swapped:
+    u16 0; u16 499; u16 1; u16 2; u16 7; u16 400; u16 250; u16 251
+    u16 30; u16 31; u16 100; u16 300
+    one_sort 0 2 0 40 0; bytes 7 40       # 1-byte elements from the input
+    one_sort 0 0 17 9 0; bytes 3 900      # 100-byte elements from the input
+} >> "$file"
+
+seed sort sizes
+{
+    i=0
+    while [ $i -lt 9 ]; do one_sort 0 0 $i 33 2; i=$((i + 1)); done
+} >> "$file"
+
+seed sort more-sizes
+{
+    i=9
+    while [ $i -lt 18 ]; do one_sort 0 0 $i 33 2; i=$((i + 1)); done
+} >> "$file"
+
+seed sort chaos
+chaos() {
+    c=$1
+    while [ $c -lt $2 ]; do
+        one_sort 1 $c 6 40 1                  # 40 of 8 bytes, rising
+        one_sort 1 $c 2 $((0xC000 + 100)) 0   # 100 of 3 bytes, from the input
+        bytes $c 300
+        one_sort 1 $c 6 $((0xC000 + 1000)) 2  # 1,000 of 8 bytes, falling
+        c=$((c + 1))
+    done
+}
+chaos 0 3 >> "$file"
+
+seed sort more-chaos
+chaos 3 6 >> "$file"
+
+# NOTHING's byte: modulo 3, count 0, count 1 or size 0; shifted right by
+# 2, modulo 5, the size, 0 1 8 SIZE_MAX / 2 SIZE_MAX, or the count, 0 1 2
+# 1000 SIZE_MAX; and 128 for a NULL base. Each of the 15, with an array.
+seed sort nothing
+for spec in 0 6 9 12 18 1 4 10 13 16 2 5 8 14 17; do b 2 $spec; done >> "$file"
+
+seed sort nothing-null
+for spec in 0 6 9 12 18 1 4 10 13 16 2 5 8 14 17; do
+    b 2 $((128 + spec))
+done >> "$file"

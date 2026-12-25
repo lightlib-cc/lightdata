@@ -1,0 +1,187 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Every freestanding mode on both arches, against the pinned lightc, which
+  # configure builds in the same mode: configure, build, then ninja test,
+  # which runs the suites on lightc's tests/test.h, the regress programs of
+  # fixed defects and the example, which checks its own results. ninja also
+  # builds the benchmark, which no cell runs. CFLAGS=-Werror makes every
+  # warning of lightdata's fail the cell; lightc's build gets none of it.
+  # configure builds lightdata's objects with its hardening flags, which it
+  # prints, and fails the cell if the compiler does not take one.
+  build:
+    name: ${{ matrix.runner == 'ubuntu-24.04-arm' && 'aarch64' || 'x86_64' }} ${{ matrix.cc }} ${{ matrix.mode }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        mode: [debug, release, tiny, ubsan]
+        cc: [gcc-14]
+    env:
+      CC: ${{ matrix.cc }}
+      CFLAGS: -Werror
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      # apt asks a mirror that doesn't answer for 30 s three times, unless
+      # told otherwise.
+      - name: Install the toolchain
+        run: |
+          echo 'Acquire::Retries "3"; Acquire::http::Timeout "30"; Acquire::https::Timeout "30";' |
+            sudo tee /etc/apt/apt.conf.d/80-lightdata-ci > /dev/null
+          sudo apt-get update
+          sudo apt-get install -y ninja-build ${{ matrix.cc }}
+      - name: Configure
+        run: ./configure ${{ matrix.mode }}
+      - name: Build
+        run: ninja
+      - name: Test
+        run: ninja test
+
+  # The paranoid build: LD_PARANOID makes each call that may change a
+  # structure check it as it returns, with ld_array_check, ld_hashmap_check,
+  # ld_list_check or ld_ringbuf_check, so a test that breaks a structure
+  # stops at the call that broke it. Built in the ubsan mode, so that the
+  # sanitizer watches the checks too, on x86_64. ninja test runs the
+  # suites, the regress programs and the example; ninja regress runs the
+  # regress programs alone, as a change to the manifest's edges would show.
+  # A test too slow with a check after every change makes fewer changes
+  # under LD_PARANOID, and says so.
+  paranoid:
+    name: x86_64 gcc-14 ubsan with LD_PARANOID
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CC: gcc-14
+      CFLAGS: -Werror -DLD_PARANOID
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - name: Install the toolchain
+        run: |
+          echo 'Acquire::Retries "3"; Acquire::http::Timeout "30"; Acquire::https::Timeout "30";' |
+            sudo tee /etc/apt/apt.conf.d/80-lightdata-ci > /dev/null
+          sudo apt-get update
+          sudo apt-get install -y ninja-build gcc-14
+      - name: Configure
+        run: ./configure ubsan
+      - name: Build
+        run: ninja
+      - name: Test
+        run: ninja test
+      - name: Regress programs
+        run: ninja regress
+
+  # The hosted lane on both arches: the fuzz targets of tests/fuzz/, built
+  # with clang against glibc under ASan, UBSan and libFuzzer and with
+  # LD_PARANOID and the hardening flags (./configure hosted adds both, to
+  # lightdata's objects), each run over its committed corpus once, as ninja
+  # hosted-fuzz does. That takes seconds, and each input of a corpus
+  # reached a path of the code that no other did when fuzzing found it, so
+  # a change that breaks one fails here, on its push. ci/fuzz.sh annotates
+  # a target that fails with the failure's first line, and says how to
+  # fuzz one. Then the threaded tests of tests/tsan/, under
+  # ThreadSanitizer, as ninja hosted-tsan runs them, also when a fuzz
+  # target failed: a data race fails the cell, and so does a
+  # ThreadSanitizer that does not run, which ci/tsan.sh finds with a
+  # program that races on purpose before it runs the tests.
+  hosted:
+    name: ${{ matrix.runner == 'ubuntu-24.04-arm' && 'aarch64' || 'x86_64' }} clang hosted (fuzz corpora under ASan and UBSan, threads under TSan)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    env:
+      CC: clang
+      CFLAGS: -Werror
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      # clang, and compiler-rt's runtimes, which hold libFuzzer and the
+      # sanitizers.
+      - name: Install the toolchain
+        run: |
+          echo 'Acquire::Retries "3"; Acquire::http::Timeout "30"; Acquire::https::Timeout "30";' |
+            sudo tee /etc/apt/apt.conf.d/80-lightdata-ci > /dev/null
+          sudo apt-get update
+          sudo apt-get install -y ninja-build clang libclang-rt-18-dev
+      # AddressSanitizer's runtime has trouble when the kernel places
+      # mappings with more than 28 random bits, as the aarch64 runners'
+      # does: clang 18's runs itself again without them. ThreadSanitizer's
+      # needs its shadow memory at fixed places in the address space, and
+      # has the same trouble. This prints how many there are, then lowers
+      # them. The runners let only root read the setting.
+      - name: Fewer random bits for the sanitizers
+        run: |
+          sudo sysctl vm.mmap_rnd_bits
+          sudo sysctl -w vm.mmap_rnd_bits=28
+      - name: Build
+        id: build
+        run: |
+          clang --version | head -n 1
+          ./configure hosted
+          ninja
+      - name: Run each target over its corpus
+        run: ninja hosted-fuzz
+      - name: Run the threaded tests under ThreadSanitizer
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: ninja hosted-tsan
+      - name: Upload the logs
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: hosted-logs-${{ matrix.runner }}
+          path: |
+            build/fuzz/*.check.log
+            build/tsan/*.log
+          if-no-files-found: warn
+          retention-days: 30
+
+  # Each public header alone, with each compiler, as C23 and as C17: GCC 14,
+  # GCC 13 (the runner's gcc, which compiles as C23 only), clang, and on
+  # x86_64 the aarch64 cross compiler.
+  headers:
+    name: Headers (${{ matrix.runner == 'ubuntu-24.04-arm' && 'aarch64' || 'x86_64' }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            packages: gcc-14 clang gcc-aarch64-linux-gnu
+            compilers: gcc-14 gcc clang aarch64-linux-gnu-gcc
+          - runner: ubuntu-24.04-arm
+            packages: gcc-14 clang
+            compilers: gcc-14 gcc clang
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - name: Install the compilers
+        run: |
+          echo 'Acquire::Retries "3"; Acquire::http::Timeout "30"; Acquire::https::Timeout "30";' |
+            sudo tee /etc/apt/apt.conf.d/80-lightdata-ci > /dev/null
+          sudo apt-get update
+          sudo apt-get install -y ${{ matrix.packages }}
+      - name: Check
+        run: sh ci/headers.sh ${{ matrix.compilers }}

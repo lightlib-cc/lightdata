@@ -1,0 +1,16 @@
+-std=c23
+-ffreestanding
+-Wall
+-Wextra
+-Wpedantic
+-Iinclude
+-Ilightc/include
+-I../lightc/include
+-Ilightc/tests
+-I../lightc/tests
+-Ilightc/tests/fuzz
+-I../lightc/tests/fuzz
+-Ilightc/examples
+-I../lightc/examples
+-Ilightc/bench
+-I../lightc/bench
