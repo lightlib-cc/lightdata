@@ -1,0 +1,125 @@
+/*
+ * test_pages_only.c — every container that allocates, made over lightc's
+ * pages alone, in a program that links no heap.o.
+ *
+ * ld_array_create_with, ld_hashmap_create_with,
+ * ld_hashmap_create_keyed_with and ld_ringbuf_init_with take the
+ * allocator of pages, lc_allocator_pages(), which is inline in
+ * <lightc/allocator.h>; the plain make functions, which use the heap, are
+ * in src/plain.c, which this program does not call, and lightc's
+ * allocator reaches the heap only through weak references. So nothing
+ * here names a function of lightc's heap.o, and the program links none of
+ * it: lc_allocator_heap and three functions of heap.o, declared below as
+ * weak references of this program's own, are 0. A weak reference takes
+ * no object out of liblightc.a, so they change nothing it links.
+ * tests/heap_free.sh checks the same with nm, from outside.
+ *
+ * Each container is used through its life over pages: made, filled past
+ * a few growths, checked, emptied and destroyed, and made again.
+ */
+
+#include "test.h"
+#include <lightc/allocator.h>
+#include <lightc/format.h>
+#include <lightdata/array.h>
+#include <lightdata/hashmap.h>
+#include <lightdata/ringbuf.h>
+
+#pragma weak lc_allocator_heap
+[[gnu::weak]] lc_result_ptr lc_heap_allocate(size_t size);
+[[gnu::weak]] void lc_heap_free(void *ptr);
+[[gnu::weak]] void lc_heap_check_block(const void *ptr, size_t size);
+
+static const uint8_t map_key[16] = {
+    0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+};
+
+/* The program links no heap.o: each of its functions is 0 here. */
+static void test_no_heap_is_linked(void) {
+    TEST_ASSERT(lc_allocator_heap == NULL);
+    TEST_ASSERT(lc_heap_allocate == NULL);
+    TEST_ASSERT(lc_heap_free == NULL);
+    TEST_ASSERT(lc_heap_check_block == NULL);
+}
+
+static void test_array_over_pages(void) {
+    ld_array arr = ld_array_create_with(sizeof(uint64_t), lc_allocator_pages());
+    for (int round = 0; round < 2; round++) {
+        for (uint64_t i = 0; i < 5000; i++) TEST_REQUIRE_PTR_OK(ld_array_push(&arr, &i));
+        ld_array_check(&arr);
+        TEST_ASSERT_EQ(ld_array_count(&arr), (size_t)5000);
+        for (uint64_t i = 0; i < 5000; i++) TEST_ASSERT_EQ(*(uint64_t *)ld_array_get(&arr, i), i);
+        uint64_t front = 77;
+        TEST_REQUIRE_PTR_OK(ld_array_insert(&arr, 0, &front));
+        TEST_ASSERT_EQ(*(uint64_t *)ld_array_get(&arr, 0), (uint64_t)77);
+        TEST_ASSERT_OK(ld_array_remove(&arr, 0));
+        TEST_ASSERT_OK(ld_array_reserve(&arr, 20000));
+        TEST_ASSERT_EQ(*(uint64_t *)ld_array_get(&arr, 4999), (uint64_t)4999);
+        ld_array_destroy(&arr);
+        ld_array_check(&arr);
+        TEST_ASSERT_EQ(arr.allocator.kind, (uint32_t)LC_ALLOCATOR_PAGES);   /* kept through destroy */
+    }
+}
+
+/* n keys "k000000" on, each with the value n + 1, then each found. */
+static void map_life(ld_hashmap *map) {
+    char key[16];
+    for (int round = 0; round < 2; round++) {
+        for (uintptr_t i = 0; i < 300; i++) {
+            lc_format fmt = lc_format_start(key, sizeof key);
+            lc_format_add_text(&fmt, "k");
+            lc_format_add_unsigned_padded(&fmt, i, 6, '0');
+            lc_format_finish(&fmt);
+            TEST_REQUIRE_OK(ld_hashmap_set(map, key, (void *)(i + 1)));
+        }
+        ld_hashmap_check(map);
+        TEST_ASSERT_EQ(ld_hashmap_count(map), (size_t)300);
+        void *value;
+        TEST_ASSERT(ld_hashmap_find(map, "k000123", &value));
+        TEST_ASSERT(value == (void *)124);
+        TEST_ASSERT(ld_hashmap_remove(map, "k000123", NULL));
+        ld_hashmap_clear(map, NULL);
+        ld_hashmap_check(map);
+        TEST_REQUIRE_OK(ld_hashmap_set(map, "again", NULL));
+        ld_hashmap_destroy(map);
+        ld_hashmap_check(map);
+    }
+}
+
+static void test_hashmap_over_pages(void) {
+    ld_hashmap keyed = ld_hashmap_create_keyed_with(map_key, lc_allocator_pages());
+    map_life(&keyed);
+    ld_hashmap map = ld_hashmap_create_with(lc_allocator_pages());
+    map_life(&map);
+    TEST_ASSERT_EQ(map.allocator.kind, (uint32_t)LC_ALLOCATOR_PAGES);   /* kept through destroy */
+}
+
+static void test_ringbuf_over_pages(void) {
+    ld_ringbuf ring;
+    for (int round = 0; round < 2; round++) {
+        TEST_REQUIRE_OK(ld_ringbuf_init_with(&ring, sizeof(uint32_t), 1000, lc_allocator_pages()));
+        TEST_ASSERT_EQ(ring.capacity, (size_t)1024);
+        for (uint32_t i = 0; i < 1024; i++) TEST_REQUIRE_OK(ld_ringbuf_push(&ring, &i));
+        TEST_ASSERT(ld_ringbuf_is_full(&ring));
+        ld_ringbuf_check(&ring);
+        for (uint32_t i = 0; i < 1024; i++) {
+            uint32_t out = 0;
+            TEST_REQUIRE(ld_ringbuf_pop(&ring, &out));
+            TEST_ASSERT_EQ(out, i);
+        }
+        ld_ringbuf_destroy(&ring);
+        ld_ringbuf_check(&ring);
+    }
+}
+
+int main(int argc, char **argv, char **envp) {
+    (void)envp;
+    test_init(argc, argv);
+
+    TEST_RUN(test_no_heap_is_linked);
+    TEST_RUN(test_array_over_pages);
+    TEST_RUN(test_hashmap_over_pages);
+    TEST_RUN(test_ringbuf_over_pages);
+
+    return test_main();
+}
