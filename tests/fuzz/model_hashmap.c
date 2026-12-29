@@ -41,7 +41,8 @@
  *                   pass reaches it
  *   FILL            up to 255 keys set in a row, so the table grows; a
  *                   key already there is an overwrite
- *   DESTROY         ld_hashmap_destroy, then a new map of either kind
+ *   DESTROY         ld_hashmap_destroy, which keeps the limits, then a
+ *                   new map of either kind, with none
  *   REMOVE_IF       ld_hashmap_remove_if, whose predicate says to remove
  *                   the keys the input says, and gives each other key it
  *                   is given, and another key the model holds, a new
@@ -75,6 +76,31 @@
  *                   shrink fails with LC_ERR_NOMEM, with the map as it
  *                   was; or its second, which only the table of a rekey
  *                   is, which the map then skips, and the shrink succeeds
+ *   LIMITS          ld_hashmap_set_limits: each limit 0, a few, about the
+ *                   count or what the map holds, below or about one
+ *                   table, just below LD_NO_LIMIT, or LD_NO_LIMIT. It
+ *                   gives LC_ERR_INVAL for a 0, LC_ERR_NOSPC when the map
+ *                   holds more than the new limits, and keeps its limits
+ *                   then; it calls the heap not once, and leaves the
+ *                   generation as it was
+ *   CREATE_WITH     ld_hashmap_destroy, then a new map of either kind, as
+ *                   DESTROY's, of ld_hashmap_create_with or
+ *                   ld_hashmap_create_keyed_with, the heap, and such
+ *                   limits, a 0 among them too
+ *
+ * The limits. The model keeps the map's limits, which destroy leaves as
+ * they were; the bytes of its keys' copies, each its length and a NUL;
+ * and the capacity of the map's table, 16 slots at the first set, twice
+ * as many at each set of a new key that would fill more than 3/4 of them,
+ * the fitted one after a shrink, and none after a destroy. A set of a new
+ * key, by SET or FILL, must give LC_ERR_INVAL when a limit is 0, and
+ * LC_ERR_NOSPC when the map holds max_count entries, or when the table it
+ * will have, the larger one when it grows, its keys' copies and the new
+ * key's would be more than max_bytes bytes: with no heap call, and the map
+ * as it was, its table, count, generation, key and the bytes it counts;
+ * an overwrite is never refused, nor are a removal, a clear, a shrink or
+ * a rekey. After each operation the map's limits, its count of its keys'
+ * bytes and its capacity must be the model's.
  *
  * The map is of one of two kinds, as the input says. One of
  * ld_hashmap_create takes its key from lc_random_bytes at its first set,
@@ -136,8 +162,10 @@
  * a byte, the keys after which it stops, 0 for none, then 8 bytes, whose
  * bit n % 64 says to remove the nth key given; SHRINK's a byte, which
  * from 0xC0 up has the heap refuse the shrink's first allocation, when
- * its bit 0 is clear, or its second.
- * tests/fuzz/seeds.sh writes inputs of this form.
+ * its bit 0 is clear, or its second; LIMITS's limits, a byte, whose low 3
+ * bits pick max_count and next 3 max_bytes, then a u32; CREATE_WITH's
+ * DESTROY's arguments, then limits. tests/fuzz/seeds.sh writes inputs of
+ * this form.
  *
  * lightc's heap is wrapped by tests/fuzz/heap.h, through -Wl,--wrap on
  * the target's hosted_target line, for those refusals and to count each
@@ -208,7 +236,7 @@ static void count_free(const volatile void *ptr) {
 enum kind {
     MAP_SET, MAP_FIND, MAP_CONTAINS, MAP_REMOVE, MAP_ITERATE,
     MAP_ITERATE_REMOVE, MAP_FILL, MAP_DESTROY, MAP_REMOVE_IF, MAP_CLEAR,
-    MAP_NEXT, MAP_SHRINK,
+    MAP_NEXT, MAP_SHRINK, MAP_LIMITS, MAP_CREATE_WITH,
     MAP_KINDS
 };
 
@@ -229,6 +257,9 @@ static size_t model_count;
 /* The entries used since the model was cleared are those below model_top,
  * so the loops over the model end there. */
 static int model_top;
+/* The map's limits; the bytes of its keys' copies, each its length and a
+ * NUL; and the slots of its table. */
+static size_t model_max_count, model_max_bytes, model_key_bytes, model_capacity;
 
 static uint32_t model_hash(const char *key) {
     uint32_t h = 5381;
@@ -242,6 +273,7 @@ static void model_clear(void) {
     free_list = -1;
     model_count = 0;
     model_top = 0;
+    model_key_bytes = 0;
 }
 
 static model_entry *model_find(const char *key) {
@@ -274,6 +306,7 @@ static bool model_set(const char *key, void *value) {
     model[i].next = buckets[h];
     buckets[h] = i;
     model_count++;
+    model_key_bytes += strlen(key) + 1;
     return true;
 }
 
@@ -286,6 +319,7 @@ static void model_remove(const char *key) {
         model[i].next = free_list;
         free_list = i;
         model_count--;
+        model_key_bytes -= strlen(key) + 1;
         return;
     }
 }
@@ -320,16 +354,29 @@ static void check_key(const ld_hashmap *map, const char *after) {
     random_key_seen = true;
 }
 
-/* A new map of the kind the input says, after a DESTROY. */
-static ld_hashmap new_map(fuzz_input *in) {
+static ld_limits take_limits(fuzz_input *in);
+
+/* A new map of the kind the input says, after a DESTROY, with no limits,
+ * by the plain function of that kind; or, with_limits, by its _with
+ * function and the limits the input gives after the kind. */
+static ld_hashmap new_map(fuzz_input *in, bool with_limits) {
     keyed_by_caller = fuzz_take_u8(in) & 1;
     random_key_seen = false;
-    if (!keyed_by_caller) return ld_hashmap_create();
-    size_t got;
-    const uint8_t *bytes = fuzz_take_bytes(in, 16, &got);
-    memset(caller_key, 0, sizeof caller_key);
-    memcpy(caller_key, bytes, got);
-    return ld_hashmap_create_keyed(caller_key);
+    if (keyed_by_caller) {
+        size_t got;
+        const uint8_t *bytes = fuzz_take_bytes(in, 16, &got);
+        memset(caller_key, 0, sizeof caller_key);
+        memcpy(caller_key, bytes, got);
+    }
+    if (!with_limits) {
+        model_max_count = model_max_bytes = LD_NO_LIMIT;
+        return keyed_by_caller ? ld_hashmap_create_keyed(caller_key) : ld_hashmap_create();
+    }
+    ld_limits limits = take_limits(in);
+    model_max_count = limits.max_count;
+    model_max_bytes = limits.max_bytes;
+    return keyed_by_caller ? ld_hashmap_create_keyed_with(caller_key, lc_allocator_heap(), limits)
+                           : ld_hashmap_create_with(lc_allocator_heap(), limits);
 }
 
 /* --- The map's table --- */
@@ -342,10 +389,20 @@ static void check_table(const ld_hashmap *map, const char *after) {
     check_key(map, after);
 }
 
-/* The count is the model's, and no pass is left going on. */
+/* The count is the model's, and no pass is left going on; and the
+ * limits, the bytes of the keys' copies and the capacity are the
+ * model's. */
 static void check_count(const ld_hashmap *map, const char *after) {
     if (ld_hashmap_count(map) != model_count)
         fuzz_fail(TARGET, "after %s: ld_hashmap_count is %zu, the model holds %zu", after, ld_hashmap_count(map), model_count);
+    if (map->max_count != model_max_count || map->max_bytes != model_max_bytes)
+        fuzz_fail(TARGET, "after %s: the limits are %zu entries and %zu bytes, not %zu and %zu", after, map->max_count,
+                  map->max_bytes, model_max_count, model_max_bytes);
+    if (map->key_bytes != model_key_bytes)
+        fuzz_fail(TARGET, "after %s: the map counts %zu bytes of keys' copies, not %zu", after, map->key_bytes,
+                  model_key_bytes);
+    if (map->capacity != model_capacity)
+        fuzz_fail(TARGET, "after %s: the table has %zu slots, not %zu", after, map->capacity, model_capacity);
     if (map->passes != 0 || map->pass_slot != SIZE_MAX)
         fuzz_fail(TARGET, "after %s: %zu passes left going on, at slot %zu", after, map->passes, map->pass_slot);
 }
@@ -384,14 +441,73 @@ static void overwrite(ld_hashmap *map, const char *key, void *value, const char 
                   "or the generation", where, key, count, map->count);
 }
 
+/* The slots of the table a set of a new key leaves the map: 16 for one
+ * with none, twice as many when one more entry would fill more than 3/4
+ * of them, or as many. */
+static size_t capacity_after_a_new_key(void) {
+    if (model_capacity == 0) return 16;
+    return model_count + 1 > model_capacity / 4 * 3 ? model_capacity * 2 : model_capacity;
+}
+
+/* What a set of key, which the model lacks, must give by the limits,
+ * before it allocates: LC_ERR_INVAL for a limit of 0; LC_ERR_NOSPC for
+ * max_count entries held, or for more bytes than max_bytes, of the table
+ * it will have, the keys' copies and key's, a sum that saturates at
+ * SIZE_MAX and so passes LD_NO_LIMIT only; or 0. */
+static int32_t limit_refusal(const char *key) {
+    if (model_max_count == 0 || model_max_bytes == 0) return LC_ERR_INVAL;
+    if (model_count >= model_max_count) return LC_ERR_NOSPC;
+    size_t bytes;
+    if (__builtin_add_overflow(model_key_bytes, strlen(key) + 1, &bytes) ||
+        __builtin_add_overflow(bytes, capacity_after_a_new_key() * sizeof(ld_hashmap_entry), &bytes))
+        bytes = SIZE_MAX;
+    return bytes > model_max_bytes ? LC_ERR_NOSPC : 0;
+}
+
+/* A set of key, which the model lacks, that the limits refuse with
+ * error: it must give it, with no heap call, and the map as it was. */
+static void refused_set(ld_hashmap *map, const char *key, void *value, int32_t error, const char *where) {
+    const ld_hashmap_entry *entries = map->entries;
+    size_t capacity = map->capacity, count = map->count, key_bytes = map->key_bytes;
+    uint64_t generation = map->generation;
+    bool keyed = map->keyed;
+    uint8_t hash_key[16];
+    memcpy(hash_key, map->hash_key, 16);
+    heap_count_from();
+    lc_result r = ld_hashmap_set(map, key, value);
+    if (r.error != error || heap_calls() != 0)
+        fuzz_fail(TARGET, "%s: ld_hashmap_set of \"%s\", past the limits of %zu entries and %zu bytes, with %zu "
+                  "entries in %zu slots and %zu bytes of keys, gave %d with %zu heap calls, not %d with none", where,
+                  key, model_max_count, model_max_bytes, model_count, model_capacity, model_key_bytes, (int)r.error,
+                  heap_calls(), (int)error);
+    if (map->entries != entries || map->capacity != capacity || map->count != count || map->key_bytes != key_bytes ||
+        map->generation != generation || map->keyed != keyed || memcmp(map->hash_key, hash_key, 16) != 0)
+        fuzz_fail(TARGET, "%s: ld_hashmap_set of \"%s\", refused by a limit, did not leave the map as it was", where,
+                  key);
+}
+
+/* key, which the model lacks, set in the map: the model holds it too, in
+ * the table the set leaves. */
+static void model_add(const char *key, void *value) {
+    size_t capacity = capacity_after_a_new_key();
+    if (model_set(key, value)) model_capacity = capacity;
+}
+
 /* SET's and FILL's set of key to value, in the model and the map. */
 static void set_key(ld_hashmap *map, const char *key, void *value, const char *where) {
     if (model_find(key) != NULL) {
         overwrite(map, key, value, where);
         model_set(key, value);
-    } else if (model_set(key, value) && lc_is_err(ld_hashmap_set(map, key, value))) {
-        fuzz_fail(TARGET, "%s: ld_hashmap_set of \"%s\" failed", where, key);
+        return;
     }
+    if (model_count >= MODEL_MAX) return;   /* the model is full */
+    int32_t refusal = limit_refusal(key);
+    if (refusal != 0) {
+        refused_set(map, key, value, refusal, where);
+        return;
+    }
+    if (lc_is_err(ld_hashmap_set(map, key, value))) fuzz_fail(TARGET, "%s: ld_hashmap_set of \"%s\" failed", where, key);
+    model_add(key, value);
 }
 
 /* --- Keys --- */
@@ -446,6 +562,11 @@ static void set_refused(ld_hashmap *map, const char *key, void *value, unsigned 
         return;
     }
     if (model_count >= MODEL_MAX) return;   /* as set_key: the model is full */
+    int32_t refusal = limit_refusal(key);
+    if (refusal != 0) {   /* before any allocation, so the heap's refusal is not met */
+        refused_set(map, key, value, refusal, "SET");
+        return;
+    }
     ld_hashmap_entry *entries = map->entries;
     size_t capacity = map->capacity, count = map->count, skipped = map->rekeys_skipped;
     uint64_t generation = map->generation;
@@ -474,7 +595,7 @@ static void set_refused(ld_hashmap *map, const char *key, void *value, unsigned 
     if (refuse == 1 || (met && map->rekeys_skipped != skipped + 1))
         fuzz_fail(TARGET, "SET: ld_hashmap_set of \"%s\", whose allocation %u the heap refused, succeeded%s", key,
                   refuse, refuse == 1 ? ", with no copy of the key" : " but for a rekey's table, and skipped no rekey");
-    model_set(key, value);
+    model_add(key, value);
 }
 
 /* --- Passes --- */
@@ -724,6 +845,7 @@ static void shrink(fuzz_input *in, ld_hashmap *map) {
             fuzz_fail(TARGET, "SHRINK: ld_hashmap_shrink of no entries gave %d with %zu allocations and %zu frees, "
                       "and did not leave the map with no table, its key and a new generation", (int)r.error,
                       heap.allocates, heap.frees);
+        model_capacity = 0;
         return;
     }
     if (heap.allocates - heap.refused != heap.frees)
@@ -745,6 +867,63 @@ static void shrink(fuzz_input *in, ld_hashmap *map) {
         fuzz_fail(TARGET, "SHRINK: ld_hashmap_shrink of %zu entries from %zu slots gave %zu slots, not %zu, the "
                   "generation %s", model_count, capacity, map->capacity, fitted,
                   map->generation == generation ? "not moved" : "moved");
+    model_capacity = fitted;
+}
+
+/* --- LIMITS and CREATE_WITH --- */
+
+static size_t near(size_t at, uint32_t v) {
+    return at >= 2 ? at - 2 + v % 5 : v % 3;
+}
+
+/* Limits: a byte, whose low 3 bits pick max_count and next 3 max_bytes,
+ * then a u32. max_count is 0, a few, about the count, up to 511, just
+ * below LD_NO_LIMIT, or LD_NO_LIMIT; max_bytes 0, up to about two tables
+ * of 16 slots, about what the map holds, up to 4 KiB past it, a few KiB,
+ * just below LD_NO_LIMIT, or LD_NO_LIMIT. */
+static ld_limits take_limits(fuzz_input *in) {
+    uint8_t mode = fuzz_take_u8(in);
+    uint32_t v = fuzz_take_u32(in);
+    size_t held = model_capacity * sizeof(ld_hashmap_entry) + model_key_bytes;
+    ld_limits l;
+    switch (mode % 8) {
+    case 0:  l.max_count = 0; break;
+    case 1:  l.max_count = 1 + v % 16; break;
+    case 2:  l.max_count = near(model_count, v); break;
+    case 3:  l.max_count = v % 512; break;
+    case 4:  l.max_count = LD_NO_LIMIT - 1 - v % 2; break;
+    default: l.max_count = LD_NO_LIMIT; break;
+    }
+    v >>= 8;
+    switch (mode / 8 % 8) {
+    case 0:  l.max_bytes = 0; break;
+    case 1:  l.max_bytes = 1 + v % 1024; break;
+    case 2:  l.max_bytes = near(held, v); break;
+    case 3:  l.max_bytes = held + v % 4096; break;
+    case 4:  l.max_bytes = (1 + v % 64) * 1024; break;
+    case 5:  l.max_bytes = LD_NO_LIMIT - 1 - v % 2; break;
+    default: l.max_bytes = LD_NO_LIMIT; break;
+    }
+    return l;
+}
+
+static void set_limits(fuzz_input *in, ld_hashmap *map) {
+    ld_limits l = take_limits(in);
+    uint64_t generation = map->generation;
+    heap_count_from();
+    lc_result r = ld_hashmap_set_limits(map, l);
+    int32_t want = 0;
+    if (l.max_count == 0 || l.max_bytes == 0) want = LC_ERR_INVAL;
+    else if (model_count > l.max_count || model_capacity * sizeof(ld_hashmap_entry) + model_key_bytes > l.max_bytes)
+        want = LC_ERR_NOSPC;
+    if (r.error != want || heap_calls() != 0 || map->generation != generation)
+        fuzz_fail(TARGET, "ld_hashmap_set_limits of %zu entries and %zu bytes, with %zu entries in %zu slots and %zu "
+                  "bytes of keys, gave %d with %zu heap calls, not %d with none, or moved the generation", l.max_count,
+                  l.max_bytes, model_count, model_capacity, model_key_bytes, (int)r.error, heap_calls(), (int)want);
+    if (want == 0) {
+        model_max_count = l.max_count;
+        model_max_bytes = l.max_bytes;
+    }
 }
 
 /* --- CLEAR --- */
@@ -823,11 +1002,13 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     random_key_seen = false;
     keyed_by_caller = true;
     memcpy(caller_key, first_key, sizeof caller_key);
+    model_max_count = model_max_bytes = LD_NO_LIMIT;
+    model_capacity = 0;
     ld_hashmap map = ld_hashmap_create_keyed(first_key);
     int fills = 0;
     static const char *const names[MAP_KINDS] = {
         "SET", "FIND", "CONTAINS", "REMOVE", "ITERATE", "ITERATE_REMOVE", "FILL", "DESTROY",
-        "REMOVE_IF", "CLEAR", "NEXT", "SHRINK",
+        "REMOVE_IF", "CLEAR", "NEXT", "SHRINK", "LIMITS", "CREATE_WITH",
     };
 
     for (size_t op = 0; op < MAX_OPS && !fuzz_is_done(&in); op++) {
@@ -895,15 +1076,20 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             }
             break;
         }
-        case MAP_DESTROY: {
+        case MAP_DESTROY:
+        case MAP_CREATE_WITH: {
             ld_hashmap_destroy(&map);
-            if (map.entries != NULL || map.capacity != 0 || map.count != 0)
-                fuzz_fail(TARGET, "ld_hashmap_destroy left capacity %zu, count %zu", map.capacity, map.count);
+            if (map.entries != NULL || map.capacity != 0 || map.count != 0 || map.key_bytes != 0)
+                fuzz_fail(TARGET, "ld_hashmap_destroy left capacity %zu, count %zu, %zu bytes of keys", map.capacity,
+                          map.count, map.key_bytes);
             static const uint8_t zeros[16];
             if (map.keyed || memcmp(map.hash_key, zeros, 16) != 0)
                 fuzz_fail(TARGET, "ld_hashmap_destroy left the map's key");
-            map = new_map(&in);
+            if (map.max_count != model_max_count || map.max_bytes != model_max_bytes)
+                fuzz_fail(TARGET, "ld_hashmap_destroy did not keep the limits");
             model_clear();
+            model_capacity = 0;
+            map = new_map(&in, kind == MAP_CREATE_WITH);
             break;
         }
         case MAP_CLEAR:
@@ -916,6 +1102,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             shrink(&in, &map);
             check_contents(&map, "SHRINK");
             break;
+        case MAP_LIMITS:
+            set_limits(&in, &map);
+            break;
         case MAP_KINDS:
             break;
         }
@@ -923,7 +1112,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         /* The table changes only in these, and a check costs a pass over it. */
         if (kind == MAP_SET || kind == MAP_REMOVE || kind == MAP_ITERATE_REMOVE || kind == MAP_FILL ||
             kind == MAP_DESTROY || kind == MAP_REMOVE_IF || kind == MAP_CLEAR || kind == MAP_NEXT ||
-            kind == MAP_SHRINK)
+            kind == MAP_SHRINK || kind == MAP_LIMITS || kind == MAP_CREATE_WITH)
             check_table(&map, names[kind]);
     }
     operation = "the end";

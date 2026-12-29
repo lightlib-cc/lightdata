@@ -72,6 +72,16 @@ static size_t next_power_of_2(size_t n) {
  * which it keeps through destroy. It was allocated, or last reallocated,
  * with exactly capacity * element_size bytes, so that product is the old
  * size each reallocate and free of it passes, as lightc's allocator asks.
+ *
+ * The limits bound the buffer, the one thing the array holds from its
+ * allocator: capacity <= max_count, and capacity * element_size <=
+ * max_bytes, which ld_array_reserve, every growth's path, keeps by
+ * cutting its doubling down to them, and ld_array_set_limits by refusing
+ * limits the buffer is already past. So a push or an insert onto an array
+ * that is not full needs no look at the limits: the count is below the
+ * capacity, and so below max_count. Only a growth looks at them, and a
+ * limit of 0, which only ld_array_create_with keeps, leaves a capacity of
+ * 0, so every call that adds an element meets it there.
  * ======================================================================== */
 
 #define ARRAY_INITIAL_CAPACITY 8
@@ -87,18 +97,21 @@ static void array_check_on_return(ld_array *const *arr) {
 #define ARRAY_PARANOID(arr)
 #endif
 
-ld_array ld_array_create_with(size_t element_size, lc_allocator allocator) {
-    /* create cannot fail, so it keeps an element_size of 0, and the first
-     * call that would size a buffer for it refuses it. */
+ld_array ld_array_create_with(size_t element_size, lc_allocator allocator, ld_limits limits) {
+    /* create cannot fail, so it keeps an element_size of 0, and a limit of
+     * 0, and the first call that would size a buffer for it refuses it. */
     return (ld_array){
         .data         = NULL,
         .element_size = element_size,
         .count        = 0,
         .capacity     = 0,
         .allocator    = allocator,
+        .max_count    = limits.max_count,
+        .max_bytes    = limits.max_bytes,
     };
 }
 
+/* The allocator and the limits stay, as the header says. */
 void ld_array_destroy(ld_array *arr) {
     ARRAY_PARANOID(arr);
     if (arr->data != NULL)
@@ -108,6 +121,27 @@ void ld_array_destroy(ld_array *arr) {
     arr->capacity = 0;
 }
 
+/* The most elements the array's buffer may have room for under its
+ * limits, for a growth to min elements, more than its capacity, of
+ * element_size bytes each, above 0: max_count, and with a limit on bytes
+ * max_bytes / element_size, the fewer, in *most. Error LC_ERR_INVAL for a
+ * limit of 0; LC_ERR_NOMEM when min elements' size in bytes does not fit
+ * in a size_t, which no memory holds, past a limit or not; LC_ERR_NOSPC
+ * when min is more than *most. With no limit on bytes, LD_NO_LIMIT, *most
+ * is max_count alone, so that an array with no limits grows as it did
+ * before it had them. No product here wraps: min's is checked, and a
+ * quotient is no more than what it divides. */
+static lc_result array_room(const ld_array *arr, size_t min, size_t *most) {
+    size_t size = arr->element_size, bytes;
+    if (arr->max_count == 0 || arr->max_bytes == 0) return lc_err(LC_ERR_INVAL);
+    if (__builtin_mul_overflow(min, size, &bytes)) return lc_err(LC_ERR_NOMEM);
+    size_t room = arr->max_count;
+    if (arr->max_bytes != LD_NO_LIMIT && arr->max_bytes / size < room) room = arr->max_bytes / size;
+    if (min > room) return lc_err(LC_ERR_NOSPC);
+    *most = room;
+    return lc_ok(0);
+}
+
 lc_result ld_array_reserve(ld_array *arr, size_t min_capacity) {
     ARRAY_PARANOID(arr);
     /* Elements of 0 bytes need a buffer of 0 bytes, which no element is
@@ -115,6 +149,9 @@ lc_result ld_array_reserve(ld_array *arr, size_t min_capacity) {
      * the buffer went while capacity still claimed room in it. */
     if (arr->element_size == 0) return lc_err(LC_ERR_INVAL);
     if (min_capacity <= arr->capacity) return lc_ok(0);
+    size_t most;
+    lc_result room = array_room(arr, min_capacity, &most);
+    if (lc_is_err(room)) return room;
 
     size_t new_cap = arr->capacity ? arr->capacity : ARRAY_INITIAL_CAPACITY;
     while (new_cap < min_capacity) {
@@ -123,6 +160,8 @@ lc_result ld_array_reserve(ld_array *arr, size_t min_capacity) {
         if (new_cap > SIZE_MAX / 2) { new_cap = min_capacity; break; }
         new_cap *= 2;
     }
+    /* Cut down to the limits, which still hold min_capacity. */
+    if (new_cap > most) new_cap = most;
 
     /* new_cap * element_size wrapping would under-allocate while reporting a
      * huge capacity, making every subsequent push an out-of-bounds write. */
@@ -434,6 +473,19 @@ lc_result ld_array_shrink(ld_array *arr) {
     return lc_ok(0);
 }
 
+/* The buffer may be past the new limits only when it is past the old:
+ * the check below is that of ld_array_check, on the new ones. The product
+ * fits, as the buffer's size does. */
+lc_result ld_array_set_limits(ld_array *arr, ld_limits limits) {
+    ARRAY_PARANOID(arr);
+    if (limits.max_count == 0 || limits.max_bytes == 0) return lc_err(LC_ERR_INVAL);
+    if (arr->capacity > limits.max_count || arr->capacity * arr->element_size > limits.max_bytes)
+        return lc_err(LC_ERR_NOSPC);
+    arr->max_count = limits.max_count;
+    arr->max_bytes = limits.max_bytes;
+    return lc_ok(0);
+}
+
 /* The invariants of the section's comment, in the order <lightdata/array.h>
  * lists them. Nothing here is undefined for any value of the fields. */
 void ld_array_check(const ld_array *arr) {
@@ -448,6 +500,8 @@ void ld_array_check(const ld_array *arr) {
     size_t bytes;
     if (__builtin_mul_overflow(arr->capacity, arr->element_size, &bytes))
         ld_trap("ld_array_check", "a capacity whose size in bytes, times the element size, does not fit in a size_t");
+    if (arr->capacity > arr->max_count) ld_trap("ld_array_check", "a capacity above the limit on the count, max_count");
+    if (bytes > arr->max_bytes) ld_trap("ld_array_check", "a buffer whose size in bytes is above the limit, max_bytes");
     if (arr->count > arr->capacity) ld_trap("ld_array_check", "a count above the capacity");
 }
 
@@ -494,6 +548,19 @@ void ld_array_check(const ld_array *arr) {
  * key the map does not hold makes each allocation it needs, and takes the
  * map's key when it has none, before it changes the map, so a failure of
  * any of them leaves the map as it was.
+ *
+ * The limits. key_bytes is the sum of length + 1 over the entries, the
+ * size of each key's copy, which a set of a new key adds to and each
+ * removal takes from; so the map holds capacity * sizeof an entry +
+ * key_bytes bytes of its allocator's, which ld_hashmap_check sums again.
+ * A set of a new key looks at the limits before it allocates anything,
+ * with the table it will have, the larger one when it grows
+ * (hashmap_within_limits): count + 1 entries against max_count, and that
+ * table's bytes, key_bytes and the new copy's against max_bytes, a sum
+ * that saturates at SIZE_MAX rather than wrap, and so passes every limit
+ * but LD_NO_LIMIT. Nothing else makes the map hold more: a rekey's table
+ * is of the size it replaces, and a shrink's smaller, so neither looks at
+ * them, and the bytes held after either are no more than before.
  *
  * The longest distance. longest is at least the distance of every entry:
  * each write of an entry into a slot, by hashmap_place, gives the distance
@@ -932,13 +999,27 @@ static void hashmap_free_key(const ld_hashmap *map, const ld_hashmap_entry *entr
     lc_allocator_free(map->allocator, entry->key, entry->length + 1);
 }
 
-/* The table the map grows to, all its slots empty, and its count of
- * slots in *slots; NULL when its size does not fit in a size_t, or the
- * map's allocator cannot give it. */
-static ld_hashmap_entry *hashmap_new_table(const ld_hashmap *map, size_t *slots) {
+/* The bytes the map holds from its allocator: its table and its keys'
+ * copies. Both are in memory, so the sum fits in a size_t. */
+static size_t hashmap_held_bytes(const ld_hashmap *map) {
+    return hashmap_table_bytes(map) + map->key_bytes;
+}
+
+/* Whether a set of a new key of length bytes, with the map's table then
+ * of table_bytes, keeps the map within its limits: error 0;
+ * LC_ERR_INVAL when a limit is 0; LC_ERR_NOSPC when the map would hold
+ * more entries than max_count, or more bytes than max_bytes. The key is in
+ * memory, so length + 1 does not wrap; the sums saturate, as the section's
+ * comment says. */
+static lc_result hashmap_within_limits(const ld_hashmap *map, size_t table_bytes, size_t length) {
+    if (map->max_count == 0 || map->max_bytes == 0) return lc_err(LC_ERR_INVAL);
+    if (map->count >= map->max_count) return lc_err(LC_ERR_NOSPC);
     size_t bytes;
-    if (!ld_hashmap_grown_size(map->capacity, slots, &bytes)) return NULL;
-    return hashmap_allocate_table(map, bytes);
+    if (__builtin_add_overflow(map->key_bytes, length + 1, &bytes) ||
+        __builtin_add_overflow(bytes, table_bytes, &bytes))
+        bytes = SIZE_MAX;
+    if (bytes > map->max_bytes) return lc_err(LC_ERR_NOSPC);
+    return lc_ok(0);
 }
 
 /* Place each entry of the map's table in table, of slots slots, all empty:
@@ -1035,7 +1116,7 @@ size_t ld_hashmap_rekeys(const ld_hashmap *map, size_t *skipped) {
     return map->rekeys;
 }
 
-ld_hashmap ld_hashmap_create_with(lc_allocator allocator) {
+ld_hashmap ld_hashmap_create_with(lc_allocator allocator, ld_limits limits) {
     ld_hashmap map = {
         .entries    = NULL,
         .capacity   = 0,
@@ -1052,12 +1133,15 @@ ld_hashmap ld_hashmap_create_with(lc_allocator allocator) {
         .rekeys     = 0,
         .rekeys_skipped = 0,
         .allocator  = allocator,
+        .max_count  = limits.max_count,
+        .max_bytes  = limits.max_bytes,
+        .key_bytes  = 0,
     };
     return map;
 }
 
-ld_hashmap ld_hashmap_create_keyed_with(const uint8_t key[16], lc_allocator allocator) {
-    ld_hashmap map = ld_hashmap_create_with(allocator);
+ld_hashmap ld_hashmap_create_keyed_with(const uint8_t key[16], lc_allocator allocator, ld_limits limits) {
+    ld_hashmap map = ld_hashmap_create_with(allocator, limits);
     lc_bytes_copy(map.hash_key, key, sizeof map.hash_key);
     map.keyed = true;
     map.callers_key = true;
@@ -1065,7 +1149,8 @@ ld_hashmap ld_hashmap_create_keyed_with(const uint8_t key[16], lc_allocator allo
 }
 
 /* The generation goes on counting, and is not set back to 0, so that what
- * held the map's generation before sees a change. The allocator stays. */
+ * held the map's generation before sees a change. The allocator and the
+ * limits stay. */
 void ld_hashmap_destroy(ld_hashmap *map) {
     HASHMAP_PARANOID(map);
     if (map->passes != 0) ld_trap("ld_hashmap_destroy", HASHMAP_IN_A_PASS);
@@ -1078,6 +1163,7 @@ void ld_hashmap_destroy(ld_hashmap *map) {
     map->entries  = NULL;
     map->capacity = 0;
     map->count    = 0;
+    map->key_bytes = 0;
     map->generation++;
     map->pass_slot = SIZE_MAX;
     map->longest  = 0;
@@ -1117,17 +1203,22 @@ lc_result ld_hashmap_set(ld_hashmap *map, const char *key, void *value) {
         ld_trap("ld_hashmap_set", HASHMAP_IN_A_PASS);
     }
 
-    /* What can fail comes first, before the map changes: the key's copy,
-     * a larger table when one more entry would fill more than 3/4 of the
-     * slots, and, for a map of ld_hashmap_create with no table yet, its
-     * key. Each failure gives back what came before it. */
+    /* What can fail comes first, before the map changes: the size of the
+     * larger table, when one more entry would fill more than 3/4 of the
+     * slots, and the limits, which allocate nothing; then the key's copy,
+     * that table, and, for a map of ld_hashmap_create with no table yet,
+     * its key. Each failure gives back what came before it. */
+    bool grows = map->capacity == 0 || map->count + 1 > hashmap_limit(map->capacity);
+    size_t slots = 0, table_bytes = hashmap_table_bytes(map);
+    if (grows && !ld_hashmap_grown_size(map->capacity, &slots, &table_bytes)) return lc_err(LC_ERR_NOMEM);
+    lc_result within = hashmap_within_limits(map, table_bytes, length);
+    if (lc_is_err(within)) return within;
     char *copy = hashmap_copy_key(map, key, length);
     if (copy == NULL) return lc_err(LC_ERR_NOMEM);
     const ld_hashmap_entry copied = { .key = copy, .length = length };
     ld_hashmap_entry *table = NULL;
-    size_t slots = 0;
-    if (map->capacity == 0 || map->count + 1 > hashmap_limit(map->capacity)) {
-        table = hashmap_new_table(map, &slots);
+    if (grows) {
+        table = hashmap_allocate_table(map, table_bytes);
         if (table == NULL) {
             hashmap_free_key(map, &copied);
             return lc_err(LC_ERR_NOMEM);
@@ -1156,6 +1247,7 @@ lc_result ld_hashmap_set(ld_hashmap *map, const char *key, void *value) {
         placed = hashmap_place(map->entries, map->capacity, at.slot, at.distance, incoming);
     }
     map->count++;
+    map->key_bytes += length + 1;   /* within max_bytes, so no wrap */
     map->generation++;
     if (placed.reach > map->longest) map->longest = placed.reach;
     if (!map->rekey_spent && (map->longest > hashmap_probe_bound(map->capacity) || inherited ||
@@ -1181,6 +1273,7 @@ bool ld_hashmap_find(const ld_hashmap *map, const char *key, void **value) {
 [[gnu::always_inline]]
 static inline void *hashmap_remove_slot(ld_hashmap *map, size_t idx) {
     void *removed_value = map->entries[idx].value;
+    map->key_bytes -= map->entries[idx].length + 1;
     hashmap_free_key(map, &map->entries[idx]);
 
     size_t empty = idx;
@@ -1351,6 +1444,7 @@ void ld_hashmap_clear(ld_hashmap *map, void (*value_free)(void *value)) {
         map->entries[i].length = 0;
     }
     map->count = 0;
+    map->key_bytes = 0;
     map->longest = 0;      /* the table's own; its rekey stays as it was */
     map->generation++;
 }
@@ -1538,6 +1632,19 @@ lc_result ld_hashmap_shrink(ld_hashmap *map) {
     return lc_ok(0);
 }
 
+/* No entry moves and no value changes, so a pass allows it, and the
+ * generation stays. */
+lc_result ld_hashmap_set_limits(ld_hashmap *map, ld_limits limits) {
+    HASHMAP_PARANOID(map);
+    if (limits.max_count == 0 || limits.max_bytes == 0) return lc_err(LC_ERR_INVAL);
+    if (map->count > limits.max_count || hashmap_held_bytes(map) > limits.max_bytes) return lc_err(LC_ERR_NOSPC);
+    map->max_count = limits.max_count;
+    map->max_bytes = limits.max_bytes;
+    return lc_ok(0);
+}
+
+#define HASHMAP_KEY_BYTES "a count of the keys' copies' bytes that is not the sum of their lengths and NULs"
+
 /* The invariants of the section's comment, in the order
  * <lightdata/hashmap.h> lists them. The table is read only once its
  * capacity, its pointer and pass_slot are known to agree, so a broken
@@ -1607,7 +1714,7 @@ void ld_hashmap_check(const ld_hashmap *map) {
      * up to slot i, longest_stretch the most it has counted, and leading
      * those from slot 0 on, set at the first slot that ends a stretch: a
      * stretch at the end of the table goes on into the one at its start. */
-    size_t occupied = 0, stretch = 0, longest_stretch = 0, leading = SIZE_MAX;
+    size_t occupied = 0, stretch = 0, longest_stretch = 0, leading = SIZE_MAX, copied = 0;
     for (size_t i = 0; i < capacity; i++) {
         const ld_hashmap_entry *entry = &map->entries[i];
         if (entry->key == NULL) {
@@ -1622,6 +1729,9 @@ void ld_hashmap_check(const ld_hashmap *map) {
         size_t length = entry->length;
         if (length == SIZE_MAX || lc_string_find_byte(entry->key, length + 1, '\0') != (int64_t)length)
             ld_trap("ld_hashmap_check", "an entry's length is not its key's");
+        /* A sum past SIZE_MAX is no size_t's, so not key_bytes. */
+        if (__builtin_add_overflow(copied, length + 1, &copied))
+            ld_trap("ld_hashmap_check", HASHMAP_KEY_BYTES);
         if (entry->hash != hashmap_hash(map, entry->key, length))
             ld_trap("ld_hashmap_check", "an entry's hash is not its key's SipHash-1-3 under the map's key");
         size_t distance = hashmap_distance(map->entries, i, capacity);
@@ -1641,6 +1751,11 @@ void ld_hashmap_check(const ld_hashmap *map) {
         if (++stretch > longest_stretch) longest_stretch = stretch;
     }
     if (occupied != map->count) ld_trap("ld_hashmap_check", "a count that is not the number of entries");
+    if (copied != map->key_bytes) ld_trap("ld_hashmap_check", HASHMAP_KEY_BYTES);
+    if (map->count > map->max_count) ld_trap("ld_hashmap_check", "more entries than the limit on the count, max_count");
+    size_t held;
+    if (__builtin_add_overflow(capacity * sizeof(ld_hashmap_entry), copied, &held) || held > map->max_bytes)
+        ld_trap("ld_hashmap_check", "more bytes, the table's and the keys' copies', than the limit, max_bytes");
 
     /* The shift bound: a set of a new key that leaves a stretch past it
      * spends the table's rekey, and a removal or a growth from a table
@@ -1661,14 +1776,23 @@ void ld_hashmap_check(const ld_hashmap *map) {
  * checked, before it allocated them, that the product fits in a size_t.
  * So each offset below, (index & mask) * element_size, at most
  * (capacity - 1) * element_size, fits as well, and lies in the buffer.
- * tail - head, the elements it holds, is never above the capacity, as push
- * refuses a full ring.
+ * tail - head, the elements it holds, is never above max_count, which is
+ * never above the capacity, as push refuses a ring that holds max_count,
+ * and push_n, reserve and commit count their room from it.
+ *
+ * The limits: init keeps max_bytes, which the buffer's size is at most, as
+ * it refuses a larger one, and the lower of the limit on the count and
+ * the capacity as max_count, from 1, so that the producer's calls compare
+ * the elements held with one field, as they compared them with the
+ * capacity before: a push of an unlimited ring costs what it did. Only
+ * init writes them, before any other thread is in the ring, so the
+ * producer, the consumer and the observers read them plainly.
  *
  * With none, as destroy and an init that fails leave a ring, and as a
- * zeroed one is, every field is 0, its allocator's too. head and tail are
- * equal, so pop and peek find the ring empty and never reach data, and
- * the observers count 0. Push, which would write through data, stops the
- * program.
+ * zeroed one is, every field is 0, its allocator's and its limits too.
+ * head and tail are equal, so pop and peek find the ring empty and never
+ * reach data, and the observers count 0. Push, which would write through
+ * data, stops the program.
  *
  * The buffer comes from the allocator that init was given, which the ring
  * keeps while it has the buffer: allocated with exactly capacity *
@@ -1684,6 +1808,8 @@ static void ringbuf_set_none(ld_ringbuf *ring) {
     ring->element_size = 0;
     ring->capacity     = 0;
     ring->mask         = 0;
+    ring->max_count    = 0;
+    ring->max_bytes    = 0;
     ring->allocator    = (lc_allocator){ .kind = 0, .context = NULL };
     atomic_store_explicit(&ring->head, 0, memory_order_relaxed);
     atomic_store_explicit(&ring->tail, 0, memory_order_relaxed);
@@ -1695,6 +1821,7 @@ static void ringbuf_set_none(ld_ringbuf *ring) {
 typedef enum {
     RINGBUF_SOUND,          /* every invariant holds */
     RINGBUF_NONE_SIZED,     /* no buffer, but an element size, a capacity or a mask */
+    RINGBUF_NONE_LIMITS,    /* no buffer, but a limit */
     RINGBUF_NONE_ALLOCATOR, /* no buffer, but an allocator */
     RINGBUF_NONE_HELD,      /* no buffer, but a head or a tail */
     RINGBUF_ALLOCATOR,      /* a buffer, but an allocator that is none of lightc's */
@@ -1702,7 +1829,10 @@ typedef enum {
     RINGBUF_CAPACITY,       /* a capacity that is not a power of 2 */
     RINGBUF_MASK,           /* a mask that is not the capacity less 1 */
     RINGBUF_BYTES,          /* capacity * element_size does not fit in a size_t */
+    RINGBUF_MAX_COUNT,      /* a max_count of 0, or above the capacity */
+    RINGBUF_MAX_BYTES,      /* capacity * element_size above max_bytes */
     RINGBUF_HELD,           /* tail - head above the capacity */
+    RINGBUF_OVER_COUNT,     /* tail - head above max_count */
 } ringbuf_fault;
 
 /* The ring's invariants, for ld_ringbuf_check and for the LD_PARANOID
@@ -1715,6 +1845,7 @@ static ringbuf_fault ringbuf_fault_of(const ld_ringbuf *ring) {
     size_t tail = atomic_load_explicit(&ring->tail, memory_order_acquire);
     if (ring->data == NULL) {
         if (ring->element_size != 0 || ring->capacity != 0 || ring->mask != 0) return RINGBUF_NONE_SIZED;
+        if (ring->max_count != 0 || ring->max_bytes != 0) return RINGBUF_NONE_LIMITS;
         if (ring->allocator.kind != 0 || ring->allocator.context != NULL) return RINGBUF_NONE_ALLOCATOR;
         if (head != 0 || tail != 0) return RINGBUF_NONE_HELD;
         return RINGBUF_SOUND;
@@ -1725,7 +1856,10 @@ static ringbuf_fault ringbuf_fault_of(const ld_ringbuf *ring) {
     if (capacity == 0 || (capacity & (capacity - 1)) != 0) return RINGBUF_CAPACITY;
     if (ring->mask != capacity - 1) return RINGBUF_MASK;
     if (__builtin_mul_overflow(capacity, ring->element_size, &bytes)) return RINGBUF_BYTES;
+    if (ring->max_count == 0 || ring->max_count > capacity) return RINGBUF_MAX_COUNT;
+    if (bytes > ring->max_bytes) return RINGBUF_MAX_BYTES;
     if (tail - head > capacity) return RINGBUF_HELD;
+    if (tail - head > ring->max_count) return RINGBUF_OVER_COUNT;
     return RINGBUF_SOUND;
 }
 
@@ -1750,7 +1884,7 @@ static void ringbuf_check_no_syscall_on_return(ld_ringbuf *const *ring) {
 #endif
 
 lc_result ld_ringbuf_init_with(ld_ringbuf *ring, size_t element_size, size_t min_capacity,
-                               lc_allocator allocator) {
+                               lc_allocator allocator, ld_limits limits) {
     RINGBUF_PARANOID(ring);
     /* First, so that each failure below leaves a ring that destroy
      * accepts. init reads nothing of what the ring held. */
@@ -1759,6 +1893,7 @@ lc_result ld_ringbuf_init_with(ld_ringbuf *ring, size_t element_size, size_t min
     /* Elements of 0 bytes would need a buffer of 0 bytes, which no
      * element is in, and peek would point at no element. */
     if (element_size == 0) return lc_err(LC_ERR_INVAL);
+    if (limits.max_count == 0 || limits.max_bytes == 0) return lc_err(LC_ERR_INVAL);
 
     /* next_power_of_2 wraps to 0 above SIZE_MAX / 2 + 1, and capacity *
      * element_size can wrap, which would put a small buffer behind a ring
@@ -1771,6 +1906,7 @@ lc_result ld_ringbuf_init_with(ld_ringbuf *ring, size_t element_size, size_t min
     size_t capacity = next_power_of_2(min_capacity);
     size_t bytes;
     if (__builtin_mul_overflow(capacity, element_size, &bytes)) return lc_err(LC_ERR_NOMEM);
+    if (bytes > limits.max_bytes) return lc_err(LC_ERR_NOSPC);
 
     lc_result_ptr alloc = lc_allocator_allocate(allocator, bytes, LD_BUFFER_ALIGNMENT);
     if (lc_ptr_is_err(alloc)) return lc_err(LC_ERR_NOMEM);
@@ -1779,6 +1915,8 @@ lc_result ld_ringbuf_init_with(ld_ringbuf *ring, size_t element_size, size_t min
     ring->element_size = element_size;
     ring->capacity     = capacity;
     ring->mask         = capacity - 1;
+    ring->max_count    = limits.max_count < capacity ? limits.max_count : capacity;
+    ring->max_bytes    = limits.max_bytes;
     ring->allocator    = allocator;
     return lc_ok(0);
 }
@@ -1804,7 +1942,10 @@ lc_result ld_ringbuf_push(ld_ringbuf *ring, const void *element) {
      * consumer's `head` to know whether a slot is free. */
     size_t tail = atomic_load_explicit(&ring->tail, memory_order_relaxed);
     size_t head = atomic_load_explicit(&ring->head, memory_order_acquire);
-    if (tail - head == ring->capacity) return lc_err(LC_ERR_FULL);
+    /* max_count is the capacity, or the limit below it: one compare, as
+     * before the limits, and a second only to say which was met. */
+    if (tail - head >= ring->max_count)
+        return lc_err(tail - head >= ring->capacity ? LC_ERR_FULL : LC_ERR_NOSPC);
 
     size_t offset = (tail & ring->mask) * ring->element_size;
     lc_bytes_copy(ring->data + offset, element, ring->element_size);
@@ -1884,7 +2025,7 @@ void *ld_ringbuf_reserve(ld_ringbuf *ring, size_t *count) {
         ld_trap_no_syscall("ld_ringbuf_reserve", "the ring has no buffer: destroyed, or not made by an init that succeeded");
     size_t tail = atomic_load_explicit(&ring->tail, memory_order_relaxed);
     size_t head = atomic_load_explicit(&ring->head, memory_order_acquire);
-    size_t room = ring->capacity - (tail - head);
+    size_t room = ring->max_count - (tail - head);
     size_t to_end = ring->capacity - (tail & ring->mask);
     *count = room < to_end ? room : to_end;
     if (*count == 0) return NULL;
@@ -1901,7 +2042,7 @@ void ld_ringbuf_commit(ld_ringbuf *ring, size_t n) {
      * reserve's acquire. */
     size_t tail = atomic_load_explicit(&ring->tail, memory_order_relaxed);
     size_t head = atomic_load_explicit(&ring->head, memory_order_relaxed);
-    size_t room = ring->capacity - (tail - head);
+    size_t room = ring->max_count - (tail - head);
     size_t to_end = ring->capacity - (tail & ring->mask);
     if (n > room || n > to_end) ld_trap_no_syscall("ld_ringbuf_commit", RINGBUF_PAST_SPAN);
     /* Release: the producer's writes into the span come before the
@@ -1941,7 +2082,7 @@ lc_result ld_ringbuf_push_n(ld_ringbuf *ring, const void *elements, size_t n) {
     if (__builtin_mul_overflow(n, size, &bytes)) return lc_err(LC_ERR_INVAL);
     size_t tail = atomic_load_explicit(&ring->tail, memory_order_relaxed);
     size_t head = atomic_load_explicit(&ring->head, memory_order_acquire);
-    size_t room = ring->capacity - (tail - head);
+    size_t room = ring->max_count - (tail - head);
     if (n > room) n = room;
     if (n == 0) return lc_ok(0);
     size_t at = tail & ring->mask, first = ring->capacity - at;
@@ -2012,8 +2153,11 @@ bool ld_ringbuf_is_empty(const ld_ringbuf *ring) {
     return tail == head;
 }
 
+/* count is at most the capacity, and max_count at most the capacity too,
+ * but count may be above max_count to a third thread, as count's excess;
+ * with no buffer both are 0. */
 bool ld_ringbuf_is_full(const ld_ringbuf *ring) {
-    return ld_ringbuf_count(ring) == ring->capacity;
+    return ld_ringbuf_count(ring) >= ring->max_count;
 }
 
 /* Both sides are quiet, as ringbuf.h requires, and whatever orders them
@@ -2030,6 +2174,8 @@ void ld_ringbuf_check(const ld_ringbuf *ring) {
         return;
     case RINGBUF_NONE_SIZED:
         ld_trap("ld_ringbuf_check", "no buffer, but an element size, a capacity or a mask other than 0");
+    case RINGBUF_NONE_LIMITS:
+        ld_trap("ld_ringbuf_check", "no buffer, but a limit other than 0");
     case RINGBUF_NONE_ALLOCATOR:
         ld_trap("ld_ringbuf_check", "no buffer, but an allocator other than 0");
     case RINGBUF_NONE_HELD:
@@ -2044,8 +2190,14 @@ void ld_ringbuf_check(const ld_ringbuf *ring) {
         ld_trap("ld_ringbuf_check", "a mask that is not the capacity less 1");
     case RINGBUF_BYTES:
         ld_trap("ld_ringbuf_check", "a capacity whose size in bytes, times the element size, does not fit in a size_t");
+    case RINGBUF_MAX_COUNT:
+        ld_trap("ld_ringbuf_check", "a limit on the count, max_count, of 0 or above the capacity");
+    case RINGBUF_MAX_BYTES:
+        ld_trap("ld_ringbuf_check", "a buffer whose size in bytes is above the limit, max_bytes");
     case RINGBUF_HELD:
         ld_trap("ld_ringbuf_check", "more elements than the capacity, or a head past the tail");
+    case RINGBUF_OVER_COUNT:
+        ld_trap("ld_ringbuf_check", "more elements than the limit on the count, max_count");
     }
 }
 

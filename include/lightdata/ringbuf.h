@@ -3,6 +3,7 @@
 
 #include <lightc/allocator.h>
 #include <lightc/types.h>
+#include <lightdata/limits.h>
 #include <lightdata/version.h>
 
 /*
@@ -27,6 +28,19 @@
  * caller gives. The ring keeps that allocator while it has the buffer,
  * and destroy passes the buffer's size to its free, as lightc's allocator
  * asks. The buffer is aligned to 16 bytes, whatever the allocator.
+ *
+ * Limits (<lightdata/limits.h>). ld_ringbuf_init_with takes limits,
+ * max_count and max_bytes, each LD_NO_LIMIT for none, and ld_ringbuf_init
+ * none; the ring keeps them while it has its buffer, as it does its
+ * capacity, and no call changes them. max_bytes bounds the buffer, which
+ * is all the ring holds from its allocator: init refuses one of more
+ * bytes, with LC_ERR_NOSPC, before it allocates. max_count bounds the
+ * elements it holds at once, below its capacity, which is a power of 2,
+ * when it is lower: the ring keeps the lower of the two as its max_count,
+ * and a push that would hold more than it is refused with LC_ERR_NOSPC,
+ * where one past the capacity says LC_ERR_FULL. push_n, reserve and
+ * commit take no more than max_count allows, as they take no more than
+ * the capacity does.
  *
  * A ring with no buffer. ld_ringbuf_init makes a ring, and when it fails
  * it leaves one with no buffer, as ld_ringbuf_destroy does; a ring that is
@@ -61,10 +75,12 @@
  * Hostile input. The ring never grows: init fixes its capacity, the
  * smallest power of 2 no less than min_capacity, so below twice it, or 1,
  * and its buffer, that many elements of element_size bytes, which is all
- * the memory it ever holds. That capacity is its limit: a producer that
- * input makes push faster than the consumer pops meets LC_ERR_FULL, at
- * once, and never makes the ring take more memory; it drops the element,
- * or tries again later, as the program decides. Each call takes a bounded
+ * the memory it ever holds, and which max_bytes bounds when min_capacity
+ * comes from input. That capacity, or max_count below it, is its limit: a
+ * producer that input makes push faster than the consumer pops meets
+ * LC_ERR_FULL, or LC_ERR_NOSPC at max_count, at once, and never makes the
+ * ring take more memory; it drops the element, or tries again later, as
+ * the program decides. Each call takes a bounded
  * number of steps, whatever the other side does, and none waits, spins or
  * takes a lock: push and pop O(1) and a copy of one element; push_n and
  * pop_n O(1) and a copy of the k elements they move, k at most the
@@ -108,7 +124,18 @@
  *                              be sized when it is above SIZE_MAX / 2 + 1,
  *                              or when the power of 2 it rounds up to,
  *                              times element_size, does not fit in a
- *                              size_t: no memory holds such a buffer.
+ *                              size_t: no memory holds such a buffer. So
+ *                              too past max_bytes.
+ *   A limit of 0               init_with: LC_ERR_INVAL, and a ring with no
+ *                              buffer.
+ *   Past a limit               init_with: LC_ERR_NOSPC, when the buffer
+ *                              would be larger than max_bytes, and a ring
+ *                              with no buffer. push: LC_ERR_NOSPC, when
+ *                              the ring holds max_count elements, below
+ *                              its capacity; the ring is as it was.
+ *                              push_n: as many as max_count leaves room
+ *                              for, 0 at it. reserve: a span of no more,
+ *                              and NULL at it.
  *   No memory                  init: LC_ERR_NOMEM, when the allocator
  *                              cannot give the buffer, and a ring with no
  *                              buffer.
@@ -231,6 +258,10 @@ typedef struct {
     size_t   element_size;
     size_t   capacity;      /* a power of 2, or 0 with no buffer */
     size_t   mask;           /* capacity - 1, for fast modulo; 0 with no buffer */
+    size_t   max_count;     /* the most elements held at once: the lower of the limit and the
+                               capacity; 0 with no buffer */
+    size_t   max_bytes;     /* the limit on the buffer's size in bytes, or LD_NO_LIMIT; 0 with no
+                               buffer */
     lc_allocator allocator; /* where the buffer comes from; all zero with no buffer */
     /* head/tail are atomic so the SPSC contract above actually holds: the
      * producer publishes a slot write with a release store to `tail`, and the
@@ -244,8 +275,9 @@ typedef struct {
  * Make an empty ring of at least min_capacity elements of element_size
  * bytes. Its capacity is the smallest power of 2 no less than
  * min_capacity, so 1 for a min_capacity of 0, and its buffer, which holds
- * that many elements, comes from lightc's heap: it is ld_ringbuf_init_with
- * of lc_allocator_heap(), so a program that calls it links the heap.
+ * that many elements, comes from lightc's heap, with no limits: it is
+ * ld_ringbuf_init_with of lc_allocator_heap() and LD_LIMITS_NONE, so a
+ * program that calls it links the heap.
  *
  * error = LC_ERR_INVAL for an element_size of 0. error = LC_ERR_NOMEM
  * when the heap cannot give the buffer, and when min_capacity cannot be
@@ -267,15 +299,21 @@ lc_result ld_ringbuf_init(ld_ringbuf *ring, size_t element_size, size_t min_capa
 /*
  * Make an empty ring as ld_ringbuf_init does, whose buffer comes from
  * allocator, one of lightc's (<lightc/allocator.h>), which the ring keeps
- * while it has the buffer: an arena or a buffer must outlive the ring.
- * error = LC_ERR_INVAL or LC_ERR_NOMEM as for ld_ringbuf_init, NOMEM when
- * the allocator cannot give the buffer; the ring then has no buffer, as
- * there. An allocator that is none of lightc's stops the program when init
- * allocates. A NULL ring is undefined.
+ * while it has the buffer: an arena or a buffer must outlive the ring. It
+ * holds limits, max_count and max_bytes, each LD_NO_LIMIT for none
+ * (Limits, above): the lower of max_count and its capacity is the most
+ * elements it holds at once.
+ *
+ * error = LC_ERR_INVAL or LC_ERR_NOMEM as for ld_ringbuf_init, INVAL too
+ * for a limit of 0, and NOMEM when the allocator cannot give the buffer;
+ * LC_ERR_NOSPC when the buffer, the capacity times element_size, would be
+ * larger than max_bytes, before it allocates. The ring then has no
+ * buffer, as there. An allocator that is none of lightc's stops the
+ * program when init allocates. A NULL ring is undefined.
  */
 [[nodiscard, gnu::nonnull(1)]]
 lc_result ld_ringbuf_init_with(ld_ringbuf *ring, size_t element_size, size_t min_capacity,
-                               lc_allocator allocator);
+                               lc_allocator allocator, ld_limits limits);
 
 /* Free the buffer, to the ring's allocator. The ring then has none, as
  * the top comment says: it may be destroyed again, or made again by init.
@@ -283,9 +321,11 @@ lc_result ld_ringbuf_init_with(ld_ringbuf *ring, size_t element_size, size_t min
 [[gnu::nonnull(1)]]
 void ld_ringbuf_destroy(ld_ringbuf *ring);
 
-/* Push element to tail. error = LC_ERR_FULL if full; the ring is then as
- * it was. Only the producer may call it. On a ring with no buffer it
- * traps, as the top comment says. A NULL ring or element is undefined. */
+/* Push element to tail. error = LC_ERR_FULL if full, holding as many
+ * elements as its capacity, or LC_ERR_NOSPC when it holds max_count, its
+ * limit, below the capacity; the ring is then as it was. Only the producer
+ * may call it. On a ring with no buffer it traps, as the top comment says.
+ * A NULL ring or element is undefined. */
 [[nodiscard, gnu::nonnull(1, 2)]]
 lc_result ld_ringbuf_push(ld_ringbuf *ring, const void *element);
 
@@ -303,8 +343,8 @@ void *ld_ringbuf_peek(const ld_ringbuf *ring);
 /*
  * Push as many of the n elements at `elements`, n * element_size bytes,
  * as there is room for, in their order, and say how many: value = the
- * count pushed, from 0, when the ring is full, to n. Only the producer may
- * call it. The consumer sees them all at once, with one store, as it sees
+ * count pushed, from 0, when the ring is full, or holds max_count, to n.
+ * Only the producer may call it. The consumer sees them all at once, with one store, as it sees
  * one push.
  *
  * error = LC_ERR_INVAL when n * element_size does not fit in a size_t, a
@@ -335,9 +375,10 @@ lc_result ld_ringbuf_pop_n(ld_ringbuf *ring, void *out, size_t n);
 /*
  * The producer's span: the free slots from the tail on, in one run of the
  * buffer, for the producer to write elements into in place. Returns the
- * first slot, and their number in *count: as many as are free, or as
- * follow before the end of the buffer, whichever is fewer. When the ring
- * is full, *count is 0 and it returns NULL. Only the producer may call it.
+ * first slot, and their number in *count: as many as are free, under
+ * max_count too, or as follow before the end of the buffer, whichever is
+ * fewer. When the ring is full, or holds max_count, *count is 0 and it
+ * returns NULL. Only the producer may call it.
  *
  * Nothing changes until ld_ringbuf_commit counts what was written: the
  * consumer sees none of the span, and a second reserve gives the same
@@ -442,15 +483,15 @@ size_t ld_ringbuf_count(const ld_ringbuf *ring);
 bool ld_ringbuf_is_empty(const ld_ringbuf *ring);
 
 /*
- * Tell whether the buffer is full, holding as many elements as its
- * capacity.
+ * Tell whether the buffer is full, holding as many elements as it may at
+ * once: its max_count, which is its capacity unless its limit is lower.
  *
  * To the producer, false holds until its next push, which then succeeds,
  * and true may have turned false since, as the consumer pops. To the
  * consumer, true holds until its next pop, and false may have turned true
  * since, as the producer pushes.
  *
- * To any other thread it is count == capacity, with count's excess: false
+ * To any other thread it is count >= max_count, with count's excess: false
  * means the buffer was not full at any moment between the two reads, but
  * true may be said of a buffer that was never full.
  *
@@ -480,16 +521,18 @@ void ld_ringbuf_clear(ld_ringbuf *ring);
  * They are, in the order it checks them:
  *
  *   - A ring with no buffer has every field 0, as the top comment says:
- *     no element size, capacity or mask, no allocator, and a head and a
- *     tail of 0.
+ *     no element size, capacity or mask, no limits, no allocator, and a
+ *     head and a tail of 0.
  *   - A ring with a buffer has an allocator of lightc's: a kind lightc
  *     has, with a context for an arena or a buffer and none for the heap
  *     or pages. It has an element size above 0, a capacity that
  *     is a power of 2, a mask of the capacity less 1, and a buffer whose
  *     size in bytes, the capacity times the element size, fits in a
  *     size_t.
+ *   - Its limits (Limits, above): a max_count from 1 up to the capacity,
+ *     and a buffer no larger than max_bytes.
  *   - It holds no more elements than its capacity: tail - head, which
- *     never wraps, is at most the capacity.
+ *     never wraps, is at most the capacity; nor than its max_count.
  *
  * It cannot see whether the buffer is as large as that product, as
  * lightc's allocator does not say how large a block is, nor whether the

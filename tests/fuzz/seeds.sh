@@ -50,7 +50,15 @@ seed() {
 # remove; of the others every fourth runs a whole cursor's pass inside,
 # and the rest get new values), 11 SHRINK (a byte, from 0xC0 up the heap
 # refusing the shrink's first allocation when it is even, its second when
-# odd). A key is a byte, odd for "k" and a byte's
+# odd), 12 LIMITS (limits), 13 CREATE_WITH (DESTROY's bytes, then
+# limits). Limits are a byte, whose low 3 bits pick max_count: 0 none, 1
+# one and (the u32 after) modulo 16, 2 the count less 2 and (the u32)
+# modulo 5, 3 (the u32) modulo 512, 4 LD_NO_LIMIT less 1 and (the u32)
+# modulo 2, 5 to 7 LD_NO_LIMIT; and whose next 3 bits pick max_bytes, of
+# the u32 shifted right by 8: 0 none, 1 one and it modulo 1024, 2 the
+# bytes the map holds less 2 and it modulo 5, 3 the bytes it holds and it
+# modulo 4096, 4 one and it modulo 64, in KiB, 5 LD_NO_LIMIT less 1 and
+# it modulo 2, 6 and 7 LD_NO_LIMIT. A key is a byte, odd for "k" and a byte's
 # number, even for (byte >> 1) % 17 bytes of the input. The first map is
 # of the caller's key 00 01 .. 0f.
 #
@@ -312,6 +320,52 @@ seed hashmap shrink-pile
     b 10 0; u64 0 0
 } >> "$file"
 
+seed hashmap limits
+{
+    b 13 1                             # CREATE_WITH, a map of the caller's key 00 01 .. 0f,
+    i=0
+    while [ $i -lt 16 ]; do b $i; i=$((i + 1)); done
+    b $((1 | 7 << 3)); u32 4           # at most 5 entries, and no limit on the bytes
+    b 6 0 10                           # FILL f0 to f9: 5, then each refused
+    b 0 1 1 1                          # SET k1: refused
+    b 0 1 1 248                        # SET k1, the heap to refuse its copy: the limit comes first
+    b 0 4; t f0; b 1                   # SET f0, which the map holds: a new value
+    b 3 4; t f0                        # REMOVE f0
+    b 0 1 1 1                          # SET k1: taken
+    b 12 $((2 | 2 << 3)); u32 $((1 | 1 << 8))   # LIMITS one below the count and the bytes: refused
+    b 12 $((2 | 2 << 3)); u32 $((2 | 2 << 8))   # LIMITS at them
+    b 0 1 2 1                          # SET k2: refused
+    b 12 0; u32 0                      # LIMITS of 0: refused
+    b 12 $((7 | 7 << 3)); u32 0        # LIMITS none
+    b 6 0 200                          # FILL f0 to f199
+    b 12 $((7 | 2 << 3)); u32 $((2 << 8))       # LIMITS at the bytes held
+    b 6 200 20                         # FILL: each refused
+    b 5; u64 0x55555555 0x55555555     # ITERATE_REMOVE every other one
+    b 11 0                             # SHRINK: never refused
+    b 6 200 20                         # FILL: room again
+    b 9 0                              # CLEAR
+    b 7 0                              # DESTROY: the limits stay; a map of none
+} >> "$file"
+
+seed hashmap limit-growth
+{
+    b 6 0 12                           # FILL f0 to f11: 12 entries in 16 slots, 3/4 of them
+    b 12 $((7 | 3 << 3)); u32 $((100 << 8))     # LIMITS 100 bytes past what the map holds
+    b 0 1 1 1                          # SET k1: room for its copy, not for 32 slots
+    b 0 1 1 250                        # SET k1, the heap to refuse the table: the limit comes first
+    b 12 $((7 | 4 << 3)); u32 $((1 << 8))       # LIMITS 2 KiB
+    b 0 1 1 1                          # SET k1: 32 slots
+    b 6 20 40                          # FILL f20 to f59: up to what 2 KiB holds
+    b 13 0; b $((3 | 1 << 3)); u32 $((511 << 8 | 100))   # CREATE_WITH, of ld_hashmap_create, 100 entries, 512 bytes
+    b 0 1 1 1                          # SET k1: refused, as 16 slots are 512 bytes; no key taken
+    b 0 0 1                            # SET "": refused too, its copy 1 byte
+    b 12 $((7 | 7 << 3)); u32 0        # LIMITS none
+    b 0 1 1 1                          # SET k1: it takes its key
+    b 13 0; b 0; u32 0                 # CREATE_WITH limits of 0
+    b 0 1 1 1                          # SET k1: refused
+    b 11 0                             # SHRINK: nothing
+} >> "$file"
+
 # --- diff_siphash: a key, an offset and a message (see diff_siphash.c) ---
 #
 # 16 bytes of key, a byte whose low 3 bits are the offset of the key and
@@ -358,8 +412,17 @@ seed siphash long
 # the count. A count is a byte, modulo 8: 0 none, 1 to 3 one and (a u16)
 # modulo 16, 4 (a u16) modulo 400, 5 the heap's budget in elements less
 # 1, and (a u16) modulo 4, 6 SIZE_MAX / size, one past it when (a u16) is
-# odd, 7 SIZE_MAX less (a u16) modulo 4. The first array is of 8-byte
-# elements.
+# odd, 7 SIZE_MAX less (a u16) modulo 4. 16 LIMITS (limits), 17
+# CREATE_WITH (CREATE's byte, then limits). Limits are a byte, whose low 3
+# bits pick max_count: 0 none, 1 one and (the u32 after) modulo 16, 2 the
+# capacity less 2 and (the u32) modulo 5, 3 the count and (the u32)
+# modulo 64, 4 the heap's budget in elements less 2 and (the u32) modulo
+# 5, 5 LD_NO_LIMIT less 1 and (the u32) modulo 2, 6 and 7 LD_NO_LIMIT;
+# and whose next 3 bits pick max_bytes, of the u32 shifted right by 8: 0
+# none, 1 one and it modulo 256, 2 the buffer's bytes less 2 and it modulo
+# 5, 3 the count and it modulo 64, in elements, and a part of one, 4 the
+# heap's budget less 2 and it modulo 5, 5 LD_NO_LIMIT less 1 and it
+# modulo 2, 6 and 7 LD_NO_LIMIT. The first array is of 8-byte elements.
 
 seed array basics
 {
@@ -505,6 +568,54 @@ seed array range-wraps
     b 15                               # SHRINK: nothing
 } >> "$file"
 
+seed array limits
+{
+    b 17 7 $((1 | 6 << 3)); u32 10     # CREATE_WITH 8-byte elements, at most 11
+    b 7 20                             # FILL: 8, then 11, then refused
+    b 0 0                              # PUSH: refused
+    b 3 0; u16 0; b 0                  # INSERT at 0: refused
+    b 11 0; u32 0; b 1; u16 0          # APPEND 1: refused
+    b 12 0; u16 0; b 0; u32 0; b 1; u16 2        # INSERT_RANGE 3 at 0: refused
+    b 5 1; u32 0                       # RESERVE the capacity: nothing to do
+    b 5 1; u32 1                       # RESERVE one past it: refused
+    b 1 0                              # POP
+    b 0 0                              # PUSH: taken again
+    b 13 0; u16 0; b 1; u16 4          # REMOVE_RANGE 5 at 0
+    b 11 0; u32 0; b 1; u16 7          # APPEND 8: refused
+    b 11 0; u32 0; b 1; u16 4          # APPEND 5: taken
+    b 15                               # SHRINK
+    b 16 $((2 | 2 << 3)); u32 $((1 | 1 << 8))    # LIMITS one below the capacity and its bytes: refused
+    b 16 $((2 | 2 << 3)); u32 $((2 | 2 << 8))    # LIMITS at them
+    b 0 0                              # PUSH: refused
+    b 16 0; u32 0                      # LIMITS of 0: refused
+    b 16 $((6 | 6 << 3)); u32 0        # LIMITS none
+    b 7 30                             # FILL: past 11
+    b 8                                # DESTROY: the limits stay
+    b 7 3
+} >> "$file"
+
+seed array limit-bytes
+{
+    b 17 2 $((6 | 1 << 3)); u32 $((99 << 8))     # CREATE_WITH 2-byte elements, 100 bytes: 50 of them
+    b 7 60                             # FILL: 8, 16, 32, 50, then refused
+    b 5 4; u32 0                       # RESERVE SIZE_MAX / 2 - 2: past the limit
+    b 5 3; u32 4                       # RESERVE SIZE_MAX / 2 + 2: its size does not fit, which comes first
+    b 9 7                              # CREATE 8-byte elements, no limits
+    b 16 $((6 | 4 << 3)); u32 0        # LIMITS 2 bytes below the heap's budget
+    b 5 2; u32 2                       # RESERVE the budget's elements: refused
+    b 5 2; u32 1                       # RESERVE one fewer: taken, cut to what the limit holds
+    b 17 0 $((1 | 6 << 3)); u32 0      # CREATE_WITH elements of size 0
+    b 0 0                              # PUSH: refused for the size
+    b 17 13 0; u32 0                   # CREATE_WITH 72-byte elements, limits of 0
+    b 0 0                              # PUSH: refused
+    b 5 0; u32 0                       # RESERVE 0: nothing to do
+    b 15                               # SHRINK: nothing
+    b 16 $((1 | 6 << 3)); u32 2        # LIMITS 3 elements
+    b 7 5                              # FILL: 3, then refused
+    b 10 0 0                           # HEAP_FAIL, PUSH: refused by the limit before the heap
+    b 1 0 0 0                          # POP, PUSH: no growth, so the heap is not asked
+} >> "$file"
+
 # --- model_list: operations (see model_list.c) ---
 #
 # Kinds: 0 PUSH_FRONT, 1 PUSH_BACK (a list, a node), 2 REMOVE (a node, a
@@ -617,7 +728,14 @@ seed list insert-splice
 # elements to commit or release, modulo the span and 1). A count is a
 # byte, modulo 6: 0 none, 1 or 2 one and (a u16) modulo the capacity and
 # 4, 3 (a u16) modulo 300, 4 SIZE_MAX / size, one past it when (a u16) is
-# odd, 5 SIZE_MAX less (a u16) modulo 4.
+# odd, 5 SIZE_MAX less (a u16) modulo 4. 15 INIT_WITH (INIT's bytes,
+# then limits: a byte, whose low 3 bits pick max_count: 0 none, 1 one and
+# (the u32 after) modulo 8, 2 the capacity less 2 and (the u32) modulo 5,
+# 3 (the u32) modulo 300, 4 LD_NO_LIMIT less 1 and (the u32) modulo 2, 5
+# to 7 LD_NO_LIMIT; and whose next 3 bits pick max_bytes, of the u32
+# shifted right by 8: 0 none, 1 one and it modulo 256, 2 the buffer's
+# bytes less 2 and it modulo 5, 3 it modulo the heap's budget and 1, 4
+# LD_NO_LIMIT less 1 and it modulo 2, 5 to 7 LD_NO_LIMIT).
 # The first ring is of 8-byte elements and capacity 4.
 
 seed ringbuf basics
@@ -714,6 +832,33 @@ seed ringbuf advance
     b 6 9 1; u16 4      # INIT of 33-byte elements, capacity 16
     b 9 7               # ADVANCE to SIZE_MAX - 7
     b 3 20 4 3 3 20 4 20
+} >> "$file"
+
+seed ringbuf limits
+{
+    b 15 6 0; u16 16; b $((1 | 6 << 3)); u32 4   # INIT_WITH 8-byte elements, capacity 16, at most 5
+    b 3 20                             # FILL: 5, then refused, LC_ERR_NOSPC
+    b 0                                # PUSH: refused
+    b 11 1; u16 3                      # PUSH_N 4: none taken
+    b 13 4                             # RESERVE: no span
+    b 1                                # POP
+    b 13 4                             # RESERVE: one slot
+    b 4 10                             # DRAIN
+    b 11 1; u16 9                      # PUSH_N 10: 5 taken
+    b 14 3                             # PEEK_SPAN, release 3
+    b 13 9                             # RESERVE: 3 slots
+    b 4 10 9 3                         # DRAIN, ADVANCE to SIZE_MAX - 3
+    b 3 10 4 3 3 10                    # FILL past SIZE_MAX, DRAIN 3, FILL
+    b 15 6 0; u16 16; b $((6 | 2 << 3)); u32 $((1 << 8))   # INIT_WITH max_bytes 1 below the buffer: refused
+    b 15 6 0; u16 16; b $((6 | 2 << 3)); u32 $((2 << 8))   # INIT_WITH max_bytes the buffer's: taken
+    b 15 6 0; u16 16; b 0; u32 0       # INIT_WITH limits of 0: refused
+    b 15 6 0; u16 16; b $((2 | 6 << 3)); u32 2             # INIT_WITH at most the capacity
+    b 3 20 0                           # FILL, PUSH: full, LC_ERR_FULL
+    b 15 11 5; u16 0; b $((6 | 1 << 3)); u32 0   # INIT_WITH a capacity that cannot be sized, 1 byte: no memory comes first
+    b 10                               # HEAP_FAIL
+    b 15 6 0; u16 4; b $((1 | 6 << 3)); u32 1    # INIT_WITH, its buffer refused
+    b 15 6 0; u16 4; b $((1 | 6 << 3)); u32 1    # INIT_WITH at most 2
+    b 8 0                              # ZERO, PUSH: not made, as it traps
 } >> "$file"
 
 # --- model_sort: sorts (see model_sort.c) ---

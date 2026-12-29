@@ -986,10 +986,10 @@ static void test_hashmap_set_without_getrandom(void) {
  * LC_ERR_NOMEM. No table in memory has such a capacity, and a set reads
  * its map's table, for the key, before it would grow it, so the sizes are
  * checked here rather than through a map made by hand. An entry is 32
- * bytes, and the map 80, as <lightdata/hashmap.h> says. */
+ * bytes, and the map 120, as <lightdata/hashmap.h> says. */
 static void test_hashmap_growth_that_does_not_fit_fails(void) {
     TEST_ASSERT_EQ(sizeof(ld_hashmap_entry), (size_t)32);
-    TEST_ASSERT_EQ(sizeof(ld_hashmap), (size_t)96);
+    TEST_ASSERT_EQ(sizeof(ld_hashmap), (size_t)120);
     const size_t too_large[] = {
         ((size_t)1 << 59),          /* 2^60 slots fit, 2^60 * 32 bytes do not */
         ((size_t)1 << 63),          /* 2^64 slots do not */
@@ -4106,9 +4106,13 @@ static void test_ringbuf_spans_past_their_end_trap(void) {
  * into its slot before the commit that counted it. Spans and counts of
  * every size from 1 to the capacity are taken, so commits and releases of
  * part of a span, and spans cut by the end of the buffer, come often.
+ * Run again with a limit on the count below the capacity, the producer
+ * never sees the ring hold more than the limit, nor a span longer than its
+ * room under it.
  */
 #define SPAN_N 200000
 static ld_ringbuf span_ring;
+static atomic_bool span_over_limit;
 
 static int32_t span_producer(void *arg) {
     (void)arg;
@@ -4119,6 +4123,8 @@ static int32_t span_producer(void *arg) {
         if (turn % 2 == 0) {
             size_t count;
             uint32_t *span = ld_ringbuf_reserve(&span_ring, &count);
+            if (ld_ringbuf_count(&span_ring) + count > span_ring.max_count)
+                atomic_store(&span_over_limit, true);
             if (count > want) count = want;
             for (size_t i = 0; i < count; i++) span[i] = next + (uint32_t)i;
             ld_ringbuf_commit(&span_ring, count);
@@ -4128,12 +4134,16 @@ static int32_t span_producer(void *arg) {
             lc_result r = ld_ringbuf_push_n(&span_ring, chunk, want);
             next += (uint32_t)r.value;
         }
+        /* The producer's count is never below what the ring holds, as
+         * the head it reads is never ahead of the consumer's. */
+        if (ld_ringbuf_count(&span_ring) > span_ring.max_count) atomic_store(&span_over_limit, true);
     }
     return 0;
 }
 
-static void test_ringbuf_spans_across_threads(void) {
-    TEST_REQUIRE_OK(ld_ringbuf_init(&span_ring, sizeof(uint32_t), 16));
+static void spans_across_threads(ld_limits limits) {
+    TEST_REQUIRE_OK(ld_ringbuf_init_with(&span_ring, sizeof(uint32_t), 16, lc_allocator_heap(), limits));
+    atomic_store(&span_over_limit, false);
     lc_thread prod;
     TEST_REQUIRE_OK(lc_thread_create(&prod, span_producer, NULL));
     uint32_t expected = 0, chunk[16];
@@ -4155,9 +4165,580 @@ static void test_ringbuf_spans_across_threads(void) {
     }
     lc_thread_join(&prod);
     TEST_ASSERT(in_order);
+    TEST_ASSERT(!atomic_load(&span_over_limit));
     TEST_ASSERT_EQ(expected, (uint32_t)SPAN_N);
     TEST_ASSERT(ld_ringbuf_is_empty(&span_ring));
     ld_ringbuf_destroy(&span_ring);
+}
+
+static void test_ringbuf_spans_across_threads(void) {
+    spans_across_threads(LD_LIMITS_NONE);
+}
+
+static void test_ringbuf_spans_across_threads_under_a_limit(void) {
+    spans_across_threads((ld_limits){ .max_count = 5, .max_bytes = LD_NO_LIMIT });
+}
+
+
+/* ========================================================================
+ * The limits (<lightdata/limits.h>)
+ * ======================================================================== */
+
+static ld_limits limits_of(size_t max_count, size_t max_bytes) {
+    return (ld_limits){ .max_count = max_count, .max_bytes = max_bytes };
+}
+
+static bool is_error(lc_result r, int32_t error) {
+    return lc_is_err(r) && r.error == error;
+}
+
+static bool is_error_ptr(lc_result_ptr r, int32_t error) {
+    return lc_ptr_is_err(r) && r.error == error;
+}
+
+/* Whether elements 0 to count - 1 of arr hold 0 to count - 1. */
+static bool array_holds_0_to(const ld_array *arr, uint32_t count) {
+    if (ld_array_count(arr) != count) return false;
+    for (uint32_t i = 0; i < count; i++)
+        if (*(const uint32_t *)ld_array_get(arr, i) != i) return false;
+    return true;
+}
+
+/* --- The array --- */
+
+/* LD_LIMITS_NONE is the array of ld_array_create: the same capacities,
+ * doubling from 8, and the same calls succeed. */
+static void test_array_with_no_limits_grows_as_before(void) {
+    ld_array plain = ld_array_create(sizeof(uint32_t));
+    ld_array limited = ld_array_create_with(sizeof(uint32_t), lc_allocator_heap(), LD_LIMITS_NONE);
+    TEST_ASSERT_EQ(limited.max_count, LD_NO_LIMIT);
+    TEST_ASSERT_EQ(limited.max_bytes, LD_NO_LIMIT);
+    TEST_ASSERT_EQ(plain.max_count, LD_NO_LIMIT);
+    TEST_ASSERT_EQ(plain.max_bytes, LD_NO_LIMIT);
+    for (uint32_t i = 0; i < 1000; i++) {
+        TEST_REQUIRE_PTR_OK(ld_array_push(&plain, &i));
+        TEST_REQUIRE_PTR_OK(ld_array_push(&limited, &i));
+        TEST_REQUIRE_EQ(plain.capacity, limited.capacity);
+    }
+    TEST_ASSERT_EQ(limited.capacity, (size_t)1024);
+    TEST_ASSERT_OK(ld_array_reserve(&limited, 5000));
+    TEST_ASSERT_EQ(limited.capacity, (size_t)8192);
+    ld_array_check(&limited);
+    ld_array_destroy(&plain);
+    ld_array_destroy(&limited);
+}
+
+/* A limit of 10 elements: growth, which doubles, stops at 10, not 16; and
+ * then each call that would hold an eleventh, push, insert, append,
+ * insert_range and reserve, fails with LC_ERR_NOSPC and leaves the array
+ * as it was, its buffer where it was. One removed, a push succeeds again. */
+static void test_array_limit_on_the_count_refuses_each_growth_past_it(void) {
+    ld_array arr = ld_array_create_with(sizeof(uint32_t), lc_allocator_heap(), limits_of(10, LD_NO_LIMIT));
+    for (uint32_t i = 0; i < 10; i++) TEST_REQUIRE_PTR_OK(ld_array_push(&arr, &i));
+    TEST_ASSERT_EQ(arr.capacity, (size_t)10);
+    void *buffer = arr.data;
+    uint32_t more[3] = { 10, 11, 12 };
+    TEST_ASSERT(is_error_ptr(ld_array_push(&arr, &more[0]), LC_ERR_NOSPC));
+    TEST_ASSERT(is_error_ptr(ld_array_insert(&arr, 0, &more[0]), LC_ERR_NOSPC));
+    TEST_ASSERT(is_error(ld_array_append(&arr, more, 1), LC_ERR_NOSPC));
+    TEST_ASSERT(is_error(ld_array_insert_range(&arr, 3, more, 3), LC_ERR_NOSPC));
+    TEST_ASSERT(is_error(ld_array_reserve(&arr, 11), LC_ERR_NOSPC));
+    TEST_ASSERT(array_holds_0_to(&arr, 10));
+    TEST_ASSERT_EQ(arr.capacity, (size_t)10);
+    TEST_ASSERT(arr.data == buffer);
+    TEST_ASSERT_OK(ld_array_reserve(&arr, 10));
+    TEST_ASSERT_OK(ld_array_append(&arr, more, 0));
+    ld_array_check(&arr);
+
+    uint32_t last;
+    TEST_ASSERT(ld_array_pop(&arr, &last));
+    TEST_ASSERT_PTR_OK(ld_array_push(&arr, &last));
+    TEST_ASSERT(array_holds_0_to(&arr, 10));
+
+    /* An append that would take it past the limit from below. */
+    TEST_ASSERT_OK(ld_array_remove_range(&arr, 8, 2));
+    TEST_ASSERT(is_error(ld_array_append(&arr, more, 3), LC_ERR_NOSPC));
+    TEST_ASSERT(array_holds_0_to(&arr, 8));
+    ld_array_destroy(&arr);
+}
+
+/* A limit of 50 bytes on elements of 4: the buffer grows to 12 elements,
+ * 48 bytes, the most within it, and no more. A limit below one element
+ * refuses the first push. */
+static void test_array_limit_on_bytes_counts_the_buffer(void) {
+    ld_array arr = ld_array_create_with(sizeof(uint32_t), lc_allocator_heap(), limits_of(LD_NO_LIMIT, 50));
+    for (uint32_t i = 0; i < 12; i++) TEST_REQUIRE_PTR_OK(ld_array_push(&arr, &i));
+    TEST_ASSERT_EQ(arr.capacity, (size_t)12);
+    uint32_t more = 12;
+    TEST_ASSERT(is_error_ptr(ld_array_push(&arr, &more), LC_ERR_NOSPC));
+    TEST_ASSERT(array_holds_0_to(&arr, 12));
+    ld_array_check(&arr);
+    ld_array_destroy(&arr);
+
+    ld_array small = ld_array_create_with(sizeof(uint32_t), lc_allocator_heap(), limits_of(LD_NO_LIMIT, 3));
+    TEST_ASSERT(is_error_ptr(ld_array_push(&small, &more), LC_ERR_NOSPC));
+    TEST_ASSERT(small.data == NULL);
+    TEST_ASSERT_EQ(small.capacity, (size_t)0);
+    ld_array_destroy(&small);
+
+    /* Both: the lower of 100 elements and 64 bytes, 16 elements. */
+    ld_array both = ld_array_create_with(sizeof(uint32_t), lc_allocator_heap(), limits_of(100, 64));
+    TEST_ASSERT_OK(ld_array_reserve(&both, 9));
+    TEST_ASSERT_EQ(both.capacity, (size_t)16);
+    TEST_ASSERT(is_error(ld_array_reserve(&both, 17), LC_ERR_NOSPC));
+    ld_array_destroy(&both);
+}
+
+/* A limit of 0 is not "no limit": ld_array_create_with keeps it, and each
+ * call that would grow the array fails with LC_ERR_INVAL, as for elements
+ * of size 0, until set_limits gives it limits; set_limits refuses one too,
+ * and keeps the limits it had. What allocates nothing succeeds. */
+static void test_array_limit_of_0_is_inval(void) {
+    const ld_limits zeros[] = { limits_of(0, LD_NO_LIMIT), limits_of(LD_NO_LIMIT, 0), limits_of(0, 0) };
+    for (size_t z = 0; z < sizeof zeros / sizeof zeros[0]; z++) {
+        ld_array arr = ld_array_create_with(sizeof(uint32_t), lc_allocator_heap(), zeros[z]);
+        uint32_t one = 1;
+        TEST_ASSERT(is_error_ptr(ld_array_push(&arr, &one), LC_ERR_INVAL));
+        TEST_ASSERT(is_error_ptr(ld_array_insert(&arr, 0, &one), LC_ERR_INVAL));
+        TEST_ASSERT(is_error(ld_array_append(&arr, &one, 1), LC_ERR_INVAL));
+        TEST_ASSERT(is_error(ld_array_insert_range(&arr, 0, &one, 1), LC_ERR_INVAL));
+        TEST_ASSERT(is_error(ld_array_reserve(&arr, 1), LC_ERR_INVAL));
+        TEST_ASSERT_OK(ld_array_reserve(&arr, 0));
+        TEST_ASSERT_OK(ld_array_shrink(&arr));
+        TEST_ASSERT(arr.data == NULL);
+        ld_array_check(&arr);
+
+        for (size_t y = 0; y < sizeof zeros / sizeof zeros[0]; y++)
+            TEST_ASSERT(is_error(ld_array_set_limits(&arr, zeros[y]), LC_ERR_INVAL));
+        TEST_ASSERT_EQ(arr.max_count, zeros[z].max_count);
+        TEST_ASSERT_EQ(arr.max_bytes, zeros[z].max_bytes);
+        TEST_ASSERT_OK(ld_array_set_limits(&arr, limits_of(4, LD_NO_LIMIT)));
+        TEST_ASSERT_PTR_OK(ld_array_push(&arr, &one));
+        TEST_ASSERT_EQ(arr.capacity, (size_t)4);
+        ld_array_destroy(&arr);
+    }
+}
+
+/* A size that does not fit in a size_t is LC_ERR_NOMEM, as without
+ * limits, though it is past the limits too; one that fits but is past a
+ * limit is LC_ERR_NOSPC. Neither wraps. */
+static void test_array_size_that_does_not_fit_is_nomem_past_a_limit_too(void) {
+    ld_array arr = ld_array_create_with(sizeof(uint64_t), lc_allocator_heap(), limits_of(100, 4096));
+    TEST_ASSERT(is_error(ld_array_reserve(&arr, SIZE_MAX / 4), LC_ERR_NOMEM));
+    TEST_ASSERT(is_error(ld_array_reserve(&arr, SIZE_MAX), LC_ERR_NOMEM));
+    TEST_ASSERT(is_error(ld_array_reserve(&arr, 101), LC_ERR_NOSPC));
+    TEST_ASSERT(is_error(ld_array_reserve(&arr, SIZE_MAX / 8), LC_ERR_NOSPC));
+    TEST_ASSERT_EQ(arr.capacity, (size_t)0);
+    uint64_t x = 7;
+    TEST_ASSERT_PTR_OK(ld_array_push(&arr, &x));
+    TEST_ASSERT(is_error(ld_array_reserve(&arr, SIZE_MAX / 4), LC_ERR_NOMEM));
+    TEST_ASSERT_EQ(arr.capacity, (size_t)8);
+    ld_array_destroy(&arr);
+
+    /* A limit in bytes not a multiple of the element size, near SIZE_MAX. */
+    ld_array big = ld_array_create_with(16, lc_allocator_heap(), limits_of(LD_NO_LIMIT, SIZE_MAX - 1));
+    TEST_ASSERT_OK(ld_array_reserve(&big, 3));
+    TEST_ASSERT_EQ(big.capacity, (size_t)8);
+    TEST_ASSERT(is_error(ld_array_reserve(&big, SIZE_MAX / 16 + 1), LC_ERR_NOMEM));
+    ld_array_destroy(&big);
+}
+
+/* set_limits: refused, with LC_ERR_NOSPC, while the buffer is past the new
+ * limits, so the array keeps its limits; a shrink first brings the buffer
+ * within them. Lowered to the buffer, the next growth is refused; raised,
+ * it succeeds. */
+static void test_array_set_limits_lowers_and_raises_them(void) {
+    ld_array arr = ld_array_create(sizeof(uint64_t));
+    for (uint32_t i = 0; i < 20; i++) {
+        uint64_t v = i;
+        TEST_REQUIRE_PTR_OK(ld_array_push(&arr, &v));
+    }
+    TEST_REQUIRE_EQ(arr.capacity, (size_t)32);
+    TEST_ASSERT(is_error(ld_array_set_limits(&arr, limits_of(20, LD_NO_LIMIT)), LC_ERR_NOSPC));
+    TEST_ASSERT(is_error(ld_array_set_limits(&arr, limits_of(LD_NO_LIMIT, 32 * 8 - 1)), LC_ERR_NOSPC));
+    TEST_ASSERT_EQ(arr.max_count, LD_NO_LIMIT);
+    TEST_ASSERT_EQ(arr.max_bytes, LD_NO_LIMIT);
+    TEST_ASSERT_OK(ld_array_shrink(&arr));
+    TEST_ASSERT_EQ(arr.capacity, (size_t)20);
+    TEST_ASSERT_OK(ld_array_set_limits(&arr, limits_of(20, 20 * 8)));
+    uint64_t v = 20;
+    TEST_ASSERT(is_error_ptr(ld_array_push(&arr, &v), LC_ERR_NOSPC));
+    TEST_ASSERT_EQ(ld_array_count(&arr), (size_t)20);
+    ld_array_check(&arr);
+    TEST_ASSERT_OK(ld_array_set_limits(&arr, limits_of(30, LD_NO_LIMIT)));
+    TEST_ASSERT_PTR_OK(ld_array_push(&arr, &v));
+    TEST_ASSERT_EQ(arr.capacity, (size_t)30);    /* 40, cut to 30 */
+    ld_array_check(&arr);
+    ld_array_destroy(&arr);
+}
+
+/* The limits stay through destroy, as the allocator does. */
+static void test_array_limits_stay_through_destroy(void) {
+    ld_array arr = ld_array_create_with(sizeof(uint32_t), lc_allocator_heap(), limits_of(3, 1000));
+    uint32_t v = 1;
+    for (int i = 0; i < 3; i++) TEST_REQUIRE_PTR_OK(ld_array_push(&arr, &v));
+    ld_array_destroy(&arr);
+    TEST_ASSERT_EQ(arr.max_count, (size_t)3);
+    TEST_ASSERT_EQ(arr.max_bytes, (size_t)1000);
+    for (int i = 0; i < 3; i++) TEST_REQUIRE_PTR_OK(ld_array_push(&arr, &v));
+    TEST_ASSERT(is_error_ptr(ld_array_push(&arr, &v), LC_ERR_NOSPC));
+    ld_array_destroy(&arr);
+}
+
+/* --- The hash map --- */
+
+/* Every key "k<n>" here is 7 bytes, and its copy 8. */
+#define KEY_COPY 8u
+#define ENTRY_BYTES sizeof(ld_hashmap_entry)
+
+static bool map_set_keys(ld_hashmap *map, uintptr_t first, uintptr_t end) {
+    char buf[16];
+    for (uintptr_t n = first; n < end; n++)
+        if (lc_is_err(ld_hashmap_set(map, numbered_key(buf, sizeof buf, "k", n), (void *)(n + 1)))) return false;
+    return true;
+}
+
+static bool map_holds_keys(const ld_hashmap *map, uintptr_t first, uintptr_t end) {
+    char buf[16];
+    for (uintptr_t n = first; n < end; n++)
+        if (!holds(map, numbered_key(buf, sizeof buf, "k", n), (void *)(n + 1))) return false;
+    return ld_hashmap_count(map) == end - first;
+}
+
+/* A limit of 5 entries: the sixth new key is refused with LC_ERR_NOSPC,
+ * and the map is as it was, its generation too; a new value for a key it
+ * holds is not refused, and once one is removed a new key is taken. */
+static void test_hashmap_limit_on_the_count_refuses_a_new_key(void) {
+    ld_hashmap map = ld_hashmap_create_keyed_with(reference_key(), lc_allocator_heap(), limits_of(5, LD_NO_LIMIT));
+    TEST_REQUIRE(map_set_keys(&map, 0, 5));
+    uint64_t generation = map.generation;
+    const ld_hashmap_entry *table = map.entries;
+    TEST_ASSERT(is_error(ld_hashmap_set(&map, "k000005", (void *)6), LC_ERR_NOSPC));
+    TEST_ASSERT(lacks(&map, "k000005"));
+    TEST_ASSERT(map_holds_keys(&map, 0, 5));
+    TEST_ASSERT_EQ(map.generation, generation);
+    TEST_ASSERT(map.entries == table);
+    TEST_ASSERT_EQ(map.key_bytes, (size_t)5 * KEY_COPY);
+    ld_hashmap_check(&map);
+
+    TEST_ASSERT_OK(ld_hashmap_set(&map, "k000004", (void *)99));
+    TEST_ASSERT(holds(&map, "k000004", (void *)99));
+    TEST_ASSERT(ld_hashmap_remove(&map, "k000004", NULL));
+    TEST_ASSERT_EQ(map.key_bytes, (size_t)4 * KEY_COPY);
+    TEST_ASSERT_OK(ld_hashmap_set(&map, "k000005", (void *)6));
+    TEST_ASSERT(holds(&map, "k000005", (void *)6));
+    ld_hashmap_check(&map);
+    ld_hashmap_destroy(&map);
+}
+
+/* max_bytes counts the table, 32 bytes a slot, and the keys' copies,
+ * each its length and a NUL: in the first table, 16 slots, 512 bytes,
+ * and three keys of 8, 536 bytes hold three entries, and not a fourth. */
+static void test_hashmap_limit_on_bytes_counts_the_table_and_the_keys(void) {
+    size_t bytes = 16 * ENTRY_BYTES + 3 * KEY_COPY;
+    ld_hashmap map = ld_hashmap_create_keyed_with(reference_key(), lc_allocator_heap(), limits_of(LD_NO_LIMIT, bytes));
+    TEST_REQUIRE(map_set_keys(&map, 0, 3));
+    TEST_ASSERT(is_error(ld_hashmap_set(&map, "k000003", NULL), LC_ERR_NOSPC));
+    TEST_ASSERT(is_error(ld_hashmap_set(&map, "", NULL), LC_ERR_NOSPC));   /* its copy is 1 byte */
+    TEST_ASSERT(map_holds_keys(&map, 0, 3));
+    TEST_ASSERT_EQ(map.key_bytes, (size_t)3 * KEY_COPY);
+    ld_hashmap_check(&map);
+    /* A shorter key fits where a longer did not. */
+    TEST_ASSERT(ld_hashmap_remove(&map, "k000002", NULL));
+    TEST_ASSERT_OK(ld_hashmap_set(&map, "short", NULL));
+    TEST_ASSERT_OK(ld_hashmap_set(&map, "", NULL));
+    TEST_ASSERT(is_error(ld_hashmap_set(&map, "x", NULL), LC_ERR_NOSPC));
+    TEST_ASSERT_EQ(map.key_bytes, (size_t)2 * KEY_COPY + 6 + 1);
+    ld_hashmap_check(&map);
+    ld_hashmap_clear(&map, NULL);
+    TEST_ASSERT_EQ(map.key_bytes, (size_t)0);
+    TEST_ASSERT(map_set_keys(&map, 0, 3));
+    ld_hashmap_destroy(&map);
+
+    /* A limit below the first table: no set of a new key succeeds, and
+     * none allocates. */
+    ld_hashmap tiny = ld_hashmap_create_with(lc_allocator_heap(), limits_of(LD_NO_LIMIT, 16 * ENTRY_BYTES));
+    TEST_ASSERT(is_error(ld_hashmap_set(&tiny, "", NULL), LC_ERR_NOSPC));
+    TEST_ASSERT(tiny.entries == NULL);
+    TEST_ASSERT(!tiny.keyed);
+    ld_hashmap_destroy(&tiny);
+}
+
+/* The map is 3/4 full at 12 entries of 16 slots; a 13th takes a table of
+ * 32, 1,024 bytes, past a limit of 608: refused before anything is
+ * allocated, the table where it was. */
+static void test_hashmap_growth_past_max_bytes_is_refused_before_it_allocates(void) {
+    size_t bytes = 16 * ENTRY_BYTES + 12 * KEY_COPY;
+    ld_hashmap map = ld_hashmap_create_keyed_with(reference_key(), lc_allocator_heap(), limits_of(LD_NO_LIMIT, bytes));
+    TEST_REQUIRE(map_set_keys(&map, 0, 12));
+    TEST_REQUIRE_EQ(map.capacity, (size_t)16);
+    const ld_hashmap_entry *table = map.entries;
+    TEST_ASSERT(is_error(ld_hashmap_set(&map, "k000012", NULL), LC_ERR_NOSPC));
+    TEST_ASSERT(map.entries == table);
+    TEST_ASSERT_EQ(map.capacity, (size_t)16);
+    TEST_ASSERT(map_holds_keys(&map, 0, 12));
+    ld_hashmap_check(&map);
+    /* Room for the larger table, and the key: it grows. */
+    TEST_ASSERT_OK(ld_hashmap_set_limits(&map, limits_of(LD_NO_LIMIT, 32 * ENTRY_BYTES + 13 * KEY_COPY)));
+    TEST_ASSERT_OK(ld_hashmap_set(&map, "k000012", (void *)13));
+    TEST_ASSERT_EQ(map.capacity, (size_t)32);
+    TEST_ASSERT(map_holds_keys(&map, 0, 13));
+    TEST_ASSERT(is_error(ld_hashmap_set(&map, "k000013", NULL), LC_ERR_NOSPC));
+    ld_hashmap_check(&map);
+    ld_hashmap_destroy(&map);
+}
+
+/* A limit of 0 is not "no limit": each set of a new key fails with
+ * LC_ERR_INVAL, allocating nothing, until set_limits gives the map limits;
+ * set_limits refuses one too. */
+static void test_hashmap_limit_of_0_is_inval(void) {
+    const ld_limits zeros[] = { limits_of(0, LD_NO_LIMIT), limits_of(LD_NO_LIMIT, 0), limits_of(0, 0) };
+    for (size_t z = 0; z < sizeof zeros / sizeof zeros[0]; z++) {
+        ld_hashmap map = ld_hashmap_create_with(lc_allocator_heap(), zeros[z]);
+        ld_hashmap keyed = ld_hashmap_create_keyed_with(reference_key(), lc_allocator_heap(), zeros[z]);
+        TEST_ASSERT(is_error(ld_hashmap_set(&map, "a", NULL), LC_ERR_INVAL));
+        TEST_ASSERT(is_error(ld_hashmap_set(&keyed, "a", NULL), LC_ERR_INVAL));
+        TEST_ASSERT(map.entries == NULL && keyed.entries == NULL);
+        TEST_ASSERT(!map.keyed);
+        TEST_ASSERT_OK(ld_hashmap_shrink(&map));
+        ld_hashmap_check(&map);
+        ld_hashmap_check(&keyed);
+        for (size_t y = 0; y < sizeof zeros / sizeof zeros[0]; y++)
+            TEST_ASSERT(is_error(ld_hashmap_set_limits(&map, zeros[y]), LC_ERR_INVAL));
+        TEST_ASSERT_EQ(map.max_count, zeros[z].max_count);
+        TEST_ASSERT_EQ(map.max_bytes, zeros[z].max_bytes);
+        TEST_ASSERT_OK(ld_hashmap_set_limits(&map, LD_LIMITS_NONE));
+        TEST_ASSERT_OK(ld_hashmap_set(&map, "a", NULL));
+        ld_hashmap_destroy(&map);
+        ld_hashmap_destroy(&keyed);
+    }
+}
+
+/* set_limits refuses limits below what the map holds, entries or bytes,
+ * and keeps its own; at what it holds, it takes them, and the next new
+ * key is refused; raised, it is taken. */
+static void test_hashmap_set_limits_lowers_and_raises_them(void) {
+    ld_hashmap map = ld_hashmap_create_keyed(reference_key());
+    TEST_ASSERT_EQ(map.max_count, LD_NO_LIMIT);
+    TEST_ASSERT_EQ(map.max_bytes, LD_NO_LIMIT);
+    TEST_REQUIRE(map_set_keys(&map, 0, 10));
+    size_t held = 16 * ENTRY_BYTES + 10 * KEY_COPY;
+    TEST_ASSERT(is_error(ld_hashmap_set_limits(&map, limits_of(9, LD_NO_LIMIT)), LC_ERR_NOSPC));
+    TEST_ASSERT(is_error(ld_hashmap_set_limits(&map, limits_of(LD_NO_LIMIT, held - 1)), LC_ERR_NOSPC));
+    TEST_ASSERT_EQ(map.max_count, LD_NO_LIMIT);
+    TEST_ASSERT_EQ(map.max_bytes, LD_NO_LIMIT);
+    TEST_ASSERT_OK(ld_hashmap_set_limits(&map, limits_of(10, held)));
+    TEST_ASSERT(is_error(ld_hashmap_set(&map, "k000010", NULL), LC_ERR_NOSPC));
+    TEST_ASSERT_OK(ld_hashmap_set_limits(&map, limits_of(11, held)));
+    TEST_ASSERT(is_error(ld_hashmap_set(&map, "k000010", NULL), LC_ERR_NOSPC));
+    TEST_ASSERT_OK(ld_hashmap_set_limits(&map, limits_of(11, held + KEY_COPY)));
+    TEST_ASSERT_OK(ld_hashmap_set(&map, "k000010", (void *)11));
+    TEST_ASSERT(map_holds_keys(&map, 0, 11));
+    ld_hashmap_check(&map);
+    ld_hashmap_destroy(&map);
+}
+
+/* set_limits moves no entry, so a pass allows it, and its generation
+ * stays: the pass goes on to its end. */
+static bool lower_limits_in_a_pass(const char *key, void *value, void *user_data) {
+    (void)key, (void)value;
+    ld_hashmap *map = user_data;
+    uint64_t generation = map->generation;
+    if (lc_is_err(ld_hashmap_set_limits(map, limits_of(ld_hashmap_count(map), LD_NO_LIMIT)))) return false;
+    return map->generation == generation;
+}
+
+static void test_hashmap_set_limits_inside_a_pass(void) {
+    ld_hashmap map = ld_hashmap_create_keyed(reference_key());
+    TEST_REQUIRE(map_set_keys(&map, 0, 10));
+    ld_hashmap_iterate(&map, lower_limits_in_a_pass, &map);
+    TEST_ASSERT_EQ(map.max_count, (size_t)10);
+    TEST_ASSERT(is_error(ld_hashmap_set(&map, "k000010", NULL), LC_ERR_NOSPC));
+    ld_hashmap_check(&map);
+    ld_hashmap_destroy(&map);
+}
+
+/* Removals, remove_if, clear and shrink are never refused by a limit, not
+ * even one the map holds just at: a shrink holds its old table and its new
+ * one for a moment, past max_bytes, which counts only what the map holds
+ * between calls. */
+static bool key_is_odd(const char *key, void *value, void *user_data) {
+    (void)key, (void)user_data;
+    return ((uintptr_t)value & 1) == 0;   /* value n + 1: even for odd n */
+}
+
+static void test_hashmap_removals_and_shrink_under_a_tight_limit(void) {
+    ld_hashmap map = ld_hashmap_create_keyed(reference_key());
+    TEST_REQUIRE(map_set_keys(&map, 0, 40));
+    TEST_REQUIRE_EQ(map.capacity, (size_t)64);
+    size_t held = 64 * ENTRY_BYTES + 40 * KEY_COPY;
+    TEST_ASSERT_OK(ld_hashmap_set_limits(&map, limits_of(40, held)));
+    TEST_ASSERT_EQ(ld_hashmap_remove_if(&map, key_is_odd, NULL), (size_t)20);
+    TEST_ASSERT_EQ(ld_hashmap_count(&map), (size_t)20);
+    TEST_ASSERT_EQ(map.key_bytes, (size_t)20 * KEY_COPY);
+    char buf[16];
+    for (uintptr_t n = 0; n < 40; n += 2)
+        if (n >= 10) TEST_REQUIRE(ld_hashmap_remove(&map, numbered_key(buf, sizeof buf, "k", n), NULL));
+    TEST_ASSERT_EQ(ld_hashmap_count(&map), (size_t)5);
+    TEST_ASSERT_OK(ld_hashmap_shrink(&map));
+    TEST_ASSERT_EQ(map.capacity, (size_t)16);
+    ld_hashmap_check(&map);
+    /* What the shrink gave back is room for keys again. */
+    TEST_ASSERT(map_set_keys(&map, 100, 112));
+    TEST_ASSERT_EQ(ld_hashmap_count(&map), (size_t)17);
+    TEST_ASSERT_EQ(map.capacity, (size_t)32);
+    ld_hashmap_clear(&map, NULL);
+    TEST_ASSERT_EQ(map.key_bytes, (size_t)0);
+    ld_hashmap_check(&map);
+    ld_hashmap_destroy(&map);
+}
+
+/* The limits stay through destroy, as the allocator does; the count of the
+ * keys' bytes goes with the keys. */
+static void test_hashmap_limits_stay_through_destroy(void) {
+    ld_hashmap map = ld_hashmap_create_with(lc_allocator_heap(), limits_of(2, 4096));
+    TEST_REQUIRE(map_set_keys(&map, 0, 2));
+    ld_hashmap_destroy(&map);
+    TEST_ASSERT_EQ(map.max_count, (size_t)2);
+    TEST_ASSERT_EQ(map.max_bytes, (size_t)4096);
+    TEST_ASSERT_EQ(map.key_bytes, (size_t)0);
+    TEST_ASSERT(map_set_keys(&map, 0, 2));
+    TEST_ASSERT(is_error(ld_hashmap_set(&map, "k000002", NULL), LC_ERR_NOSPC));
+    ld_hashmap_destroy(&map);
+}
+
+/* The sum of the bytes saturates rather than wraps: a count of the keys'
+ * bytes made, by hand, to stand 3 below SIZE_MAX, plus a key's copy of 4,
+ * would wrap to 0 and pass a limit of SIZE_MAX - 1; it is refused. The
+ * map is broken, so not under LD_PARANOID, whose set checks it first. */
+#ifndef LD_PARANOID
+static void test_hashmap_bytes_past_size_max_saturate(void) {
+    ld_hashmap map = ld_hashmap_create_keyed_with(reference_key(), lc_allocator_heap(), limits_of(LD_NO_LIMIT, SIZE_MAX - 1));
+    TEST_REQUIRE_OK(ld_hashmap_set(&map, "a", NULL));
+    size_t real = map.key_bytes;
+    map.key_bytes = SIZE_MAX - 3;
+    TEST_ASSERT(is_error(ld_hashmap_set(&map, "abc", NULL), LC_ERR_NOSPC));
+    map.key_bytes = SIZE_MAX - 16 * ENTRY_BYTES;
+    TEST_ASSERT(is_error(ld_hashmap_set(&map, "", NULL), LC_ERR_NOSPC));
+    map.key_bytes = real;
+    TEST_ASSERT_OK(ld_hashmap_set(&map, "abc", NULL));
+    ld_hashmap_check(&map);
+    ld_hashmap_destroy(&map);
+}
+#endif
+
+/* --- The ring buffer --- */
+
+/* A limit of 5 on a ring of 16: the sixth push fails with LC_ERR_NOSPC,
+ * the ring as it was, and is_full says so; push_n takes 5 at most, and
+ * reserve offers 5 at most. Without a limit, the seventeenth push fails
+ * with LC_ERR_FULL, as it always has. */
+static void test_ringbuf_limit_on_the_count_is_nospc_and_full_is_full(void) {
+    ld_ringbuf ring;
+    TEST_REQUIRE_OK(ld_ringbuf_init_with(&ring, sizeof(uint32_t), 16, lc_allocator_heap(), limits_of(5, LD_NO_LIMIT)));
+    TEST_ASSERT_EQ(ring.capacity, (size_t)16);
+    TEST_ASSERT_EQ(ring.max_count, (size_t)5);
+    for (uint32_t i = 0; i < 5; i++) {
+        TEST_ASSERT(!ld_ringbuf_is_full(&ring));
+        TEST_REQUIRE_OK(ld_ringbuf_push(&ring, &i));
+    }
+    uint32_t v = 5;
+    TEST_ASSERT(is_error(ld_ringbuf_push(&ring, &v), LC_ERR_NOSPC));
+    TEST_ASSERT(ld_ringbuf_is_full(&ring));
+    TEST_ASSERT_EQ(ld_ringbuf_count(&ring), (size_t)5);
+    TEST_ASSERT_EQ(ld_ringbuf_push_n(&ring, &v, 1).value, (int64_t)0);
+    size_t count = 99;
+    (void)ld_ringbuf_reserve(&ring, &count);
+    TEST_ASSERT_EQ(count, (size_t)0);
+    ld_ringbuf_check(&ring);
+
+    uint32_t out;
+    TEST_ASSERT(ld_ringbuf_pop(&ring, &out) && out == 0);
+    TEST_ASSERT(!ld_ringbuf_is_full(&ring));
+    TEST_ASSERT_OK(ld_ringbuf_push(&ring, &v));
+    uint32_t drained[16];
+    TEST_ASSERT_EQ(ld_ringbuf_pop_n(&ring, drained, 16).value, (int64_t)5);
+    for (uint32_t i = 0; i < 5; i++) TEST_ASSERT_EQ(drained[i], i + 1);
+
+    uint32_t many[16] = {0};
+    TEST_ASSERT_EQ(ld_ringbuf_push_n(&ring, many, 16).value, (int64_t)5);
+    TEST_ASSERT_EQ(ld_ringbuf_pop_n(&ring, drained, 16).value, (int64_t)5);
+    uint32_t *span = ld_ringbuf_reserve(&ring, &count);
+    TEST_ASSERT(span != NULL);
+    TEST_ASSERT(count <= 5 && count >= 1);
+    ld_ringbuf_commit(&ring, count);
+    ld_ringbuf_check(&ring);
+    ld_ringbuf_destroy(&ring);
+
+    TEST_REQUIRE_OK(ld_ringbuf_init(&ring, sizeof(uint32_t), 16));
+    TEST_ASSERT_EQ(ring.max_count, (size_t)16);
+    TEST_ASSERT_EQ(ring.max_bytes, LD_NO_LIMIT);
+    for (uint32_t i = 0; i < 16; i++) TEST_REQUIRE_OK(ld_ringbuf_push(&ring, &i));
+    TEST_ASSERT(is_error(ld_ringbuf_push(&ring, &v), LC_ERR_FULL));
+    ld_ringbuf_destroy(&ring);
+}
+
+/* A limit on the count at or above the capacity is the capacity: the ring
+ * is full, LC_ERR_FULL, before the limit is met. */
+static void test_ringbuf_limit_at_or_above_the_capacity_is_the_capacity(void) {
+    const size_t limits[] = { 16, 17, 1000, LD_NO_LIMIT - 1 };
+    for (size_t l = 0; l < sizeof limits / sizeof limits[0]; l++) {
+        ld_ringbuf ring;
+        TEST_REQUIRE_OK(ld_ringbuf_init_with(&ring, sizeof(uint32_t), 16, lc_allocator_heap(), limits_of(limits[l], LD_NO_LIMIT)));
+        TEST_ASSERT_EQ(ring.max_count, (size_t)16);
+        uint32_t many[17] = {0};
+        TEST_ASSERT_EQ(ld_ringbuf_push_n(&ring, many, 17).value, (int64_t)16);
+        TEST_ASSERT(is_error(ld_ringbuf_push(&ring, many), LC_ERR_FULL));
+        ld_ringbuf_check(&ring);
+        ld_ringbuf_destroy(&ring);
+    }
+}
+
+/* max_bytes bounds the buffer, the capacity, rounded up to a power of 2,
+ * times the element size: 16 of 4 bytes need 64. Past it, init fails with
+ * LC_ERR_NOSPC before it allocates, the ring left with no buffer; a size
+ * that does not fit is LC_ERR_NOMEM, though past the limit too. */
+static void test_ringbuf_limit_on_bytes_refuses_a_larger_buffer(void) {
+    ld_ringbuf ring;
+    TEST_ASSERT(is_error(ld_ringbuf_init_with(&ring, sizeof(uint32_t), 9, lc_allocator_heap(), limits_of(LD_NO_LIMIT, 63)), LC_ERR_NOSPC));
+    TEST_ASSERT(ring.data == NULL);
+    ld_ringbuf_check(&ring);
+    TEST_ASSERT(is_error(ld_ringbuf_init_with(&ring, 16, SIZE_MAX / 8, lc_allocator_heap(), limits_of(LD_NO_LIMIT, 10)), LC_ERR_NOMEM));
+    TEST_ASSERT(ring.data == NULL);
+    TEST_REQUIRE_OK(ld_ringbuf_init_with(&ring, sizeof(uint32_t), 9, lc_allocator_heap(), limits_of(LD_NO_LIMIT, 64)));
+    TEST_ASSERT_EQ(ring.capacity, (size_t)16);
+    TEST_ASSERT_EQ(ring.max_bytes, (size_t)64);
+    ld_ringbuf_check(&ring);
+    ld_ringbuf_destroy(&ring);
+}
+
+/* A limit of 0 is not "no limit": init fails with LC_ERR_INVAL, the ring
+ * left with no buffer. */
+static void test_ringbuf_limit_of_0_is_inval(void) {
+    const ld_limits zeros[] = { limits_of(0, LD_NO_LIMIT), limits_of(LD_NO_LIMIT, 0), limits_of(0, 0) };
+    for (size_t z = 0; z < sizeof zeros / sizeof zeros[0]; z++) {
+        ld_ringbuf ring;
+        TEST_ASSERT(is_error(ld_ringbuf_init_with(&ring, 4, 16, lc_allocator_heap(), zeros[z]), LC_ERR_INVAL));
+        TEST_ASSERT(ring.data == NULL);
+        TEST_ASSERT_EQ(ring.max_count, (size_t)0);
+        ld_ringbuf_check(&ring);
+    }
+}
+
+/* With no buffer, the ring has no limits either: every field is 0, as
+ * the checker asks, after destroy as after a failed init. */
+static void test_ringbuf_destroy_and_a_failed_init_leave_no_limits(void) {
+    ld_ringbuf ring;
+    TEST_REQUIRE_OK(ld_ringbuf_init_with(&ring, 4, 16, lc_allocator_heap(), limits_of(3, 100)));
+    TEST_ASSERT_EQ(ring.max_count, (size_t)3);
+    ld_ringbuf_destroy(&ring);
+    TEST_ASSERT_EQ(ring.max_count, (size_t)0);
+    TEST_ASSERT_EQ(ring.max_bytes, (size_t)0);
+    ld_ringbuf_check(&ring);
+    TEST_ASSERT(is_error(ld_ringbuf_init_with(&ring, 4, 16, lc_allocator_heap(), limits_of(3, 10)), LC_ERR_NOSPC));
+    TEST_ASSERT_EQ(ring.max_count, (size_t)0);
+    TEST_ASSERT_EQ(ring.max_bytes, (size_t)0);
+    ld_ringbuf_check(&ring);
 }
 
 /* ===== main ===== */
@@ -4300,6 +4881,32 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_ringbuf_spans_write_and_read_in_place);
     TEST_RUN(test_ringbuf_spans_past_their_end_trap);
     TEST_RUN(test_ringbuf_spans_across_threads);
+    TEST_RUN(test_ringbuf_spans_across_threads_under_a_limit);
+
+    /* The limits */
+    TEST_RUN(test_array_with_no_limits_grows_as_before);
+    TEST_RUN(test_array_limit_on_the_count_refuses_each_growth_past_it);
+    TEST_RUN(test_array_limit_on_bytes_counts_the_buffer);
+    TEST_RUN(test_array_limit_of_0_is_inval);
+    TEST_RUN(test_array_size_that_does_not_fit_is_nomem_past_a_limit_too);
+    TEST_RUN(test_array_set_limits_lowers_and_raises_them);
+    TEST_RUN(test_array_limits_stay_through_destroy);
+    TEST_RUN(test_hashmap_limit_on_the_count_refuses_a_new_key);
+    TEST_RUN(test_hashmap_limit_on_bytes_counts_the_table_and_the_keys);
+    TEST_RUN(test_hashmap_growth_past_max_bytes_is_refused_before_it_allocates);
+    TEST_RUN(test_hashmap_limit_of_0_is_inval);
+    TEST_RUN(test_hashmap_set_limits_lowers_and_raises_them);
+    TEST_RUN(test_hashmap_set_limits_inside_a_pass);
+    TEST_RUN(test_hashmap_removals_and_shrink_under_a_tight_limit);
+    TEST_RUN(test_hashmap_limits_stay_through_destroy);
+#ifndef LD_PARANOID
+    TEST_RUN(test_hashmap_bytes_past_size_max_saturate);
+#endif
+    TEST_RUN(test_ringbuf_limit_on_the_count_is_nospc_and_full_is_full);
+    TEST_RUN(test_ringbuf_limit_at_or_above_the_capacity_is_the_capacity);
+    TEST_RUN(test_ringbuf_limit_on_bytes_refuses_a_larger_buffer);
+    TEST_RUN(test_ringbuf_limit_of_0_is_inval);
+    TEST_RUN(test_ringbuf_destroy_and_a_failed_init_leave_no_limits);
 
     return test_main();
 }

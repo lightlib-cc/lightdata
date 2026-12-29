@@ -130,7 +130,7 @@ static void test_a_shrink_that_cannot_have_its_table_leaves_the_map(void) {
     static _Alignas(16) uint8_t memory[1 << 16];
     lc_allocator_buffer buffer;
     lc_allocator allocator = lc_allocator_from_buffer(&buffer, memory, sizeof memory);
-    ld_hashmap map = ld_hashmap_create_keyed_with(map_key, allocator);
+    ld_hashmap map = ld_hashmap_create_keyed_with(map_key, allocator, LD_LIMITS_NONE);
     char buf[16];
     for (uintptr_t n = 0; n < 200; n++)
         TEST_REQUIRE_OK(ld_hashmap_set(&map, numbered_key(buf, sizeof buf, n), (void *)(n + 1)));

@@ -71,6 +71,13 @@
  * steps and its body's. Nothing in the list is a limit: it holds every
  * node the program links, in memory the program owns, so a program that
  * links a node for each thing input brings bounds their number itself.
+ * It takes no limits, as the array, the map and the ring buffer do
+ * (<lightdata/limits.h>): it holds nothing of an allocator's, so it has
+ * no bytes to bound, and the memory of each node it links is taken
+ * already, so a limit on the count at the link would refuse a node only
+ * once its memory is spent. The bound belongs where the program allocates
+ * a node, which may look at ld_list_count first; and no push, insert or
+ * splice can fail.
  * Input reaches the links only through a mistake of the program, such as
  * a write past the end of a buffer beside a node: each push, insert,
  * splice, remove and pop checks the links it writes through (Checks,

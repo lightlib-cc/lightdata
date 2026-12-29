@@ -3,6 +3,7 @@
 
 #include <lightc/allocator.h>
 #include <lightc/types.h>
+#include <lightdata/limits.h>
 #include <lightdata/version.h>
 
 /*
@@ -27,6 +28,19 @@
  * buffer frees nothing until it is reset, so there each growth that moves
  * the buffer leaves the old one behind: reserve the capacity first, or
  * grow the buffer that was allocated last, which they grow in place.
+ *
+ * Limits (<lightdata/limits.h>). The array holds its limits, max_count
+ * and max_bytes, from ld_array_create_with or ld_array_set_limits, or
+ * none, LD_NO_LIMIT, from ld_array_create, and keeps them through
+ * destroy. They bound its buffer, which is all it holds from its
+ * allocator: the capacity is never above max_count, nor the capacity
+ * times the element size, the buffer's size in bytes, above max_bytes; so
+ * nor is the count, which is at most the capacity. A growth that doubles
+ * the capacity past them stops at them, at the most elements both allow,
+ * and a call that needs more than that, a push or an insert onto an
+ * array that holds that many, or an append, an insert_range or a reserve
+ * of more, is refused with LC_ERR_NOSPC, before it allocates, and leaves
+ * the array as it was. A removal, a clear and a shrink are never refused.
  *
  * The element that push and insert copy may be in the array's own buffer:
  * one of its elements, or one in the capacity past them, such as an
@@ -77,6 +91,7 @@
  *   shrink                 O(1) and a reallocate to n s bytes, in which
  *                          the allocator may copy the n elements: O(n s)
  *   create, destroy        O(1), and destroy's free
+ *   set_limits             O(1)
  *
  * The buffer holds the capacity: 8 elements at the first growth, then
  * twice as many at each, and reserve doubles it, from 8 when there is
@@ -86,10 +101,12 @@
  * once, and an arena or a buffer keeps the old one until it is reset. The
  * buffer shrinks only when ld_array_shrink asks: pop, remove, the rest of
  * the removals and clear keep it, shrink gives it back down to the count,
- * and destroy frees it. The array has no limit yet, in elements or in bytes: nothing
- * stops its growth but its allocator, and a size in bytes that does not
- * fit in a size_t, so a program whose input adds elements bounds their
- * number itself.
+ * and destroy frees it. What stops its growth is its limits, max_count
+ * and max_bytes (Limits, above), which bound the buffer, and so the count,
+ * whatever input asks: a program whose input adds elements makes the
+ * array with ld_array_create_with and limits. With none, as
+ * ld_array_create makes it, only its allocator and a size in bytes that
+ * does not fit in a size_t stop it.
  *
  * Misuse, and the answer each function gives it, the same in every build
  * but for what LD_PARANOID adds; README.md's "Misuse" gives the rule. An
@@ -119,6 +136,24 @@
  *   fit                      insert_range: LC_ERR_NOMEM, when the
  *                            buffer's size in bytes, or count + n, would
  *                            not fit in a size_t; the array is as it was.
+ *                            So too when it would pass a limit as well.
+ *   Past a limit             push, insert, reserve, append and
+ *                            insert_range: LC_ERR_NOSPC, when the array
+ *                            would hold more elements than max_count, or
+ *                            a buffer of more bytes than max_bytes allows,
+ *                            however its growth is cut down to them; the
+ *                            array is as it was, and nothing allocated.
+ *                            set_limits: LC_ERR_NOSPC, when the buffer
+ *                            has room for more than the new limits allow,
+ *                            which a shrink first may give back; the
+ *                            limits are as they were.
+ *   A limit of 0             set_limits: LC_ERR_INVAL; the limits are as
+ *                            they were. create_with: an array that push,
+ *                            insert, reserve, append and insert_range
+ *                            refuse, with LC_ERR_INVAL, whenever they
+ *                            would grow it, so it stays empty and
+ *                            allocates nothing, until set_limits gives it
+ *                            limits.
  *   No memory                push, insert, reserve, append, insert_range
  *                            and shrink: LC_ERR_NOMEM, when the allocator
  *                            cannot give the buffer, or the smaller one;
@@ -131,7 +166,8 @@
  *   An empty array           pop: false.
  *   A broken struct, such    check: a trap, which names the invariant
  *   as a count above the     that broke. The other functions do not
- *   capacity                 look for one: undefined. In a build with
+ *   capacity, or a buffer    look for one: undefined. In a build with
+ *   past a limit
  *                            LD_PARANOID each that may change the array
  *                            checks it as it returns, and traps so.
  *   A change during a pass   The array has no pass of its own.
@@ -169,6 +205,7 @@
  *   swap_       no         P              yes              one
  *   remove
  *   shrink      shrinks    alloc, P       alloc            one
+ *   set_limits  no         P              yes              one
  *   check       no         trap           yes              readers
  *
  *   frees    lc_allocator_free of the buffer, when there is one.
@@ -209,22 +246,27 @@ typedef struct {
     size_t       count;         /* number of elements */
     size_t       capacity;      /* allocated capacity (elements) */
     lc_allocator allocator;     /* where the buffer comes from: the one the array was made with */
+    size_t       max_count;     /* the limit on the capacity, and so on the count, or LD_NO_LIMIT */
+    size_t       max_bytes;     /* the limit on the buffer's size in bytes, or LD_NO_LIMIT */
 } ld_array;
 
 /* An empty array of elements of `element_size` bytes, whose buffer will
- * come from lightc's heap: ld_array_create_with of lc_allocator_heap(), so
- * a program that calls it links the heap. It allocates nothing yet, and
- * cannot fail: an element_size of 0 gives an array that push, insert and
- * reserve refuse with LC_ERR_INVAL. */
+ * come from lightc's heap, with no limits: ld_array_create_with of
+ * lc_allocator_heap() and LD_LIMITS_NONE, so a program that calls it
+ * links the heap. It allocates nothing yet, and cannot fail: an
+ * element_size of 0 gives an array that push, insert and reserve refuse
+ * with LC_ERR_INVAL. */
 ld_array ld_array_create(size_t element_size);
 
 /* An empty array of elements of `element_size` bytes, whose buffer will
  * come from allocator, one of lightc's (<lightc/allocator.h>), which the
- * array keeps: an arena or a buffer must outlive the array. It allocates
- * nothing yet, and cannot fail: an element_size of 0 gives an array that
- * push, insert and reserve refuse with LC_ERR_INVAL, and an allocator
- * that is none of lightc's one whose first allocation traps. */
-ld_array ld_array_create_with(size_t element_size, lc_allocator allocator);
+ * array keeps: an arena or a buffer must outlive the array. It holds
+ * limits, max_count and max_bytes, each LD_NO_LIMIT for none (Limits,
+ * above). It allocates nothing yet, and cannot fail: an element_size of 0,
+ * or a limit of 0, gives an array that push, insert and reserve refuse
+ * with LC_ERR_INVAL, and an allocator that is none of lightc's one whose
+ * first allocation traps. */
+ld_array ld_array_create_with(size_t element_size, lc_allocator allocator, ld_limits limits);
 
 /* Free the array's buffer, to its allocator, which the array keeps: it is
  * then empty, as create made it. A NULL arr is undefined. */
@@ -232,10 +274,12 @@ ld_array ld_array_create_with(size_t element_size, lc_allocator allocator);
 void ld_array_destroy(ld_array *arr);
 
 /* Add a copy of the element at `element` to the end. value = pointer to
- * the new element. error = LC_ERR_INVAL when the element size is 0, or
- * LC_ERR_NOMEM when the buffer cannot grow; the array is then as it was.
- * element may be in the array's own buffer, as the comment at the top
- * says. A NULL arr or element is undefined. */
+ * the new element. error = LC_ERR_INVAL when the element size is 0, or a
+ * limit is 0 and the array is full; LC_ERR_NOSPC when it holds as many
+ * elements as its limits allow; or LC_ERR_NOMEM when the buffer cannot
+ * grow; the array is then as it was. element may be in the array's own
+ * buffer, as the comment at the top says. A NULL arr or element is
+ * undefined. */
 [[nodiscard, gnu::nonnull(1, 2)]]
 lc_result_ptr ld_array_push(ld_array *arr, const void *element);
 
@@ -263,17 +307,22 @@ bool ld_array_is_empty(const ld_array *arr);
 [[gnu::nonnull(1)]]
 void ld_array_clear(ld_array *arr);
 
-/* Ensure capacity for at least `min_capacity` elements. error =
- * LC_ERR_INVAL when the element size is 0, whatever min_capacity is, or
- * LC_ERR_NOMEM when the buffer cannot grow to it; the array is then as it
- * was. A NULL arr is undefined. */
+/* Ensure capacity for at least `min_capacity` elements: when that is
+ * more than the capacity, grow the buffer, doubling the capacity until it
+ * holds min_capacity, or up to the most the limits allow. error =
+ * LC_ERR_INVAL when the element size is 0, whatever min_capacity is, or a
+ * limit is 0 and it would grow; LC_ERR_NOSPC when min_capacity is more
+ * than max_count, or than max_bytes holds; or LC_ERR_NOMEM when the
+ * buffer cannot grow to it; the array is then as it was. A NULL arr is
+ * undefined. */
 [[nodiscard, gnu::nonnull(1)]]
 lc_result ld_array_reserve(ld_array *arr, size_t min_capacity);
 
 /* Insert a copy of the element at `element` at index, shifting those
  * from index on right. value = pointer to the inserted element. error =
  * LC_ERR_INVAL when index is past the count or the element size is 0, or
- * LC_ERR_NOMEM when the buffer cannot grow; the array is then as it was.
+ * as for push; LC_ERR_NOSPC or LC_ERR_NOMEM as for push; the array is
+ * then as it was.
  * element may be in the array's own buffer, as the comment at the top
  * says. It takes time in proportion to the bytes of the elements from
  * index on, which it moves, the whole array at index 0, and a growth's
@@ -305,9 +354,11 @@ void *ld_array_data(const ld_array *arr);
  * not fit: n * element_size does not fit in a size_t, the bytes at
  * elements would run past the end of the address space, or they lie
  * partly in the array's buffer and partly out of it, as no object does;
- * LC_ERR_NOMEM when count + n does not fit in a size_t, or the buffer
- * cannot grow to it. On an error the array is as it was, and no byte at
- * elements was read. n of 0 adds nothing, and returns error 0.
+ * and when a limit is 0 and the call would grow the array; LC_ERR_NOMEM
+ * when count + n does not fit in a size_t, or the buffer cannot grow to
+ * it; LC_ERR_NOSPC when count + n is more than the limits allow. On an
+ * error the array is as it was, and no byte at elements was read. n of 0
+ * adds nothing, and returns error 0.
  *
  * It takes time in proportion to n * element_size, and a growth's when
  * the capacity does not hold count + n (Hostile input, above). A NULL arr
@@ -323,8 +374,8 @@ lc_result ld_array_append(ld_array *arr, const void *elements, size_t n);
  * call began, even those the shift moves.
  *
  * error = LC_ERR_INVAL when index is past the count, or as for
- * ld_array_append; LC_ERR_NOMEM as for ld_array_append. On an error the
- * array is as it was. n of 0 inserts nothing, and returns error 0 at any
+ * ld_array_append; LC_ERR_NOMEM and LC_ERR_NOSPC as for ld_array_append.
+ * On an error the array is as it was. n of 0 inserts nothing, and returns error 0 at any
  * index up to the count.
  *
  * It takes time in proportion to the bytes of the n elements and of those
@@ -380,6 +431,21 @@ lc_result ld_array_swap_remove(ld_array *arr, size_t index);
 lc_result ld_array_shrink(ld_array *arr);
 
 /*
+ * Give the array new limits, max_count and max_bytes, each LD_NO_LIMIT for
+ * none (Limits, above), lower or higher than those it has. The array
+ * changes nothing else: its elements, its buffer and its capacity stay.
+ *
+ * error = LC_ERR_INVAL when either limit is 0; LC_ERR_NOSPC when its
+ * buffer has room for more than they allow, a capacity above max_count or
+ * a size in bytes above max_bytes, as after many removals: ld_array_shrink
+ * first gives that room back. The limits are then as they were. It takes
+ * O(1) time, allocates nothing and makes no system call. A NULL arr is
+ * undefined.
+ */
+[[nodiscard, gnu::nonnull(1)]]
+lc_result ld_array_set_limits(ld_array *arr, ld_limits limits);
+
+/*
  * Check the array's invariants: return when each holds, and stop the
  * program with lc_panic, naming ld_array_check and the invariant that does
  * not, when one does not, as a stray write into the struct can make. They
@@ -392,6 +458,8 @@ lc_result ld_array_shrink(ld_array *arr);
  *     and reserve give no buffer to elements of size 0.
  *   - The capacity times the element size, the buffer's size in bytes,
  *     fits in a size_t.
+ *   - The capacity is at most max_count, and the buffer's size in bytes
+ *     at most max_bytes: the limits (Limits, above).
  *   - The count is at most the capacity.
  *
  * It cannot see whether the buffer is as large as that product, as

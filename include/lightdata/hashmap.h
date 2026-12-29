@@ -3,6 +3,7 @@
 
 #include <lightc/allocator.h>
 #include <lightc/types.h>
+#include <lightdata/limits.h>
 #include <lightdata/version.h>
 
 /*
@@ -36,6 +37,23 @@
  * at least, so pages suit a map of few keys. An arena or a buffer frees
  * nothing until it is reset, so there each growth and each rekey leaves
  * the old table behind, and each removal its key's copy.
+ *
+ * Limits (<lightdata/limits.h>). The map holds its limits, max_count and
+ * max_bytes, from the make functions of _with or ld_hashmap_set_limits, or
+ * none, LD_NO_LIMIT, from the others, and keeps them through destroy.
+ * max_count bounds its entries, and max_bytes what it holds from its
+ * allocator: its table, c slots of 32 bytes, and its copies of the keys,
+ * each a key's length and its NUL. A set of a key the map does not hold
+ * that would take it past either, with the copy of its key and the larger
+ * table it would grow to, when it grows, is refused with LC_ERR_NOSPC,
+ * before it allocates, and leaves the map as it was. A set of a key it
+ * holds, a removal, a clear, a shrink and a rekey, none of which leaves
+ * the map holding more, are never refused. As the table doubles, from 16
+ * slots, and holds at most 3/4 of them, max_bytes bounds the entries by
+ * the largest table that fits beside the keys' copies: a map of max_bytes
+ * of 1 MiB grows to 16,384 slots, 512 KiB, which hold 12,288 entries while
+ * their keys' copies fit in the other 512 KiB, and no further, as a table
+ * of 1 MiB leaves no room for a key's copy.
  *
  * Hostile input. Each map hashes its keys with SipHash-1-3 under a 16-byte
  * key of its own: one from the kernel's random pool, which a map of
@@ -94,7 +112,7 @@
  *   check                  O(c), and every key's bytes, hashed again.
  *   destroy                O(c), and the free of each key's copy.
  *   create, create_keyed,  O(1).
- *   count
+ *   count, set_limits
  *
  * The probe bound, and the shift bound. Should the key become known to
  * whoever chooses the keys, as through the time the map's operations
@@ -141,9 +159,14 @@
  * none, and so the time of each later pass, which reads every slot. It
  * holds the old table and the new at once, at most 3/2 of the old's size,
  * and in an arena or a buffer the old one stays until it is reset, so
- * there a shrink takes more memory, not less. The map has no limit yet, on its entries, its
- * bytes or a key's length: a program whose input adds keys bounds their
- * number and their length itself.
+ * there a shrink takes more memory, not less. What stops its growth is
+ * its limits (Limits, above), max_count on its entries and max_bytes on
+ * its table and its keys' copies, a long key's among them, whatever input
+ * sets: a program whose input adds keys makes the map with a make
+ * function of _with and limits. With none, as ld_hashmap_create and
+ * ld_hashmap_create_keyed make it, only its allocator stops it. No limit
+ * is on a key's length alone: max_bytes bounds what all the keys' copies
+ * take together.
  *
  * Time that tells. SipHash's time depends on a key's length alone, but a
  * probe's does not: it reads slots until it finds the key, or a slot that
@@ -217,11 +240,12 @@
  * a probe compares, in that order, before it compares any of the key's
  * bytes. How far an entry lies past its home slot, which Robin Hood
  * hashing compares, is not kept, as its slot and its hash give it. The
- * map is 96 bytes on both: seven fields of 8, its 16-byte key, then four
+ * map is 120 bytes on both: seven fields of 8, its 16-byte key, then four
  * flags and two counts of a byte each in the 8 bytes after it: whether it
  * holds its key, whether ld_hashmap_clear's pass is going on, whether its
  * key is the caller's, whether its table's rekey is spent, and the rekeys
- * it made and skipped; then its allocator, of 16 bytes.
+ * it made and skipped; then its allocator, of 16 bytes, its two limits
+ * and the bytes of its keys' copies, of 8 each.
  *
  * Misuse, and the answer each function gives it, the same in every build
  * but for what LD_PARANOID adds; README.md's "Misuse" gives the rule. An
@@ -234,9 +258,27 @@
  *   create_keyed                 be NULL.
  *   A size that does not fit     set of a key the map does not hold:
  *                                LC_ERR_NOMEM, when a larger table's size
- *                                in bytes would not fit in a size_t; the
- *                                map is as it was. A set of a key it holds
- *                                never grows the table.
+ *                                in bytes would not fit in a size_t, past
+ *                                a limit or not; the map is as it was. A
+ *                                set of a key it holds never grows the
+ *                                table.
+ *   Past a limit                 set of a key the map does not hold:
+ *                                LC_ERR_NOSPC, when the map would hold
+ *                                more entries than max_count, or more
+ *                                bytes, its table, grown or not, and its
+ *                                keys' copies, the new one's among them,
+ *                                than max_bytes; the map is as it was, and
+ *                                nothing allocated. A set of a key it
+ *                                holds is never refused. set_limits:
+ *                                LC_ERR_NOSPC, when the map holds more
+ *                                than the new limits allow; the limits are
+ *                                as they were.
+ *   A limit of 0                 set_limits: LC_ERR_INVAL; the limits are
+ *                                as they were. create_with and
+ *                                create_keyed_with: a map whose sets of a
+ *                                key it does not hold say LC_ERR_INVAL, so
+ *                                it stays empty, until set_limits gives it
+ *                                limits.
  *   No memory                    set of a key the map does not hold:
  *                                LC_ERR_NOMEM, when the allocator cannot
  *                                give the key's copy or the table; the map
@@ -324,6 +366,7 @@
  *   next, stop     no            trap              yes             one
  *   shrink         shrinks,      alloc, getrandom, no              one
  *                  rekeys        trap
+ *   set_limits     no            P                 yes             one
  *   check          no            trap              yes             readers
  *
  *   frees      lc_allocator_free: of the table and every key's copy in
@@ -361,6 +404,8 @@
  *              each function that may change the map, as it checks it on
  *              return. A write to fd 2 and SIGABRT, which a signal handler
  *              and the child of a raw clone may make.
+ *   P          a trap, in a build with LD_PARANOID only, where the
+ *              function checks the map as it returns. Else none.
  *   as func    when the caller's function may be called there too.
  *   one        the one thread that uses the map, while no other call on it
  *              goes on, but those the caller's function makes inside a
@@ -408,6 +453,11 @@ typedef struct {
                                        key could not be had, or the key is the caller's */
     lc_allocator      allocator;    /* where the table and the keys' copies come from: the one
                                        the map was made with */
+    size_t            max_count;    /* the limit on the entries, or LD_NO_LIMIT */
+    size_t            max_bytes;    /* the limit on the table's bytes and the keys' copies', or
+                                       LD_NO_LIMIT */
+    size_t            key_bytes;    /* the bytes of the keys' copies: each key's length and its
+                                       NUL */
 } ld_hashmap;
 
 /* A pass of ld_hashmap_next over a map, which the caller's loop runs. A
@@ -428,10 +478,10 @@ typedef struct {
 /*
  * An empty map, which takes its key from the kernel's random pool, with
  * lc_random_bytes, when its first ld_hashmap_set allocates its table.
- * Its table and keys' copies will come from lightc's heap: it is
- * ld_hashmap_create_with of lc_allocator_heap(), so a program that calls
- * it links the heap. It allocates nothing and makes no system call, and it
- * cannot fail.
+ * Its table and keys' copies will come from lightc's heap, with no
+ * limits: it is ld_hashmap_create_with of lc_allocator_heap() and
+ * LD_LIMITS_NONE, so a program that calls it links the heap. It allocates
+ * nothing and makes no system call, and it cannot fail.
  *
  * Its sets call getrandom, through lc_random_bytes: the set that allocates
  * its first table, for its key, and, at any time after, the set of a key
@@ -450,10 +500,12 @@ ld_hashmap ld_hashmap_create(void);
 /* An empty map as ld_hashmap_create makes it, whose table and keys'
  * copies will come from allocator, one of lightc's
  * (<lightc/allocator.h>), which the map keeps: an arena or a buffer must
- * outlive the map. It allocates nothing and makes no system call, and it
- * cannot fail: an allocator that is none of lightc's gives a map whose
- * first allocation traps. */
-ld_hashmap ld_hashmap_create_with(lc_allocator allocator);
+ * outlive the map. It holds limits, max_count and max_bytes, each
+ * LD_NO_LIMIT for none (Limits, above). It allocates nothing and makes no
+ * system call, and it cannot fail: an allocator that is none of lightc's
+ * gives a map whose first allocation traps, and a limit of 0 one whose
+ * sets of a new key say LC_ERR_INVAL. */
+ld_hashmap ld_hashmap_create_with(lc_allocator allocator, ld_limits limits);
 
 /*
  * An empty map that hashes with the caller's 16-byte key, which it copies:
@@ -472,6 +524,10 @@ ld_hashmap ld_hashmap_create_with(lc_allocator allocator);
  * pool: make it again with ld_hashmap_create_keyed to use it again with a
  * key of the caller's.
  *
+ * Its table and keys' copies come from lightc's heap, with no limits: it
+ * is ld_hashmap_create_keyed_with of lc_allocator_heap() and
+ * LD_LIMITS_NONE.
+ *
  * Give each map a key of its own, as secret and as random as one of
  * lc_random_bytes. The cost of the map's operations stays near its
  * expected value only while no one who chooses its keys knows the key.
@@ -485,16 +541,16 @@ ld_hashmap ld_hashmap_create_with(lc_allocator allocator);
 ld_hashmap ld_hashmap_create_keyed(const uint8_t key[16]);
 
 /* An empty map as ld_hashmap_create_keyed makes it, with the caller's
- * 16-byte key, whose table and keys' copies will come from allocator, as
- * ld_hashmap_create_with says. It allocates nothing and makes no system
- * call, and it cannot fail. A NULL key is undefined. */
+ * 16-byte key, whose table and keys' copies will come from allocator, and
+ * which holds limits, as ld_hashmap_create_with says. It allocates nothing
+ * and makes no system call, and it cannot fail. A NULL key is undefined. */
 [[gnu::nonnull(1)]]
-ld_hashmap ld_hashmap_create_keyed_with(const uint8_t key[16], lc_allocator allocator);
+ld_hashmap ld_hashmap_create_keyed_with(const uint8_t key[16], lc_allocator allocator, ld_limits limits);
 
 /*
  * Free the map's entries and its keys' copies, to its allocator, and wipe
  * its key, with stores that the compiler keeps. The map is then empty, as
- * ld_hashmap_create_with makes it, with the same allocator: its next
+ * ld_hashmap_create_with makes it, with the same allocator and limits: its next
  * ld_hashmap_set takes a new key from the kernel's random pool, even when
  * ld_hashmap_create_keyed made it. It makes no system call but the
  * allocator's and lc_panic's. Inside a pass over the map it
@@ -516,9 +572,10 @@ void ld_hashmap_destroy(ld_hashmap *map);
  *
  * A key the map does not hold is copied, and may first make the map
  * allocate a larger table, which it does when one more entry would fill
- * more than 3/4 of the slots, both from the map's allocator. A map of
- * ld_hashmap_create with no table yet
- * also takes its key from the kernel's random pool, with lc_random_bytes.
+ * more than 3/4 of the slots, both from the map's allocator, when the map
+ * would then hold no more than its limits allow (Limits, above). A map of
+ * ld_hashmap_create with no table yet also takes its key from the
+ * kernel's random pool, with lc_random_bytes.
  *
  * When the new entry, or one it moves on, then lies further past its home
  * slot than the probe bound, or in a stretch longer than the shift bound,
@@ -536,6 +593,10 @@ void ld_hashmap_destroy(ld_hashmap *map);
  *
  * Returns error 0, or:
  *
+ *   LC_ERR_INVAL  a limit of the map is 0, as a make function of _with
+ *                 may leave it
+ *   LC_ERR_NOSPC  the map would hold more entries than max_count, or more
+ *                 bytes, its table and its keys' copies, than max_bytes
  *   LC_ERR_NOMEM  the map's allocator could not give the key's copy or the
  *                 larger table, or the size of a larger table does not
  *                 fit in a size_t
@@ -779,6 +840,22 @@ void ld_hashmap_stop(ld_hashmap *map, ld_hashmap_cursor *cursor);
 lc_result ld_hashmap_shrink(ld_hashmap *map);
 
 /*
+ * Give the map new limits, max_count and max_bytes, each LD_NO_LIMIT for
+ * none (Limits, above), lower or higher than those it has. The map changes
+ * nothing else: its table, its entries and its key stay, so any pass
+ * allows it, ld_hashmap_clear's too.
+ *
+ * error = LC_ERR_INVAL when either limit is 0; LC_ERR_NOSPC when the map
+ * holds more than they allow, more entries than max_count, or more bytes,
+ * its table and its keys' copies, than max_bytes, as a table left large by
+ * removals may: ld_hashmap_shrink first gives it back. The limits are then
+ * as they were. It takes O(1) time, allocates nothing and makes no system
+ * call. A NULL map is undefined.
+ */
+[[nodiscard, gnu::nonnull(1)]]
+lc_result ld_hashmap_set_limits(ld_hashmap *map, ld_limits limits);
+
+/*
  * Check the map's invariants: return when each holds, and stop the
  * program with lc_panic, naming ld_hashmap_check and the invariant that
  * does not, when one does not, as a stray write into the map or its table
@@ -812,7 +889,10 @@ lc_result ld_hashmap_shrink(ld_hashmap *map);
  *     than one past the entry before it, nor past its home slot after an
  *     empty slot: Robin Hood's order, by which a probe for a key stops
  *     early.
- *   - The count is the number of entries.
+ *   - The count is the number of entries, and the bytes of the keys'
+ *     copies the sum of their lengths and their NULs.
+ *   - The limits (Limits, above): no more entries than max_count, and no
+ *     more bytes, the table's and the keys' copies', than max_bytes.
  *   - The shift bound (see above): no stretch longer than it, of entries
  *     in consecutive slots each past its home slot, but once the table's
  *     rekey is spent.

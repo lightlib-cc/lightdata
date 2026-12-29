@@ -6,8 +6,9 @@
  * capacity that <lightdata/array.h> says the buffer has: none until the
  * first growth, then 8 elements, twice as many at each growth of a push
  * or an insert, and for a reserve, doubled from 8 or from the capacity
- * until it holds what the reserve asks. It shares no code with ld_array.
- * The input is a list of operations, each run on both:
+ * until it holds what the reserve asks, cut down to the most elements its
+ * limits allow; and those limits, max_count and max_bytes. It shares no
+ * code with ld_array. The input is a list of operations, each run on both:
  *
  *   PUSH       ld_array_push of an element: a new one, in a block of
  *              malloc's of its exact size, freed after the call; one of
@@ -54,6 +55,13 @@
  *              moves into the gap.
  *   SHRINK     ld_array_shrink: the capacity becomes the count, and the
  *              buffer is freed when there are no elements.
+ *   LIMITS     ld_array_set_limits: each limit 0, a few, about the
+ *              capacity or the count, in elements or in bytes, not a
+ *              multiple of the element size, at the heap's budget, just
+ *              below LD_NO_LIMIT, or LD_NO_LIMIT.
+ *   CREATE_WITH  ld_array_destroy, then ld_array_create_with of another
+ *              size, as CREATE, the heap, and such limits, which a 0 among
+ *              them it keeps.
  *
  * Each error a call may give, against the model's: LC_ERR_INVAL for an
  * index out of range (insert past the count, remove and swap_remove at it
@@ -61,24 +69,29 @@
  * past it), for elements of size 0 (push, insert, reserve, append and
  * insert_range, before any index or growth), and for a range whose size
  * in bytes wraps, or that lies partly in the buffer and partly out of it
- * (append and insert_range); LC_ERR_NOMEM when the buffer cannot grow, as
- * its size in bytes does not fit in a size_t, as doubling cannot reach
- * what is asked, or as the heap refuses it: tests/fuzz/heap.h's, which
- * refuses any block above HEAP_BUDGET bytes and the one after HEAP_FAIL;
- * and when a shrink's reallocation is refused. After an error the array
- * must be as it was: its buffer, capacity, count and elements.
+ * (append and insert_range), and, when a limit is 0, for a call that would
+ * grow the array; LC_ERR_NOMEM when the buffer cannot grow, as its size
+ * in bytes does not fit in a size_t, past a limit or not, as doubling
+ * cannot reach what is asked, or as the heap refuses it:
+ * tests/fuzz/heap.h's, which refuses any block above HEAP_BUDGET bytes and
+ * the one after HEAP_FAIL; and when a shrink's reallocation is refused;
+ * LC_ERR_NOSPC when a growth would hold more elements than max_count, or
+ * more bytes than max_bytes, and from set_limits, when the buffer is past
+ * the new limits. After an error the array must be as it was: its buffer,
+ * capacity, count, elements and limits.
  *
  * After each operation the array must keep its invariants: ld_array_check,
  * the array's own checker, must return, which the lane's LD_PARANOID also
  * calls as each call that may change the array returns. And it must match
  * the model: ld_array_count, ld_array_is_empty, the element size, the
  * capacity, ld_array_data, which is NULL with no buffer and moves only
- * when the buffer grows, the bytes of every element, and ld_array_get at
- * 0, at the last element, at the count and at SIZE_MAX.
+ * when the buffer grows, the bytes of every element, ld_array_get at 0,
+ * at the last element, at the count and at SIZE_MAX, and the limits.
  *
  * The heap's calls, against each function's Promises: create, pop, get,
- * insert and remove out of range, clear, remove_range, swap_remove and
- * the observers make none, nor does a call that gives LC_ERR_INVAL;
+ * insert and remove out of range, clear, remove_range, swap_remove,
+ * set_limits and the observers make none, nor does a call that gives
+ * LC_ERR_INVAL or LC_ERR_NOSPC, which is refused before it allocates;
  * shrink makes none when the count is the capacity, one lc_heap_free of
  * the buffer when there are no elements, and else one lc_heap_reallocate
  * of the buffer to the count's size; push, insert, reserve, append and
@@ -145,6 +158,7 @@ enum kind {
     ARR_PUSH, ARR_POP, ARR_GET, ARR_INSERT, ARR_REMOVE, ARR_RESERVE, ARR_CLEAR, ARR_FILL,
     ARR_DESTROY, ARR_CREATE, ARR_HEAP_FAIL,
     ARR_APPEND, ARR_INSERT_RANGE, ARR_REMOVE_RANGE, ARR_SWAP_REMOVE, ARR_SHRINK,
+    ARR_LIMITS, ARR_CREATE_WITH,
     ARR_KINDS
 };
 
@@ -154,6 +168,8 @@ enum kind {
  * heap gives is at most HEAP_BUDGET bytes, and holds them all. */
 static uint8_t model[HEAP_BUDGET];
 static size_t model_count, model_size, model_capacity;
+/* The limits, which destroy keeps. */
+static size_t model_max_count, model_max_bytes;
 /* Where the array's buffer is: NULL with none, and moved only by a growth. */
 static void *model_data;
 static uint64_t next_id;
@@ -174,19 +190,39 @@ static void new_element(uint8_t *out, size_t size) {
 }
 
 /* What a call that must hold min elements does to the buffer, as the
- * header says: it grows when min is above the capacity, to 8 elements or
- * the capacity, doubled until it holds min; that is possible when the
- * doubling stays within a size_t and the size in bytes fits in one. */
+ * header says: it grows when min is above the capacity. With a limit of 0
+ * it is refused with LC_ERR_INVAL; when min elements' size in bytes does
+ * not fit in a size_t it is not possible; when min is more than the
+ * limits allow, the lower of max_count and max_bytes / size, it is
+ * refused with LC_ERR_NOSPC. Else it grows to 8 elements or the capacity,
+ * doubled until it holds min, and cut down to what the limits allow;
+ * that is possible when the doubling stays within a size_t. */
 typedef struct {
     bool grows;
     bool possible;
+    int32_t refused;    /* LC_ERR_INVAL or LC_ERR_NOSPC, before the heap is asked; or 0 */
     size_t capacity;    /* when possible */
     size_t bytes;       /* when possible: capacity * model_size */
 } growth;
 
 static growth growth_to(size_t min) {
     growth g = { .grows = min > model_capacity, .possible = true, .capacity = model_capacity };
-    if (!g.grows) return g;
+    if (!g.grows || model_size == 0) return g;   /* elements of size 0: LC_ERR_INVAL, before the growth */
+    if (model_max_count == 0 || model_max_bytes == 0) {
+        g.refused = LC_ERR_INVAL;
+        return g;
+    }
+    size_t min_bytes;
+    if (__builtin_mul_overflow(min, model_size, &min_bytes)) {
+        g.possible = false;
+        return g;
+    }
+    size_t most = model_max_count;
+    if (model_max_bytes != LD_NO_LIMIT && model_max_bytes / model_size < most) most = model_max_bytes / model_size;
+    if (min > most) {
+        g.refused = LC_ERR_NOSPC;
+        return g;
+    }
     size_t c = model_capacity != 0 ? model_capacity : 8;
     while (c < min) {
         if (c > SIZE_MAX / 2) {
@@ -195,12 +231,25 @@ static growth growth_to(size_t min) {
         }
         c *= 2;
     }
+    if (c > most) c = most;
     if (__builtin_mul_overflow(c, model_size, &g.bytes)) {
         g.possible = false;
         return g;
     }
     g.capacity = c;
     return g;
+}
+
+/* A call refused by a limit, as g says, before the heap is asked: true,
+ * having checked the error and that it made no heap call; false when g
+ * is not refused. */
+static bool expect_refused(const char *what, const growth *g, int32_t error) {
+    if (g->refused == 0) return false;
+    if (error != g->refused || heap_calls() != 0)
+        fuzz_fail(TARGET, "%s past the limits, %zu elements and %zu bytes, of %zu elements of %zu bytes, gave %d with "
+                  "%zu heap calls, not %d with none", what, model_max_count, model_max_bytes, model_count, model_size,
+                  (int)error, heap_calls(), (int)g->refused);
+    return true;
 }
 
 /* The heap's calls of a push, an insert or a reserve that had elements
@@ -243,6 +292,9 @@ static void check_array(const ld_array *arr, const char *after) {
         fuzz_fail(TARGET, "after %s: the element size is %zu, not %zu", after, arr->element_size, model_size);
     if (arr->capacity != model_capacity)
         fuzz_fail(TARGET, "after %s: the capacity is %zu, not %zu", after, arr->capacity, model_capacity);
+    if (arr->max_count != model_max_count || arr->max_bytes != model_max_bytes)
+        fuzz_fail(TARGET, "after %s: the limits are %zu elements and %zu bytes, not %zu and %zu", after, arr->max_count,
+                  arr->max_bytes, model_max_count, model_max_bytes);
     uint8_t *data = ld_array_data(arr);
     if (data != model_data)
         fuzz_fail(TARGET, "after %s: ld_array_data is %p, not %p: the buffer moved, or is there or not as it should not be",
@@ -461,6 +513,7 @@ static void add_range(ld_array *arr, const char *what, bool at_end, size_t index
                       r->where, model_count, (int)got.error, heap_calls());
         return;
     }
+    if (expect_refused(what, &g, got.error)) return;
     if (!expect_growth(what, &g, armed, model_data)) {
         if (got.error != LC_ERR_NOMEM)
             fuzz_fail(TARGET, "%s, whose buffer cannot grow to %zu elements, gave %d, not LC_ERR_NOMEM", what, total,
@@ -585,6 +638,7 @@ static bool push(ld_array *arr, const source *src, const char *what) {
                       what, (int)r.error, heap_calls());
         return false;
     }
+    if (expect_refused(what, &g, r.error)) return false;
     if (!expect_growth(what, &g, armed, model_data)) {
         if (r.error != LC_ERR_NOMEM)
             fuzz_fail(TARGET, "%s: ld_array_push, whose buffer cannot grow to %zu elements, gave %d, not LC_ERR_NOMEM",
@@ -665,6 +719,8 @@ static void insert(fuzz_input *in, ld_array *arr) {
         if (r.error != LC_ERR_INVAL || heap_calls() != 0)
             fuzz_fail(TARGET, "ld_array_insert at %zu of %zu elements of size %zu gave %d, with %zu heap calls, "
                       "not LC_ERR_INVAL", i, model_count, model_size, (int)r.error, heap_calls());
+    } else if (expect_refused("ld_array_insert", &g, r.error)) {
+        /* as it was */
     } else if (!expect_growth("INSERT", &g, armed, model_data)) {
         if (r.error != LC_ERR_NOMEM)
             fuzz_fail(TARGET, "ld_array_insert, whose buffer cannot grow to %zu elements, gave %d, not LC_ERR_NOMEM",
@@ -724,6 +780,7 @@ static void reserve(fuzz_input *in, ld_array *arr) {
                       min, (int)r.error, heap_calls());
         return;
     }
+    if (expect_refused("ld_array_reserve", &g, r.error)) return;
     if (!expect_growth("RESERVE", &g, armed, model_data)) {
         if (r.error != LC_ERR_NOMEM)
             fuzz_fail(TARGET, "ld_array_reserve(%zu) of elements of %zu bytes, which cannot be had, gave %d, "
@@ -780,6 +837,72 @@ static ld_array create(fuzz_input *in) {
     ld_array arr = ld_array_create(size);
     if (heap_calls() != 0) fuzz_fail(TARGET, "ld_array_create(%zu) made %zu heap calls", size, heap_calls());
     model_size = size;
+    model_max_count = model_max_bytes = LD_NO_LIMIT;
+    return arr;
+}
+
+/* Limits: a byte, whose low 3 bits pick max_count and next 3 max_bytes,
+ * then a u32. Each is 0; a few; about the capacity, in elements or in
+ * bytes; about the count, in bytes not a multiple of the element size;
+ * at the heap's budget; just below LD_NO_LIMIT; or LD_NO_LIMIT. */
+static size_t near(size_t at, uint32_t v) {
+    return at >= 2 ? at - 2 + v % 5 : v % 3;
+}
+
+static ld_limits take_limits(fuzz_input *in) {
+    uint8_t mode = fuzz_take_u8(in);
+    uint32_t v = fuzz_take_u32(in);
+    size_t size = model_size != 0 ? model_size : 1;
+    ld_limits l;
+    switch (mode % 8) {
+    case 0:  l.max_count = 0; break;
+    case 1:  l.max_count = 1 + v % 16; break;
+    case 2:  l.max_count = near(model_capacity, v); break;
+    case 3:  l.max_count = model_count + v % 64; break;
+    case 4:  l.max_count = near(HEAP_BUDGET / size, v); break;
+    case 5:  l.max_count = LD_NO_LIMIT - 1 - v % 2; break;
+    default: l.max_count = LD_NO_LIMIT; break;
+    }
+    v >>= 8;
+    switch (mode / 8 % 8) {
+    case 0:  l.max_bytes = 0; break;
+    case 1:  l.max_bytes = 1 + v % 256; break;
+    case 2:  l.max_bytes = near(model_capacity * model_size, v); break;
+    case 3:  l.max_bytes = (model_count + v % 64) * size + (v >> 6) % size; break;
+    case 4:  l.max_bytes = near(HEAP_BUDGET, v); break;
+    case 5:  l.max_bytes = LD_NO_LIMIT - 1 - v % 2; break;
+    default: l.max_bytes = LD_NO_LIMIT; break;
+    }
+    return l;
+}
+
+static void set_limits(fuzz_input *in, ld_array *arr) {
+    ld_limits l = take_limits(in);
+    heap_count_from();
+    lc_result r = ld_array_set_limits(arr, l);
+    if (heap_calls() != 0) fuzz_fail(TARGET, "ld_array_set_limits made %zu heap calls", heap_calls());
+    int32_t want = 0;
+    if (l.max_count == 0 || l.max_bytes == 0) want = LC_ERR_INVAL;
+    else if (model_capacity > l.max_count || model_capacity * model_size > l.max_bytes) want = LC_ERR_NOSPC;
+    if (r.error != want)
+        fuzz_fail(TARGET, "ld_array_set_limits of %zu elements and %zu bytes, with a buffer of %zu elements of %zu "
+                  "bytes, gave %d, not %d", l.max_count, l.max_bytes, model_capacity, model_size, (int)r.error,
+                  (int)want);
+    if (want == 0) {
+        model_max_count = l.max_count;
+        model_max_bytes = l.max_bytes;
+    }
+}
+
+static ld_array create_with(fuzz_input *in) {
+    size_t size = sizes[fuzz_take_u8(in) % SIZES];
+    model_size = size;
+    ld_limits l = take_limits(in);
+    heap_count_from();
+    ld_array arr = ld_array_create_with(size, lc_allocator_heap(), l);
+    if (heap_calls() != 0) fuzz_fail(TARGET, "ld_array_create_with(%zu) made %zu heap calls", size, heap_calls());
+    model_max_count = l.max_count;
+    model_max_bytes = l.max_bytes;
     return arr;
 }
 
@@ -791,11 +914,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     model_count = model_capacity = 0;
     model_data = NULL;
     model_size = 8;
+    model_max_count = model_max_bytes = LD_NO_LIMIT;
     ld_array arr = ld_array_create(model_size);
     int fills = 0;
     static const char *const names[ARR_KINDS] = {
         "PUSH", "POP", "GET", "INSERT", "REMOVE", "RESERVE", "CLEAR", "FILL", "DESTROY", "CREATE", "HEAP_FAIL",
-        "APPEND", "INSERT_RANGE", "REMOVE_RANGE", "SWAP_REMOVE", "SHRINK",
+        "APPEND", "INSERT_RANGE", "REMOVE_RANGE", "SWAP_REMOVE", "SHRINK", "LIMITS", "CREATE_WITH",
     };
 
     for (size_t op = 0; op < MAX_OPS && !fuzz_is_done(&in); op++) {
@@ -859,6 +983,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             break;
         case ARR_SHRINK:
             shrink(&arr);
+            break;
+        case ARR_LIMITS:
+            set_limits(&in, &arr);
+            break;
+        case ARR_CREATE_WITH:
+            destroy(&arr);
+            check_array(&arr, "the DESTROY of CREATE_WITH");
+            arr = create_with(&in);
             break;
         case ARR_KINDS:
             break;

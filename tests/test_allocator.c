@@ -22,7 +22,12 @@
  *     memory like the heap's: LC_ERR_NOMEM, and the container as it was;
  *   - that the allocator each was made with stays through destroy, and
  *     that one that is none of lightc's stops the program at the first
- *     allocation.
+ *     allocation;
+ *   - that each limit of <lightdata/limits.h> refuses before anything is
+ *     allocated, with the container as it was, and that a removal makes
+ *     room again; and that the bytes each container holds of its
+ *     allocator, counted here block by block, are what max_bytes counts,
+ *     and never more than it, through a run of growths and removals.
  *
  * test_pages_only runs each over pages, in a program that links no
  * heap.o, and test_containers_pages and test_check_pages run the suites
@@ -38,6 +43,7 @@
 #include <lightdata/array.h>
 #include <lightdata/hashmap.h>
 #include <lightdata/ringbuf.h>
+#include <lightdata/limits.h>
 
 #ifdef __x86_64__
 #define TRAP_SIGNAL LC_SIGILL       /* ud2 */
@@ -479,14 +485,14 @@ static void test_containers_over_an_arena(void) {
     test_allocator_reset(0);
     size_t live = test_allocator.live;
 
-    ld_array arr = ld_array_create_with(sizeof(uint64_t), allocator);
+    ld_array arr = ld_array_create_with(sizeof(uint64_t), allocator, LD_LIMITS_NONE);
     for (uint64_t i = 0; i < 1000; i++) TEST_REQUIRE_PTR_OK(ld_array_push(&arr, &i));
     TEST_ASSERT((uintptr_t)ld_array_data(&arr) >= low && (uintptr_t)ld_array_data(&arr) < high);
     TEST_ASSERT_EQ((uintptr_t)ld_array_data(&arr) % 16, (uintptr_t)0);
     for (uint64_t i = 0; i < 1000; i++) TEST_ASSERT_EQ(*(uint64_t *)ld_array_get(&arr, i), i);
     ld_array_check(&arr);
 
-    ld_hashmap map = ld_hashmap_create_keyed_with(map_key, allocator);
+    ld_hashmap map = ld_hashmap_create_keyed_with(map_key, allocator, LD_LIMITS_NONE);
     char buf[16];
     for (uintptr_t i = 0; i < 500; i++) TEST_REQUIRE_OK(ld_hashmap_set(&map, numbered_key(buf, sizeof buf, i), (void *)i));
     TEST_ASSERT((uintptr_t)map.entries >= low && (uintptr_t)map.entries < high);
@@ -495,7 +501,7 @@ static void test_containers_over_an_arena(void) {
     TEST_ASSERT_EQ(ld_hashmap_count(&map), (size_t)250);
 
     ld_ringbuf ring;
-    TEST_REQUIRE_OK(ld_ringbuf_init_with(&ring, sizeof(uint32_t), 64, allocator));
+    TEST_REQUIRE_OK(ld_ringbuf_init_with(&ring, sizeof(uint32_t), 64, allocator, LD_LIMITS_NONE));
     TEST_ASSERT((uintptr_t)ring.data >= low && (uintptr_t)ring.data < high);
     uint32_t v = 9;
     TEST_ASSERT_OK(ld_ringbuf_push(&ring, &v));
@@ -529,7 +535,7 @@ static void test_containers_over_a_buffer_that_runs_out(void) {
 
     /* The array grows in place, as its buffer is the block allocated
      * last, until the memory is full. */
-    ld_array arr = ld_array_create_with(sizeof(uint64_t), allocator);
+    ld_array arr = ld_array_create_with(sizeof(uint64_t), allocator, LD_LIMITS_NONE);
     uint64_t n = 0;
     lc_result_ptr pushed;
     while (!lc_ptr_is_err(pushed = ld_array_push(&arr, &n))) n++;
@@ -560,7 +566,7 @@ static void test_containers_over_a_buffer_that_runs_out(void) {
     buffer.used = 0;
 
     /* The map: a set that cannot have its key's copy or its table. */
-    ld_hashmap map = ld_hashmap_create_keyed_with(map_key, allocator);
+    ld_hashmap map = ld_hashmap_create_keyed_with(map_key, allocator, LD_LIMITS_NONE);
     char buf[16];
     uintptr_t keys = 0;
     lc_result set;
@@ -592,10 +598,10 @@ static void test_containers_over_a_buffer_that_runs_out(void) {
 
     /* The ring: a buffer larger than the memory. */
     ld_ringbuf ring;
-    TEST_ASSERT_EQ(ld_ringbuf_init_with(&ring, 16, 1024, allocator).error, (int32_t)LC_ERR_NOMEM);
+    TEST_ASSERT_EQ(ld_ringbuf_init_with(&ring, 16, 1024, allocator, LD_LIMITS_NONE).error, (int32_t)LC_ERR_NOMEM);
     TEST_ASSERT_NULL(ring.data);
     ld_ringbuf_check(&ring);
-    TEST_REQUIRE_OK(ld_ringbuf_init_with(&ring, 16, 256, allocator));
+    TEST_REQUIRE_OK(ld_ringbuf_init_with(&ring, 16, 256, allocator, LD_LIMITS_NONE));
     ld_ringbuf_check(&ring);
     ld_ringbuf_destroy(&ring);
 
@@ -618,14 +624,14 @@ static void test_each_keeps_its_allocator(void) {
 
     ld_hashmap map = ld_hashmap_create();
     TEST_ASSERT_EQ(map.allocator.kind, (uint32_t)LC_ALLOCATOR_HEAP);
-    ld_hashmap keyed = ld_hashmap_create_keyed_with(map_key, lc_allocator_pages());
+    ld_hashmap keyed = ld_hashmap_create_keyed_with(map_key, lc_allocator_pages(), LD_LIMITS_NONE);
     TEST_ASSERT_EQ(keyed.allocator.kind, (uint32_t)LC_ALLOCATOR_PAGES);
     TEST_REQUIRE_OK(ld_hashmap_set(&keyed, "a", NULL));
     ld_hashmap_destroy(&keyed);
     TEST_ASSERT_EQ(keyed.allocator.kind, (uint32_t)LC_ALLOCATOR_PAGES);
 
     ld_ringbuf ring;
-    TEST_REQUIRE_OK(ld_ringbuf_init_with(&ring, 4, 4, lc_allocator_pages()));
+    TEST_REQUIRE_OK(ld_ringbuf_init_with(&ring, 4, 4, lc_allocator_pages(), LD_LIMITS_NONE));
     TEST_ASSERT_EQ(ring.allocator.kind, (uint32_t)LC_ALLOCATOR_PAGES);
     ld_ringbuf_destroy(&ring);
     TEST_ASSERT_EQ(ring.allocator.kind, (uint32_t)0);
@@ -635,10 +641,184 @@ static void test_each_keeps_its_allocator(void) {
 /* A container made with an allocator that is none of lightc's, as a
  * zeroed one, stops the program at its first allocation, in lightc. */
 static void test_a_zeroed_allocator_traps_at_the_first_allocation(void) {
-    ld_array arr = ld_array_create_with(4, (lc_allocator){ .kind = 0, .context = NULL });
+    ld_array arr = ld_array_create_with(4, (lc_allocator){ .kind = 0, .context = NULL }, LD_LIMITS_NONE);
     uint32_t v = 1;
     TEST_EXPECT_SIGNAL(TRAP_SIGNAL);
     (void)ld_array_push(&arr, &v);
+}
+
+
+/* ========================================================================
+ * The limits
+ * ======================================================================== */
+
+/* The bytes of the live blocks of the heap: of a container's, less those
+ * live before it was made. */
+static size_t live_bytes(void) {
+    size_t bytes = 0;
+    for (size_t i = 0; i < test_allocator.live; i++) bytes += test_allocator_blocks[i].size;
+    return bytes;
+}
+
+/* Each container, refused by a limit: LC_ERR_NOSPC, with no allocation
+ * asked of the heap, no block freed, and the container as it was; then,
+ * once one element or entry is removed, the call succeeds, here without
+ * an allocation for the array and with one, the key's copy, for the map. */
+static void test_a_limit_refuses_before_it_allocates_and_a_removal_makes_room(void) {
+    size_t before = live_bytes(), blocks = test_allocator.live;
+
+    /* The array: 100 bytes hold 12 elements of 8. */
+    ld_array arr = ld_array_create_with(sizeof(uint64_t), lc_allocator_heap(),
+                                        (ld_limits){ .max_count = LD_NO_LIMIT, .max_bytes = 100 });
+    uint64_t n = 0;
+    lc_result_ptr pushed;
+    while (!lc_ptr_is_err(pushed = ld_array_push(&arr, &n))) n++;
+    TEST_ASSERT_EQ(pushed.error, (int32_t)LC_ERR_NOSPC);
+    TEST_ASSERT_EQ(n, (uint64_t)12);
+    TEST_ASSERT_EQ(live_bytes() - before, (size_t)(12 * 8));
+    const void *data = ld_array_data(&arr);
+    test_allocator_reset(0);
+    TEST_ASSERT_EQ(ld_array_append(&arr, &n, 1).error, (int32_t)LC_ERR_NOSPC);
+    TEST_ASSERT_EQ(ld_array_reserve(&arr, 13).error, (int32_t)LC_ERR_NOSPC);
+    TEST_ASSERT_EQ(test_allocator.allocations, (size_t)0);
+    TEST_ASSERT_EQ(test_allocator.frees, (size_t)0);
+    TEST_ASSERT(ld_array_data(&arr) == data);
+    for (uint64_t i = 0; i < 12; i++) TEST_ASSERT_EQ(*(uint64_t *)ld_array_get(&arr, i), i);
+    TEST_ASSERT_OK(ld_array_swap_remove(&arr, 0));
+    TEST_ASSERT_PTR_OK(ld_array_push(&arr, &n));
+    TEST_ASSERT_EQ(test_allocator.allocations, (size_t)0);
+    ld_array_check(&arr);
+    ld_array_destroy(&arr);
+    TEST_ASSERT_EQ(test_allocator.live, blocks);
+
+    /* The map: its first table, 16 slots of 32 bytes, and 5 keys' copies
+     * of 8 bytes. */
+    size_t map_bytes = 16 * sizeof(ld_hashmap_entry) + 5 * 8;
+    ld_hashmap map = ld_hashmap_create_keyed_with(map_key, lc_allocator_heap(),
+                                                  (ld_limits){ .max_count = LD_NO_LIMIT, .max_bytes = map_bytes });
+    char buf[16];
+    uintptr_t keys = 0;
+    lc_result set;
+    while (!lc_is_err(set = ld_hashmap_set(&map, numbered_key(buf, sizeof buf, keys), (void *)(keys + 1)))) keys++;
+    TEST_ASSERT_EQ(set.error, (int32_t)LC_ERR_NOSPC);
+    TEST_ASSERT_EQ(keys, (uintptr_t)5);
+    TEST_ASSERT_EQ(live_bytes() - before, map_bytes);
+    const ld_hashmap_entry *table = map.entries;
+    uint64_t generation = map.generation;
+    test_allocator_reset(0);
+    TEST_ASSERT_EQ(ld_hashmap_set(&map, numbered_key(buf, sizeof buf, 99), NULL).error, (int32_t)LC_ERR_NOSPC);
+    TEST_ASSERT_EQ(test_allocator.allocations, (size_t)0);
+    TEST_ASSERT_EQ(test_allocator.frees, (size_t)0);
+    TEST_ASSERT(map.entries == table);
+    TEST_ASSERT_EQ(map.generation, generation);
+    TEST_ASSERT_EQ(ld_hashmap_count(&map), (size_t)5);
+    TEST_ASSERT(ld_hashmap_remove(&map, numbered_key(buf, sizeof buf, 0), NULL));
+    TEST_ASSERT_EQ(test_allocator.frees, (size_t)1);
+    TEST_ASSERT_OK(ld_hashmap_set(&map, numbered_key(buf, sizeof buf, 99), NULL));
+    TEST_ASSERT_EQ(test_allocator.allocations, (size_t)1);   /* the key's copy */
+    TEST_ASSERT_EQ(live_bytes() - before, map_bytes);
+    ld_hashmap_check(&map);
+    ld_hashmap_destroy(&map);
+    TEST_ASSERT_EQ(test_allocator.live, blocks);
+
+    /* The ring: a buffer of 64 bytes past a limit of 63, refused before it
+     * is allocated; a limit on the count allocates the whole capacity. */
+    ld_ringbuf ring;
+    test_allocator_reset(0);
+    TEST_ASSERT_EQ(ld_ringbuf_init_with(&ring, 4, 16, lc_allocator_heap(),
+                                        (ld_limits){ .max_count = LD_NO_LIMIT, .max_bytes = 63 }).error,
+                   (int32_t)LC_ERR_NOSPC);
+    TEST_ASSERT_EQ(test_allocator.allocations, (size_t)0);
+    TEST_ASSERT_NULL(ring.data);
+    TEST_REQUIRE_OK(ld_ringbuf_init_with(&ring, 4, 16, lc_allocator_heap(),
+                                         (ld_limits){ .max_count = 3, .max_bytes = 64 }));
+    TEST_ASSERT_EQ(live_bytes() - before, (size_t)64);
+    uint32_t v = 7;
+    for (int i = 0; i < 3; i++) TEST_REQUIRE_OK(ld_ringbuf_push(&ring, &v));
+    TEST_ASSERT_EQ(ld_ringbuf_push(&ring, &v).error, (int32_t)LC_ERR_NOSPC);
+    TEST_ASSERT(ld_ringbuf_pop(&ring, &v));
+    TEST_ASSERT_OK(ld_ringbuf_push(&ring, &v));
+    TEST_ASSERT_EQ(test_allocator.allocations, (size_t)1);
+    ld_ringbuf_destroy(&ring);
+    TEST_ASSERT_EQ(test_allocator.live, blocks);
+}
+
+/* A run of growths and removals, each step drawn from a small generator:
+ * after each, the bytes the container holds of the heap, counted here
+ * from its blocks, are what max_bytes counts, the array's buffer, or the
+ * map's table and its keys' copies, and never more than the limit; and
+ * the count is never past max_count. */
+static uint64_t limit_draw_state = 0x9e3779b97f4a7c15u;
+
+static uint64_t limit_draw(void) {
+    limit_draw_state ^= limit_draw_state << 13;
+    limit_draw_state ^= limit_draw_state >> 7;
+    limit_draw_state ^= limit_draw_state << 17;
+    return limit_draw_state;
+}
+
+static void test_the_bytes_held_are_what_max_bytes_counts(void) {
+    size_t before = live_bytes(), blocks = test_allocator.live;
+    const ld_limits limits = { .max_count = 300, .max_bytes = 3000 };
+
+    ld_array arr = ld_array_create_with(sizeof(uint64_t), lc_allocator_heap(), limits);
+    uint64_t chunk[40] = {0};
+    for (int step = 0; step < 4000; step++) {
+        uint64_t r = limit_draw();
+        size_t n = (size_t)(r >> 8) % 40;
+        lc_result result = lc_ok(0);
+        switch (r % 6) {
+        case 0: result = ld_array_append(&arr, chunk, n); break;
+        case 1: result = ld_array_insert_range(&arr, ld_array_count(&arr) / 2, chunk, n); break;
+        case 2: result = ld_array_reserve(&arr, (size_t)(r >> 16) % 400); break;
+        case 3: if (lc_ptr_is_err(ld_array_push(&arr, chunk))) result = lc_err(LC_ERR_NOSPC); break;
+        case 4: {
+            size_t count = ld_array_count(&arr), cut = n < count ? n : count;
+            TEST_REQUIRE_OK(ld_array_remove_range(&arr, count - cut, cut));
+            break;
+        }
+        default: TEST_REQUIRE_OK(ld_array_shrink(&arr)); break;
+        }
+        TEST_REQUIRE(!lc_is_err(result) || result.error == (int32_t)LC_ERR_NOSPC);
+        TEST_REQUIRE_EQ(live_bytes() - before, arr.capacity * sizeof(uint64_t));
+        TEST_REQUIRE(arr.capacity <= limits.max_count);
+        TEST_REQUIRE(arr.capacity * sizeof(uint64_t) <= limits.max_bytes);
+    }
+    ld_array_check(&arr);
+    ld_array_destroy(&arr);
+    TEST_ASSERT_EQ(test_allocator.live, blocks);
+
+    const ld_limits map_limits = { .max_count = 60, .max_bytes = 3000 };
+    ld_hashmap map = ld_hashmap_create_keyed_with(map_key, lc_allocator_heap(), map_limits);
+    char key[40];
+    size_t refused = 0;
+    for (int step = 0; step < 4000; step++) {
+        uint64_t r = limit_draw();
+        /* Keys of 1 to 32 bytes, of 64 names, so sets of keys held come
+         * often, and removals find what they look for. */
+        size_t length = 1 + (size_t)(r >> 8) % 32;
+        for (size_t i = 0; i < length; i++) key[i] = (char)('a' + (r >> 20) % 64 % 26);
+        key[0] = (char)('A' + (r >> 26) % 64 % 26);
+        key[length] = '\0';
+        switch (r % 8) {
+        case 0: case 1: case 2: case 3: {
+            lc_result result = ld_hashmap_set(&map, key, NULL);
+            TEST_REQUIRE(!lc_is_err(result) || result.error == (int32_t)LC_ERR_NOSPC);
+            refused += lc_is_err(result);
+            break;
+        }
+        case 4: case 5: (void)ld_hashmap_remove(&map, key, NULL); break;
+        case 6: TEST_REQUIRE_OK(ld_hashmap_shrink(&map)); break;
+        default: if (r % 64 == 7) ld_hashmap_clear(&map, NULL); break;
+        }
+        TEST_REQUIRE_EQ(live_bytes() - before, map.capacity * sizeof(ld_hashmap_entry) + map.key_bytes);
+        TEST_REQUIRE(live_bytes() - before <= map_limits.max_bytes);
+        TEST_REQUIRE(ld_hashmap_count(&map) <= map_limits.max_count);
+    }
+    TEST_ASSERT(refused > 0);
+    ld_hashmap_check(&map);
+    ld_hashmap_destroy(&map);
+    TEST_ASSERT_EQ(test_allocator.live, blocks);
 }
 
 int main(int argc, char **argv, char **envp) {
@@ -653,6 +833,8 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_containers_over_a_buffer_that_runs_out);
     TEST_RUN(test_each_keeps_its_allocator);
     TEST_RUN(test_a_zeroed_allocator_traps_at_the_first_allocation);
+    TEST_RUN(test_a_limit_refuses_before_it_allocates_and_a_removal_makes_room);
+    TEST_RUN(test_the_bytes_held_are_what_max_bytes_counts);
 
     return test_main();
 }

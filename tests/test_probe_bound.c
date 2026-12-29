@@ -15,7 +15,8 @@
  * rekeys once for each table and no more, that it never replaces a
  * caller's key, that a rekey that cannot have its table or its key is
  * skipped without failing the set, that the key it replaces is wiped, and
- * that the map stays whole and finds every key through all of it.
+ * that the map stays whole and finds every key through all of it; and
+ * that a rekey is not refused by a limit the map holds just at.
  *
  * The weak hash, and the rest. This program, and no other, is linked with
  * the linker's --wrap for five functions the map calls, which configure
@@ -483,6 +484,33 @@ static void test_a_known_key_makes_the_map_rekey(void) {
     TEST_ASSERT_EQ(draws, (size_t)2);
     TEST_ASSERT(map.longest <= bound_of(&map) / 2);
     TEST_ASSERT_EQ(keys_not_found(&map, "x", 1000), (size_t)0);
+    ld_hashmap_check(&map);
+    ld_hashmap_destroy(&map);
+}
+
+/* A rekey is never refused by a limit: it holds a second table of the
+ * same size for a moment, which max_bytes does not count, and leaves the
+ * map holding what it held. A map whose max_bytes is just its table of
+ * 128 slots and 80 keys' copies of 8 bytes rekeys at the 80th key as one
+ * with no limit does; the 81st is refused, before the heap is asked. */
+static void test_a_rekey_under_a_limit_it_holds_just_at(void) {
+    know_keys();
+    hash_kind = HASH_KNOWN_KEYS;
+    known_draws = 1;
+    size_t bytes = 128 * sizeof(ld_hashmap_entry) + (FIRST_PAST_128 + 1) * 8;
+    ld_hashmap map = ld_hashmap_create_with(lc_allocator_heap(),
+                                            (ld_limits){ .max_count = LD_NO_LIMIT, .max_bytes = bytes });
+    TEST_REQUIRE(set_keys(&map, "x", 0, FIRST_PAST_128));
+    TEST_REQUIRE_EQ(map.capacity, (size_t)128);
+    TEST_ASSERT_OK(ld_hashmap_set(&map, "x000079", (void *)(FIRST_PAST_128 + 1)));
+    TEST_ASSERT_EQ(rekeys_of(&map), (size_t)1);
+    TEST_ASSERT(!same_key(map.hash_key, known_keys[0]));
+    TEST_ASSERT_EQ(tables_live(), (size_t)1);
+    TEST_ASSERT_EQ(map.key_bytes + map.capacity * sizeof(ld_hashmap_entry), bytes);
+    size_t made = tables_made;
+    TEST_ASSERT_EQ(ld_hashmap_set(&map, "x000080", NULL).error, (int32_t)LC_ERR_NOSPC);
+    TEST_ASSERT_EQ(tables_made, made);
+    TEST_ASSERT_EQ(keys_not_found(&map, "x", FIRST_PAST_128 + 1), (size_t)0);
     ld_hashmap_check(&map);
     ld_hashmap_destroy(&map);
 }
@@ -1014,6 +1042,7 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_the_longest_distance_is_kept);
 
     TEST_RUN(test_a_known_key_makes_the_map_rekey);
+    TEST_RUN(test_a_rekey_under_a_limit_it_holds_just_at);
     TEST_RUN(test_a_second_known_key_waits_for_the_next_table);
     TEST_RUN(test_a_rekey_comes_once_for_each_table);
     TEST_RUN(test_a_clear_does_not_give_the_table_its_rekey_again);

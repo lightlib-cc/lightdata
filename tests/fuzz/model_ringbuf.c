@@ -7,20 +7,24 @@
  * than min_capacity, 1 for 0. It counts the pops since the ring was made
  * or cleared, the ring's head, so that it knows the slot the oldest
  * element is in: the head modulo the capacity, as the ring is circular.
- * It shares no code with ld_ringbuf. The input is a list of operations,
+ * And it keeps the ring's limits: max_count, the lower of the limit on the
+ * count init was given and the capacity, and max_bytes, both 0 with no
+ * buffer. It shares no code with ld_ringbuf. The input is a list of operations,
  * each run on both, by one thread, which is the ring's producer and its
  * consumer:
  *
  *   PUSH       ld_ringbuf_push of a new element, from a block of malloc's
  *              of its exact size, freed after the call: LC_ERR_FULL when
- *              the ring holds its capacity, with the ring as it was
+ *              the ring holds its capacity, and LC_ERR_NOSPC when it
+ *              holds max_count, below it, with the ring as it was
  *   POP        ld_ringbuf_pop into such a block: false, with the block as
  *              it was, when the ring is empty; else true, and the oldest
  *              element. Before it, what the last PEEK gave, if no pop came
  *              after it, must still be there, as the header promises.
  *   PEEK       ld_ringbuf_peek: NULL when the ring is empty; else the
  *              oldest element, in its slot of the buffer
- *   FILL       up to 255 pushes in a row, until the ring is full
+ *   FILL       up to 255 pushes in a row, until the ring is full, or at
+ *              its limit
  *   DRAIN      up to 255 pops in a row, until it is empty
  *   CLEAR      ld_ringbuf_clear: empty, its head and tail 0
  *   INIT       ld_ringbuf_destroy, then ld_ringbuf_init of an element size
@@ -39,16 +43,18 @@
  *   PUSH_N     ld_ringbuf_push_n of n new elements, from a block of
  *              malloc's of their exact size, or of as many as the ring
  *              has room for when n is past what a block holds: the count
- *              the ring has room for, from 0 to n, pushed in order; and
+ *              the ring has room for below max_count, from 0 to n, pushed
+ *              in order; and
  *              LC_ERR_INVAL, with no byte read, from a block of 1 byte,
  *              when n times the element size does not fit in a size_t
  *   POP_N      ld_ringbuf_pop_n of n into such a block: the count it
  *              holds, from 0 to n, the oldest, in order; and LC_ERR_INVAL,
  *              with no byte written, when n's size does not fit
  *   RESERVE    ld_ringbuf_reserve, twice, which must give the same span:
- *              the slot of the tail, and as many slots as are free, or as
- *              follow before the end of the buffer, whichever is fewer,
- *              or NULL and 0 when the ring is full; new elements written
+ *              the slot of the tail, and as many slots as are free below
+ *              max_count, or as follow before the end of the buffer,
+ *              whichever is fewer, or NULL and 0 when the ring is full or
+ *              at its limit; new elements written
  *              into as many of them as the input says, in place, then
  *              ld_ringbuf_commit of those, which the ring must then hold
  *   PEEK_SPAN  ld_ringbuf_peek_span: the slot of the head, and as many
@@ -56,18 +62,23 @@
  *              the buffer, whichever is fewer, each the model's, in place;
  *              or NULL and 0 when the ring is empty or has no buffer; then
  *              ld_ringbuf_release of as many of them as the input says
+ *   INIT_WITH  as INIT, by ld_ringbuf_init_with, the heap, and limits:
+ *              each 0, a few, about the capacity, in elements or in bytes,
+ *              up to a few hundred, just below LD_NO_LIMIT, or LD_NO_LIMIT
  *
  * ADVANCE is the one write to the ring's fields that the header does not
  * name, to reach in one step a state that 2^64 calls reach. The rest go
  * through the header's functions.
  *
  * Each error a call may give, against the model's: init's LC_ERR_INVAL
- * for an element size of 0, and its LC_ERR_NOMEM for a min_capacity
- * above SIZE_MAX / 2 + 1, for a capacity whose size in bytes does not fit
- * in a size_t, and for a buffer the heap refuses: tests/fuzz/heap.h's,
- * which refuses any block above HEAP_BUDGET bytes and the one after
- * HEAP_FAIL; each leaves a ring with no buffer. And push's LC_ERR_FULL,
- * and push_n's and pop_n's LC_ERR_INVAL.
+ * for an element size of 0 or a limit of 0, its LC_ERR_NOMEM for a
+ * min_capacity above SIZE_MAX / 2 + 1, for a capacity whose size in bytes
+ * does not fit in a size_t, past a limit or not, and for a buffer the heap
+ * refuses: tests/fuzz/heap.h's, which refuses any block above HEAP_BUDGET
+ * bytes and the one after HEAP_FAIL; and its LC_ERR_NOSPC for a buffer of
+ * more bytes than max_bytes, before it allocates. Each leaves a ring with
+ * no buffer. And push's LC_ERR_FULL and LC_ERR_NOSPC, and push_n's and
+ * pop_n's LC_ERR_INVAL.
  *
  * After each operation the ring must keep its invariants:
  * ld_ringbuf_check, the ring's own checker, must return, which the lane's
@@ -75,12 +86,13 @@
  * clear check as they return, with __builtin_trap(). And it must match
  * the model: ld_ringbuf_count, ld_ringbuf_is_empty and ld_ringbuf_is_full,
  * which a ring with no buffer answers as one of capacity 0, empty and
- * full; its element size, capacity and mask, all 0 with no buffer; its
- * buffer, NULL with none; and ld_ringbuf_peek, as PEEK checks it.
+ * full, and which is true from max_count on; its element size, capacity
+ * and mask, all 0 with no buffer; its limits; its buffer, NULL with none;
+ * and ld_ringbuf_peek, as PEEK checks it.
  *
  * The heap's calls, against each function's Promises: init makes one
  * lc_heap_allocate, of the capacity times the element size, when it can
- * size the buffer, and none when it cannot; destroy one lc_heap_free, of
+ * size the buffer within max_bytes, and none when it cannot; destroy one lc_heap_free, of
  * the buffer when there is one; every other call none. At the end of the
  * input ld_ringbuf_destroy must have freed every block, which
  * LeakSanitizer checks, and the blocks of malloc's of the exact size that
@@ -143,7 +155,7 @@ static const size_t sizes[] = { 0, 1, 2, 3, 4, 7, 8, 16, 24, 33, 64, MAX_SIZE };
 
 enum kind {
     RING_PUSH, RING_POP, RING_PEEK, RING_FILL, RING_DRAIN, RING_CLEAR, RING_INIT, RING_DESTROY, RING_ZERO,
-    RING_ADVANCE, RING_HEAP_FAIL, RING_PUSH_N, RING_POP_N, RING_RESERVE, RING_PEEK_SPAN,
+    RING_ADVANCE, RING_HEAP_FAIL, RING_PUSH_N, RING_POP_N, RING_RESERVE, RING_PEEK_SPAN, RING_INIT_WITH,
     RING_KINDS
 };
 
@@ -163,6 +175,7 @@ static struct {
 static uint8_t model[HEAP_BUDGET];
 static size_t model_size, model_capacity, model_count, model_first;
 static size_t model_head;       /* pops since init or clear, and ADVANCE's */
+static size_t model_max_count, model_max_bytes;   /* 0 with no buffer */
 static void *model_data;        /* the ring's buffer, or NULL */
 static uint64_t next_id;
 
@@ -194,9 +207,12 @@ static void check_ring(const ld_ringbuf *ring, const char *after) {
     if (ld_ringbuf_is_empty(ring) != (model_count == 0))
         fuzz_fail(TARGET, "after %s: ld_ringbuf_is_empty is %d with %zu elements", after, ld_ringbuf_is_empty(ring),
                   model_count);
-    if (ld_ringbuf_is_full(ring) != (model_count == model_capacity))
-        fuzz_fail(TARGET, "after %s: ld_ringbuf_is_full is %d with %zu elements of %zu", after, ld_ringbuf_is_full(ring),
-                  model_count, model_capacity);
+    if (ld_ringbuf_is_full(ring) != (model_count >= model_max_count))
+        fuzz_fail(TARGET, "after %s: ld_ringbuf_is_full is %d with %zu elements of %zu, at most %zu", after,
+                  ld_ringbuf_is_full(ring), model_count, model_capacity, model_max_count);
+    if (ring->max_count != model_max_count || ring->max_bytes != model_max_bytes)
+        fuzz_fail(TARGET, "after %s: the limits are %zu elements and %zu bytes, not %zu and %zu", after, ring->max_count,
+                  ring->max_bytes, model_max_count, model_max_bytes);
     if (ring->data != model_data || ring->capacity != model_capacity ||
         ring->mask != (model_capacity ? model_capacity - 1 : 0) ||
         ring->element_size != (model_data ? model_size : 0))
@@ -218,11 +234,12 @@ static bool push(ld_ringbuf *ring, const char *what) {
     heap_count_from();
     lc_result r = ld_ringbuf_push(ring, block);
     if (heap_calls() != 0) fuzz_fail(TARGET, "%s: ld_ringbuf_push made %zu heap calls", what, heap_calls());
-    bool took = model_count < model_capacity;
+    bool took = model_count < model_max_count;
     if (!took) {
-        if (r.error != LC_ERR_FULL)
-            fuzz_fail(TARGET, "%s: ld_ringbuf_push onto a full ring of %zu gave %d, not LC_ERR_FULL", what, model_capacity,
-                      (int)r.error);
+        int32_t want = model_count >= model_capacity ? LC_ERR_FULL : LC_ERR_NOSPC;
+        if (r.error != want)
+            fuzz_fail(TARGET, "%s: ld_ringbuf_push onto %zu elements of %zu, at most %zu, gave %d, not %d", what,
+                      model_count, model_capacity, model_max_count, (int)r.error, (int)want);
     } else {
         if (lc_is_err(r))
             fuzz_fail(TARGET, "%s: ld_ringbuf_push onto %zu elements of %zu failed with %d", what, model_count,
@@ -305,7 +322,7 @@ static size_t take_count(fuzz_input *in) {
 static void push_n(fuzz_input *in, ld_ringbuf *ring) {
     size_t n = take_count(in);
     if (model_data == NULL) return;
-    size_t bytes, room = model_capacity - model_count;
+    size_t bytes, room = model_max_count - model_count;
     bool fits = !__builtin_mul_overflow(n, model_size, &bytes);
     size_t taken = !fits ? 0 : n < room ? n : room;
     size_t given = !fits ? 0 : n <= BLOCK_MOST ? n : taken;
@@ -391,7 +408,7 @@ static void reserve(fuzz_input *in, ld_ringbuf *ring) {
     uint8_t want = fuzz_take_u8(in);
     if (model_data == NULL) return;
     size_t from = (model_first + model_count) % model_capacity;
-    size_t span = span_of(from, model_capacity - model_count), count = 1, again = 1;
+    size_t span = span_of(from, model_max_count - model_count), count = 1, again = 1;
     heap_count_from();
     uint8_t *p = ld_ringbuf_reserve(ring, &count);
     uint8_t *q = ld_ringbuf_reserve(ring, &again);
@@ -457,6 +474,7 @@ static void destroy(ld_ringbuf *ring) {
                   heap.last_block);
     model_data = NULL;
     model_capacity = model_count = model_first = model_head = 0;
+    model_max_count = model_max_bytes = 0;
     peeked = NULL;
 }
 
@@ -477,41 +495,86 @@ static size_t take_capacity(fuzz_input *in, size_t size) {
     }
 }
 
-static void init(fuzz_input *in, ld_ringbuf *ring) {
+static size_t near(size_t at, uint32_t v) {
+    return at >= 2 ? at - 2 + v % 5 : v % 3;
+}
+
+/* Limits for INIT_WITH, of a ring of capacity elements of size bytes
+ * each, when it can be sized: a byte, whose low 3 bits pick max_count and
+ * next 3 max_bytes, then a u32. max_count is 0, a few, about the
+ * capacity, up to 299, just below LD_NO_LIMIT, or LD_NO_LIMIT; max_bytes
+ * 0, up to 256, about the buffer's size, up to the heap's budget, just
+ * below LD_NO_LIMIT, or LD_NO_LIMIT. */
+static ld_limits take_limits(fuzz_input *in, size_t capacity, size_t bytes) {
+    uint8_t mode = fuzz_take_u8(in);
+    uint32_t v = fuzz_take_u32(in);
+    ld_limits l;
+    switch (mode % 8) {
+    case 0:  l.max_count = 0; break;
+    case 1:  l.max_count = 1 + v % 8; break;
+    case 2:  l.max_count = near(capacity, v); break;
+    case 3:  l.max_count = v % 300; break;
+    case 4:  l.max_count = LD_NO_LIMIT - 1 - v % 2; break;
+    default: l.max_count = LD_NO_LIMIT; break;
+    }
+    v >>= 8;
+    switch (mode / 8 % 8) {
+    case 0:  l.max_bytes = 0; break;
+    case 1:  l.max_bytes = 1 + v % 256; break;
+    case 2:  l.max_bytes = near(bytes, v); break;
+    case 3:  l.max_bytes = v % (HEAP_BUDGET + 1); break;
+    case 4:  l.max_bytes = LD_NO_LIMIT - 1 - v % 2; break;
+    default: l.max_bytes = LD_NO_LIMIT; break;
+    }
+    return l;
+}
+
+/* INIT, or with_limits INIT_WITH, which takes limits after the size and
+ * the min_capacity. */
+static void init(fuzz_input *in, ld_ringbuf *ring, bool with_limits) {
     size_t size = sizes[fuzz_take_u8(in) % SIZES];
     size_t min = take_capacity(in, size);
-    destroy(ring);
-    check_ring(ring, "the DESTROY of INIT");
 
     /* What init must do, as the header says. */
     int32_t want = 0;
     size_t capacity = 1, bytes = 0;
     bool sized = false;
-    if (size == 0) {
-        want = LC_ERR_INVAL;
-    } else if (min > SIZE_MAX / 2 + 1) {
-        want = LC_ERR_NOMEM;
-    } else {
+    if (min <= SIZE_MAX / 2 + 1) {
         while (capacity < min) capacity *= 2;
-        if (__builtin_mul_overflow(capacity, size, &bytes)) want = LC_ERR_NOMEM;
-        else sized = true;
+        sized = size != 0 && !__builtin_mul_overflow(capacity, size, &bytes);
+    }
+    ld_limits limits = with_limits ? take_limits(in, capacity, bytes) : LD_LIMITS_NONE;
+    destroy(ring);
+    check_ring(ring, with_limits ? "the DESTROY of INIT_WITH" : "the DESTROY of INIT");
+    if (size == 0 || limits.max_count == 0 || limits.max_bytes == 0) {
+        want = LC_ERR_INVAL;
+        sized = false;
+    } else if (!sized) {
+        want = LC_ERR_NOMEM;
+    } else if (bytes > limits.max_bytes) {
+        want = LC_ERR_NOSPC;
+        sized = false;   /* refused before it allocates */
     }
     bool armed = heap.fail_armed;
     if (sized && (armed || bytes > HEAP_BUDGET)) want = LC_ERR_NOMEM;
 
     heap_count_from();
-    lc_result r = ld_ringbuf_init(ring, size, min);
+    lc_result r = with_limits ? ld_ringbuf_init_with(ring, size, min, lc_allocator_heap(), limits)
+                              : ld_ringbuf_init(ring, size, min);
     if (heap.reallocates != 0 || heap.frees != 0 || heap.allocates != (sized ? 1u : 0u) ||
         (sized && heap.last_size != bytes))
         fuzz_fail(TARGET, "ld_ringbuf_init(%zu, %zu) made %zu allocations, the last of %zu bytes, %zu reallocations and "
                   "%zu frees, not %d allocation of %zu bytes", size, min, heap.allocates, heap.last_size,
                   heap.reallocates, heap.frees, sized, bytes);
     if (r.error != want)
-        fuzz_fail(TARGET, "ld_ringbuf_init(%zu, %zu) gave %d, not %d", size, min, (int)r.error, (int)want);
+        fuzz_fail(TARGET, "ld_ringbuf_init%s(%zu, %zu, limits of %zu elements and %zu bytes) gave %d, not %d",
+                  with_limits ? "_with" : "", size, min, limits.max_count, limits.max_bytes, (int)r.error, (int)want);
     model_size = size;
     if (want == 0) {
         model_data = ring->data;
         model_capacity = capacity;
+        model_max_count = limits.max_count < capacity ? limits.max_count : capacity;
+        model_max_bytes = limits.max_bytes;
     }
 }
 
@@ -546,10 +609,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (lc_is_err(ld_ringbuf_init(ring, model_size, model_capacity)))
         fuzz_fail(TARGET, "the first ring, of 8-byte elements and capacity 4, was not made");
     model_data = ring->data;
+    model_max_count = model_capacity;
+    model_max_bytes = LD_NO_LIMIT;
     check_ring(ring, "the start");
     static const char *const names[RING_KINDS] = {
         "PUSH", "POP", "PEEK", "FILL", "DRAIN", "CLEAR", "INIT", "DESTROY", "ZERO", "ADVANCE", "HEAP_FAIL",
-        "PUSH_N", "POP_N", "RESERVE", "PEEK_SPAN",
+        "PUSH_N", "POP_N", "RESERVE", "PEEK_SPAN", "INIT_WITH",
     };
 
     for (size_t op = 0; op < MAX_OPS && !fuzz_is_done(&in); op++) {
@@ -579,7 +644,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             clear(ring);
             break;
         case RING_INIT:
-            init(&in, ring);
+            init(&in, ring, false);
+            break;
+        case RING_INIT_WITH:
+            init(&in, ring, true);
             break;
         case RING_DESTROY:
             destroy(ring);

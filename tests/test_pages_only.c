@@ -43,7 +43,7 @@ static void test_no_heap_is_linked(void) {
 }
 
 static void test_array_over_pages(void) {
-    ld_array arr = ld_array_create_with(sizeof(uint64_t), lc_allocator_pages());
+    ld_array arr = ld_array_create_with(sizeof(uint64_t), lc_allocator_pages(), LD_LIMITS_NONE);
     for (int round = 0; round < 2; round++) {
         for (uint64_t i = 0; i < 5000; i++) TEST_REQUIRE_PTR_OK(ld_array_push(&arr, &i));
         ld_array_check(&arr);
@@ -87,9 +87,9 @@ static void map_life(ld_hashmap *map) {
 }
 
 static void test_hashmap_over_pages(void) {
-    ld_hashmap keyed = ld_hashmap_create_keyed_with(map_key, lc_allocator_pages());
+    ld_hashmap keyed = ld_hashmap_create_keyed_with(map_key, lc_allocator_pages(), LD_LIMITS_NONE);
     map_life(&keyed);
-    ld_hashmap map = ld_hashmap_create_with(lc_allocator_pages());
+    ld_hashmap map = ld_hashmap_create_with(lc_allocator_pages(), LD_LIMITS_NONE);
     map_life(&map);
     TEST_ASSERT_EQ(map.allocator.kind, (uint32_t)LC_ALLOCATOR_PAGES);   /* kept through destroy */
 }
@@ -97,7 +97,7 @@ static void test_hashmap_over_pages(void) {
 static void test_ringbuf_over_pages(void) {
     ld_ringbuf ring;
     for (int round = 0; round < 2; round++) {
-        TEST_REQUIRE_OK(ld_ringbuf_init_with(&ring, sizeof(uint32_t), 1000, lc_allocator_pages()));
+        TEST_REQUIRE_OK(ld_ringbuf_init_with(&ring, sizeof(uint32_t), 1000, lc_allocator_pages(), LD_LIMITS_NONE));
         TEST_ASSERT_EQ(ring.capacity, (size_t)1024);
         for (uint32_t i = 0; i < 1024; i++) TEST_REQUIRE_OK(ld_ringbuf_push(&ring, &i));
         TEST_ASSERT(ld_ringbuf_is_full(&ring));

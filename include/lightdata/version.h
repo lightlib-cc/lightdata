@@ -119,4 +119,9 @@ __asm__(".pushsection .lightc_abi,\"\",%progbits\n\t"
 /* <lightdata/sort.h>: ld_sort */
 #define LD_HAS_SORT     10099
 
+/* 0.2.0 */
+/* <lightdata/limits.h>: ld_limits, and the limits the array, the hash map
+ * and the ring buffer take */
+#define LD_HAS_LIMITS   20099
+
 #endif /* LIGHTDATA_VERSION_H */

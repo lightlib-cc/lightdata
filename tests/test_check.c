@@ -180,6 +180,8 @@ static void array_capacity_0(ld_array *arr)     { arr->capacity = 0; }
 static void array_element_size_0(ld_array *arr) { arr->element_size = 0; }
 static void array_size_too_big(ld_array *arr)   { arr->element_size = SIZE_MAX / 4; }
 static void array_count_past(ld_array *arr)     { arr->count = arr->capacity + 1; }
+static void array_max_count(ld_array *arr)      { arr->max_count = arr->capacity - 1; }
+static void array_max_bytes(ld_array *arr)      { arr->max_bytes = arr->capacity * arr->element_size - 1; }
 
 static const struct {
     void (*breaks)(ld_array *arr);
@@ -191,6 +193,8 @@ static const struct {
     { array_capacity_0,     "a buffer, but a capacity of 0" },
     { array_element_size_0, "a buffer, for elements of size 0" },
     { array_size_too_big,   "a capacity whose size in bytes, times the element size, does not fit in a size_t" },
+    { array_max_count,      "a capacity above the limit on the count, max_count" },
+    { array_max_bytes,      "a buffer whose size in bytes is above the limit, max_bytes" },
     { array_count_past,     "a count above the capacity" },
 };
 static size_t array_case;
@@ -467,6 +471,12 @@ static void map_length(ld_hashmap *map)        { map->entries[first_slot(map, tr
  * is wrong, and not the entry's place. */
 static void map_hash(ld_hashmap *map)          { map->entries[first_slot(map, true)].hash ^= (uint64_t)1 << 40; }
 static void map_count_less(ld_hashmap *map)    { map->count--; }
+static void map_key_bytes(ld_hashmap *map)     { map->key_bytes++; }
+static void map_key_bytes_none(ld_hashmap *map) { map->key_bytes = 8; }
+static void map_max_count(ld_hashmap *map)     { map->max_count = map->count - 1; }
+static void map_max_bytes(ld_hashmap *map) {
+    map->max_bytes = map->capacity * sizeof(ld_hashmap_entry) + map->key_bytes - 1;
+}
 /* The allocator: of a kind lightc does not have, and of an arena with no
  * arena. */
 static void map_allocator_kind(ld_hashmap *map) { map->allocator.kind = 9; }
@@ -551,6 +561,10 @@ static const struct {
     { MAP_FULL,       map_swapped,       "an entry further from its home slot than one past the entry before it, "
                                          "where a probe for its key stops" },
     { MAP_FULL,       map_count_less,    "a count that is not the number of entries" },
+    { MAP_FULL,       map_key_bytes,     "a count of the keys' copies' bytes that is not the sum of their lengths and NULs" },
+    { MAP_NONE,       map_key_bytes_none, "a count of the keys' copies' bytes that is not the sum of their lengths and NULs" },
+    { MAP_FULL,       map_max_count,     "more entries than the limit on the count, max_count" },
+    { MAP_FULL,       map_max_bytes,     "more bytes, the table's and the keys' copies', than the limit, max_bytes" },
     { MAP_STRETCH,    map_unspent,       "a stretch of entries past their home slots longer than the shift bound, "
                                          "with the table's rekey not spent" },
     { MAP_STRETCH_ROUND, map_unspent,    "a stretch of entries past their home slots longer than the shift bound, "
@@ -803,7 +817,7 @@ static void test_ringbuf_check_returns_through_its_life(void) {
 
 /* The producer and the consumer may each check the ring as the other
  * runs, between their own calls: one of the two indices is their own, so
- * to them it never holds more than its capacity. */
+ * to them it never holds more than its capacity, nor than its limit. */
 #define CHECKED_ELEMENTS 200000
 static ld_ringbuf checked_ring;
 
@@ -816,8 +830,8 @@ static int32_t checking_producer(void *arg) {
     return 0;
 }
 
-static void test_ringbuf_check_from_the_producer_and_the_consumer(void) {
-    TEST_REQUIRE_OK(ld_ringbuf_init(&checked_ring, sizeof(uint32_t), 16));
+static void check_from_the_producer_and_the_consumer(ld_limits limits) {
+    TEST_REQUIRE_OK(ld_ringbuf_init_with(&checked_ring, sizeof(uint32_t), 16, lc_allocator_heap(), limits));
     lc_thread producer;
     TEST_REQUIRE_OK(lc_thread_create(&producer, checking_producer, NULL));
     uint32_t want = 0, wrong = 0;
@@ -835,6 +849,16 @@ static void test_ringbuf_check_from_the_producer_and_the_consumer(void) {
     ld_ringbuf_destroy(&checked_ring);
 }
 
+static void test_ringbuf_check_from_the_producer_and_the_consumer(void) {
+    check_from_the_producer_and_the_consumer(LD_LIMITS_NONE);
+}
+
+/* So too with a limit on the count below the capacity: to either of them,
+ * the ring never holds more than the limit. */
+static void test_ringbuf_check_from_both_under_a_limit(void) {
+    check_from_the_producer_and_the_consumer((ld_limits){ .max_count = 5, .max_bytes = LD_NO_LIMIT });
+}
+
 /* --- Each invariant broken --- */
 
 static ld_ringbuf broken_ring;
@@ -849,6 +873,11 @@ static void ring_mask(ld_ringbuf *ring)         { ring->mask = 3; }
 static void ring_size_too_big(ld_ringbuf *ring) { ring->element_size = SIZE_MAX / 4; }
 static void ring_overfull(ld_ringbuf *ring)     { atomic_store(&ring->tail, atomic_load(&ring->head) + 9); }
 static void ring_head_past(ld_ringbuf *ring)    { atomic_store(&ring->head, atomic_load(&ring->tail) + 1); }
+static void ring_limits(ld_ringbuf *ring)       { ring->max_bytes = LD_NO_LIMIT; }
+static void ring_max_count_0(ld_ringbuf *ring)  { ring->max_count = 0; }
+static void ring_max_count_9(ld_ringbuf *ring)  { ring->max_count = 9; }
+static void ring_max_bytes(ld_ringbuf *ring)    { ring->max_bytes = 8 * sizeof(uint64_t) - 1; }
+static void ring_over_count(ld_ringbuf *ring)   { ring->max_count = 2; }
 
 static const struct {
     bool none;                       /* breaks a ring with no buffer */
@@ -856,6 +885,7 @@ static const struct {
     const char *why;
 } ring_cases[] = {
     { true,  ring_capacity,     "no buffer, but an element size, a capacity or a mask other than 0" },
+    { true,  ring_limits,       "no buffer, but a limit other than 0" },
     { true,  ring_allocator,    "no buffer, but an allocator other than 0" },
     { true,  ring_tail,         "no buffer, but a head or a tail other than 0" },
     { false, ring_allocator_0,  ALLOCATOR_NOT_LIGHTCS },
@@ -865,6 +895,10 @@ static const struct {
     { false, ring_size_too_big, "a capacity whose size in bytes, times the element size, does not fit in a size_t" },
     { false, ring_overfull,     "more elements than the capacity, or a head past the tail" },
     { false, ring_head_past,    "more elements than the capacity, or a head past the tail" },
+    { false, ring_max_count_0,  "a limit on the count, max_count, of 0 or above the capacity" },
+    { false, ring_max_count_9,  "a limit on the count, max_count, of 0 or above the capacity" },
+    { false, ring_max_bytes,    "a buffer whose size in bytes is above the limit, max_bytes" },
+    { false, ring_over_count,   "more elements than the limit on the count, max_count" },
 };
 static size_t ring_case;
 
@@ -916,6 +950,7 @@ static void array_call_append(void)  { (void)ld_array_append(&paranoid_array, &p
 static void array_call_insert_range(void) { (void)ld_array_insert_range(&paranoid_array, 0, &paranoid_element, 1); }
 static void array_call_remove_range(void) { (void)ld_array_remove_range(&paranoid_array, 0, 1); }
 static void array_call_swap_remove(void)  { (void)ld_array_swap_remove(&paranoid_array, 0); }
+static void array_call_set_limits(void)   { (void)ld_array_set_limits(&paranoid_array, LD_LIMITS_NONE); }
 /* A full array, which shrink leaves as it is, as it would size a block of
  * 0 bytes for elements of size 0. */
 static void array_call_shrink(void) {
@@ -933,6 +968,7 @@ static const struct {
     { array_call_append, "ld_array_append" },   { array_call_insert_range, "ld_array_insert_range" },
     { array_call_remove_range, "ld_array_remove_range" },
     { array_call_swap_remove, "ld_array_swap_remove" }, { array_call_shrink, "ld_array_shrink" },
+    { array_call_set_limits, "ld_array_set_limits" },
 };
 static size_t array_call;
 
@@ -969,6 +1005,7 @@ static void map_call_remove_if(void) { (void)ld_hashmap_remove_if(&broken_map, g
 static void map_call_clear(void)     { ld_hashmap_clear(&broken_map, NULL); }
 static void map_call_destroy(void)   { ld_hashmap_destroy(&broken_map); }
 static void map_call_shrink(void)    { (void)ld_hashmap_shrink(&broken_map); }
+static void map_call_set_limits(void) { (void)ld_hashmap_set_limits(&broken_map, LD_LIMITS_NONE); }
 static void map_call_next(void) {
     ld_hashmap_cursor cursor = {};
     const char *key;
@@ -1003,6 +1040,7 @@ static const struct {
     { map_call_shrink,    "ld_hashmap_shrink",    map_length_of_k0, "an entry's length is not its key's" },
     { map_call_next,      "ld_hashmap_next",      map_length_of_k0, "an entry's length is not its key's" },
     { map_call_stop,      "ld_hashmap_stop",      map_length_of_k0, "an entry's length is not its key's" },
+    { map_call_set_limits, "ld_hashmap_set_limits", map_length_of_k0, "an entry's length is not its key's" },
 };
 static size_t map_call;
 
@@ -1125,6 +1163,7 @@ int main(int argc, char **argv, char **envp) {
 
     TEST_RUN(test_ringbuf_check_returns_through_its_life);
     TEST_RUN(test_ringbuf_check_from_the_producer_and_the_consumer);
+    TEST_RUN(test_ringbuf_check_from_both_under_a_limit);
     TEST_RUN(test_ringbuf_check_traps_on_each_invariant_broken);
 
     TEST_RUN(test_paranoid_array);
