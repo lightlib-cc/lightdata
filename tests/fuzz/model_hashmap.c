@@ -54,18 +54,19 @@
  *                   NULL ones too, while the map holds every entry still,
  *                   and the map keeps its table and its key
  *   NEXT            a cursor's pass: ld_hashmap_next until it gives
- *                   false, or, after as many keys as the input says,
+ *                   false, or, after as many keys as the input says, or
+ *                   as it can still pay for ("The cursors' work" below),
  *                   ld_hashmap_stop. For each key it gives, as the input
  *                   says: its removal, with ld_hashmap_remove, which must
  *                   give true and its value, then false and NULL; a whole
  *                   cursor's pass inside this one, which must give every
- *                   key the model holds once, with its value; or a new
- *                   value for it and for another key the model holds, as
- *                   ITERATE_REMOVE does. The pass must give every key it
- *                   started with once, with the value it holds when the
- *                   pass reaches it, then false, with a NULL key and
- *                   value, to a next after its end; and leave no pass
- *                   going on
+ *                   key the model holds once, with its value, when the
+ *                   input can pay for it; or a new value for it and for
+ *                   another key the model holds, as ITERATE_REMOVE does.
+ *                   The pass must give every key it started with once,
+ *                   with the value it holds when the pass reaches it,
+ *                   then false, with a NULL key and value, to a next
+ *                   after its end; and leave no pass going on
  *   SHRINK          ld_hashmap_shrink: the table becomes the smallest
  *                   that holds the count, a power of two of at least 16
  *                   filled to at most 3/4, or none with no entries, the
@@ -143,6 +144,17 @@
  * makes lightc's heap glibc's malloc, which ASan's allocator serves. The
  * new values set inside the passes are at most MAX_PASS_SETS an input.
  *
+ * The cursors' work. With LD_PARANOID the map's checker walks the whole
+ * map as each ld_hashmap_next and each ld_hashmap_stop returns. So a pass
+ * over n keys walks n entries n times, and NEXT's, which has a pass inside
+ * it at every fourth key, n times that again: unbounded, an input of a few
+ * kilobytes ran for half a minute, all of it in the checker, where it runs
+ * in a fifth of a second without LD_PARANOID. An input therefore pays for
+ * each such call with the entries the map holds, up to MAX_CURSOR_WORK of
+ * them: a pass inside another that it cannot pay for whole is left out,
+ * and NEXT's own pass stops where the input can pay for no more keys, as
+ * a stop of its input's does, or is left out when it cannot pay for one.
+ *
  * Known defects of lightdata it allows, by their ids, so the item that
  * fixes one deletes its allowance: none.
  *
@@ -213,6 +225,7 @@ void lc_panic_at(const char *file, int line, const char *message) {
 #define MAX_KEY 16
 #define MAX_FILLS 8
 #define MAX_PASS_SETS 4096
+#define MAX_CURSOR_WORK ((size_t)1 << 22)
 #define MODEL_MAX 4096
 #define MODEL_BUCKETS 1024
 /* Above the number of every value an input can set: one a SET, 255 a
@@ -724,6 +737,12 @@ static void run_pass(fuzz_input *in, ld_hashmap *map, enum kind kind) {
 
 /* --- Cursors --- */
 
+/* What this input's cursors have paid: for each call of ld_hashmap_next
+ * and of ld_hashmap_stop, the entries the map held, each of which the
+ * checker of LD_PARANOID reads as the call returns. At most
+ * MAX_CURSOR_WORK. */
+static size_t cursor_work;
+
 /* Times the pass inside a cursor's pass gave each entry. */
 static uint32_t inner_visits[MODEL_MAX];
 
@@ -760,6 +779,17 @@ static void cursor_pass(fuzz_input *in, ld_hashmap *map) {
     p.remove_mask = fuzz_take_u64(in);
     static bool live_before[MODEL_MAX];
     size_t count_before = model_count;
+    if (count_before != 0) {
+        /* The calls the input can pay for, each at most count_before
+         * entries: one for each key the pass gives, and three more, the
+         * one that ends the pass, the ld_hashmap_next after its end and
+         * the ld_hashmap_stop after that. */
+        size_t calls = (MAX_CURSOR_WORK - cursor_work) / count_before;
+        if (calls < 4) return;
+        if (calls - 3 < count_before && (p.stop_after == 0 || p.stop_after > calls - 3)) p.stop_after = calls - 3;
+        size_t keys = p.stop_after != 0 && p.stop_after < count_before ? p.stop_after : count_before;
+        cursor_work += (keys + 3) * count_before;
+    }
     int top = model_top;
     for (int i = 0; i < top; i++) {
         model[i].visits = 0;
@@ -783,7 +813,13 @@ static void cursor_pass(fuzz_input *in, ld_hashmap *map) {
                 fuzz_fail(TARGET, "ld_hashmap_remove of \"%s\" again, in a cursor's pass, did not give false and NULL", copy);
             model_remove(copy);
         } else if (n % 4 == 3) {
-            inner_pass(map);
+            /* A call for each key and the one that ends the pass, if the
+             * input can pay for them all. */
+            size_t cost = (model_count + 1) * model_count;
+            if (cost <= MAX_CURSOR_WORK - cursor_work) {
+                cursor_work += cost;
+                inner_pass(map);
+            }
         } else {
             set_two_inside(&p, e, n, "inside a cursor's pass");
         }
@@ -998,6 +1034,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     model_clear();
     next_value = 1;
     pass_sets = 0;
+    cursor_work = 0;
     random_key_count = 0;
     random_key_seen = false;
     keyed_by_caller = true;
