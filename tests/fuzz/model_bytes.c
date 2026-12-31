@@ -674,8 +674,8 @@ static void destroy(ld_bytes *b) {
     ld_bytes_destroy(b);
     size_t frees = old != NULL ? 1 : 0;
     if (heap.frees != frees || heap.allocates != 0 || heap.reallocates != 0 || (old != NULL && heap.last_block != old))
-        fuzz_fail(TARGET, "DESTROY of the block at %p made %zu frees, %zu allocations and %zu reallocations", old,
-                  heap.frees, heap.allocates, heap.reallocates);
+        fuzz_fail(TARGET, "DESTROY of the block at %p made %zu frees, %zu allocations and %zu reallocations",
+                  (const void *)old, heap.frees, heap.allocates, heap.reallocates);
     model_block = NULL;
     model_count = model_capacity = model_start = model_reserved = 0;
 }
