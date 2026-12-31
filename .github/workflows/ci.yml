@@ -55,13 +55,13 @@ jobs:
 
   # The paranoid build: LD_PARANOID makes each call that may change a
   # structure check it as it returns, with ld_array_check, ld_hashmap_check,
-  # ld_list_check or ld_ringbuf_check, so a test that breaks a structure
-  # stops at the call that broke it. Built in the ubsan mode, so that the
-  # sanitizer watches the checks too, on x86_64. ninja test runs the
-  # suites, the regress programs and the example; ninja regress runs the
-  # regress programs alone, as a change to the manifest's edges would show.
-  # A test too slow with a check after every change makes fewer changes
-  # under LD_PARANOID, and says so.
+  # ld_list_check, ld_ringbuf_check or ld_bytes_check, so a test that
+  # breaks a structure stops at the call that broke it. Built in the ubsan
+  # mode, so that the sanitizer watches the checks too, on x86_64. ninja
+  # test runs the suites, the regress programs and the example; ninja
+  # regress runs the regress programs alone, as a change to the manifest's
+  # edges would show. A test too slow with a check after every change makes
+  # fewer changes under LD_PARANOID, and says so.
   paranoid:
     name: x86_64 gcc-14 ubsan with LD_PARANOID
     runs-on: ubuntu-24.04

@@ -1,6 +1,7 @@
 /*
  * test_check.c — the checkers, ld_array_check, ld_hashmap_check,
- * ld_list_check and ld_ringbuf_check, and the build with LD_PARANOID.
+ * ld_list_check, ld_ringbuf_check and ld_bytes_check, and the build with
+ * LD_PARANOID.
  *
  * Each checker returns on a structure that is whole all through its life:
  * made, grown, emptied, destroyed and made again; for the map, of either
@@ -23,6 +24,7 @@
 #include <lightc/string.h>
 #include <lightc/thread.h>
 #include <lightdata/array.h>
+#include <lightdata/bytes.h>
 #include <lightdata/hashmap.h>
 #include <lightdata/list.h>
 #include <lightdata/ringbuf.h>
@@ -923,6 +925,122 @@ static void test_ringbuf_check_traps_on_each_invariant_broken(void) {
 }
 
 /* ========================================================================
+ * ld_bytes_check
+ * ======================================================================== */
+
+/* A whole buffer returns through its life: made, appended to, reserved in
+ * and committed, consumed, moved to the front, grown, shrunk, refused at
+ * its limits, cleared, destroyed and made again. */
+static void test_bytes_check_returns_through_its_life(void) {
+    ld_bytes b = ld_bytes_create_with(lc_allocator_heap(), (ld_limits){ .max_count = 3000, .max_bytes = 8192 });
+    ld_bytes_check(&b);
+    uint8_t chunk[97];
+    for (size_t i = 0; i < sizeof chunk; i++) chunk[i] = (uint8_t)(i + 1);
+    for (int round = 0; round < 200; round++) {
+        if (lc_is_ok(ld_bytes_append(&b, chunk, 1 + (size_t)round % sizeof chunk))) ld_bytes_check(&b);
+        ld_bytes_check(&b);
+        size_t room = 0;
+        lc_result_ptr r = ld_bytes_reserve(&b, (size_t)round % 50, &room);
+        ld_bytes_check(&b);
+        if (lc_ptr_is_ok(r)) {
+            lc_bytes_fill(r.value, 'r', room);
+            ld_bytes_check(&b);   /* the NUL's byte is the program's while the reserve goes on */
+            ld_bytes_commit(&b, room / 2);
+            ld_bytes_check(&b);
+        }
+        (void)ld_bytes_consume(&b, ld_bytes_count(&b) / 3 + (size_t)round % 5);
+        ld_bytes_check(&b);
+        if (round % 40 == 39) {
+            TEST_REQUIRE_OK(ld_bytes_shrink(&b));
+            ld_bytes_check(&b);
+        }
+    }
+    TEST_ASSERT_EQ(ld_bytes_append(&b, chunk, 0).error, 0);
+    TEST_ASSERT_EQ(ld_bytes_consume(&b, SIZE_MAX).error, (int32_t)LC_ERR_INVAL);
+    ld_bytes_check(&b);
+    ld_bytes_clear(&b);
+    ld_bytes_check(&b);
+    TEST_REQUIRE_OK(ld_bytes_shrink(&b));
+    ld_bytes_check(&b);
+    TEST_REQUIRE_OK(ld_bytes_append(&b, chunk, 10));
+    ld_bytes_destroy(&b);
+    ld_bytes_check(&b);
+    ld_bytes_destroy(&b);
+    ld_bytes_check(&b);
+
+    ld_bytes zero = ld_bytes_create_with(lc_allocator_heap(), (ld_limits){ .max_count = LD_NO_LIMIT, .max_bytes = 0 });
+    ld_bytes_check(&zero);
+    TEST_ASSERT_EQ(ld_bytes_append(&zero, chunk, 1).error, (int32_t)LC_ERR_INVAL);
+    ld_bytes_check(&zero);
+}
+
+/* A buffer of 10 readable bytes, 2 of them consumed, in a block of 64,
+ * whole; or one with no block. */
+static ld_bytes broken_bytes;
+
+static bool bytes_make(ld_bytes *b, bool none) {
+    *b = ld_bytes_create();
+    if (none) return true;
+    if (lc_is_err(ld_bytes_append(b, "0123456789", 10))) return false;
+    return lc_is_ok(ld_bytes_consume(b, 2));
+}
+
+static void bytes_allocator_0(ld_bytes *b)    { b->allocator = (lc_allocator){ .kind = 0, .context = NULL }; }
+static void bytes_capacity(ld_bytes *b)       { b->capacity = 64; }
+static void bytes_start(ld_bytes *b)          { b->start = 1; }
+static void bytes_reserved(ld_bytes *b)       { b->reserved = 1; }
+static void bytes_drop_block(ld_bytes *b)     { b->data = NULL; }
+static void bytes_capacity_0(ld_bytes *b)     { b->capacity = 0; }
+static void bytes_start_past(ld_bytes *b)     { b->start = b->end + 1; }
+static void bytes_end_at_capacity(ld_bytes *b) { b->end = b->capacity; }
+static void bytes_reserved_all(ld_bytes *b)   { b->reserved = b->capacity - b->end; }
+static void bytes_max_bytes(ld_bytes *b)      { b->max_bytes = b->capacity - 1; }
+static void bytes_max_count(ld_bytes *b)      { b->max_count = b->end - b->start - 1; }
+static void bytes_reserved_past_count(ld_bytes *b) {
+    b->max_count = b->end - b->start + 1;
+    b->reserved = 2;
+    b->data[b->end] = 0;
+}
+static void bytes_empty_not_at_front(ld_bytes *b) { b->start = b->end; }
+static void bytes_no_nul(ld_bytes *b)         { b->data[b->end] = 'x'; }
+
+static const struct {
+    bool none;                      /* breaks a buffer with no block */
+    void (*breaks)(ld_bytes *b);
+    const char *why;
+} bytes_cases[] = {
+    { false, bytes_allocator_0,         ALLOCATOR_NOT_LIGHTCS },
+    { true,  bytes_allocator_0,         ALLOCATOR_NOT_LIGHTCS },
+    { true,  bytes_capacity,            "no block, but a capacity" },
+    { false, bytes_drop_block,          "no block, but a capacity" },
+    { true,  bytes_start,               "no block, but readable bytes, a start or a reserve" },
+    { true,  bytes_reserved,            "no block, but readable bytes, a start or a reserve" },
+    { false, bytes_capacity_0,          "a block, but a capacity of 0" },
+    { false, bytes_start_past,          "a first readable byte past the end of them" },
+    { false, bytes_end_at_capacity,     "an end that leaves no room in the block for the NUL" },
+    { false, bytes_reserved_all,        "a reserve whose room runs past the block, or into the byte its NUL needs" },
+    { false, bytes_max_bytes,           "a block whose size in bytes is above the limit, max_bytes" },
+    { false, bytes_max_count,           "more readable bytes than the limit, max_count" },
+    { false, bytes_reserved_past_count, "readable bytes and a reserve's room more than the limit, max_count" },
+    { false, bytes_empty_not_at_front,  "an empty buffer that does not start at the front of its block" },
+    { false, bytes_no_nul,              "no NUL after the readable bytes" },
+};
+static size_t bytes_case;
+
+static int32_t bytes_broken(void) {
+    if (!bytes_make(&broken_bytes, bytes_cases[bytes_case].none)) return MISUSE_STEP_SETUP;
+    ld_bytes_check(&broken_bytes);
+    bytes_cases[bytes_case].breaks(&broken_bytes);
+    ld_bytes_check(&broken_bytes);
+    return MISUSE_WENT_ON;
+}
+
+static void test_bytes_check_traps_on_each_invariant_broken(void) {
+    for (bytes_case = 0; bytes_case < sizeof bytes_cases / sizeof bytes_cases[0]; bytes_case++)
+        expect_broken(bytes_broken, "ld_bytes_check", bytes_cases[bytes_case].why);
+}
+
+/* ========================================================================
  * LD_PARANOID
  *
  * Each function that may change a structure is called on one broken
@@ -1147,6 +1265,56 @@ static void test_paranoid_ringbuf(void) {
     }
 }
 
+/* --- The bytes: a block above max_bytes, which append, reserve, commit,
+ * consume and clear neither grow nor mend. shrink would give the block
+ * back below the limit, set_limits would write new limits and destroy
+ * would free the block, so each of those is called on a buffer with no
+ * block and an allocator of no kind, which none of them reaches and none
+ * writes --- */
+
+static void bytes_call_append(void)     { (void)ld_bytes_append(&broken_bytes, "ab", 2); }
+static void bytes_call_reserve(void)    { (void)ld_bytes_reserve(&broken_bytes, 4, NULL); }
+static void bytes_call_commit(void)     { ld_bytes_commit(&broken_bytes, 0); }
+static void bytes_call_consume(void)    { (void)ld_bytes_consume(&broken_bytes, 1); }
+static void bytes_call_clear(void)      { ld_bytes_clear(&broken_bytes); }
+static void bytes_call_shrink(void)     { (void)ld_bytes_shrink(&broken_bytes); }
+static void bytes_call_set_limits(void) { (void)ld_bytes_set_limits(&broken_bytes, LD_LIMITS_NONE); }
+static void bytes_call_destroy(void)    { ld_bytes_destroy(&broken_bytes); }
+
+static const struct {
+    void (*call)(void);
+    const char *name;
+    bool none;                      /* on a buffer with no block, with an allocator of no kind */
+} bytes_calls[] = {
+    { bytes_call_append, "ld_bytes_append", false },   { bytes_call_reserve, "ld_bytes_reserve", false },
+    { bytes_call_commit, "ld_bytes_commit", false },   { bytes_call_consume, "ld_bytes_consume", false },
+    { bytes_call_clear, "ld_bytes_clear", false },     { bytes_call_shrink, "ld_bytes_shrink", true },
+    { bytes_call_set_limits, "ld_bytes_set_limits", true }, { bytes_call_destroy, "ld_bytes_destroy", true },
+};
+static size_t bytes_call;
+
+/* A block of 64 bytes (a page over pages) holding 8, with a max_bytes of
+ * 32 below it, or the allocator of no kind on a buffer with no block. */
+static int32_t bytes_call_on_broken(void) {
+    if (!bytes_make(&broken_bytes, bytes_calls[bytes_call].none)) return MISUSE_STEP_SETUP;
+    if (bytes_calls[bytes_call].none) broken_bytes.allocator = (lc_allocator){ .kind = 0, .context = NULL };
+    else broken_bytes.max_bytes = 32;
+    bytes_calls[bytes_call].call();
+    return MISUSE_WENT_ON;
+}
+
+static void test_paranoid_bytes(void) {
+    for (bytes_call = 0; bytes_call < sizeof bytes_calls / sizeof bytes_calls[0]; bytes_call++) {
+        if (PARANOID) {
+            expect_broken(bytes_call_on_broken, "ld_bytes_check",
+                          bytes_calls[bytes_call].none ? ALLOCATOR_NOT_LIGHTCS
+                                                       : "a block whose size in bytes is above the limit, max_bytes");
+        } else {
+            expect_went_on(bytes_call_on_broken, bytes_calls[bytes_call].name);
+        }
+    }
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     test_init(argc, argv);
@@ -1166,10 +1334,14 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_ringbuf_check_from_both_under_a_limit);
     TEST_RUN(test_ringbuf_check_traps_on_each_invariant_broken);
 
+    TEST_RUN(test_bytes_check_returns_through_its_life);
+    TEST_RUN(test_bytes_check_traps_on_each_invariant_broken);
+
     TEST_RUN(test_paranoid_array);
     TEST_RUN(test_paranoid_hashmap);
     TEST_RUN(test_paranoid_list);
     TEST_RUN(test_paranoid_ringbuf);
+    TEST_RUN(test_paranoid_bytes);
 
     return test_main();
 }

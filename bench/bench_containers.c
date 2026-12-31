@@ -4,14 +4,18 @@
  * Measures: array push/pop, n at once and swap_remove; hashmap set/find,
  * a pass by iterate and by a cursor, of a full table and of one a burst
  * left nearly empty, before and after a shrink; ringbuf push/pop, n at
- * once and in place on a span; list ops; and ld_sort of arrays of three
- * sizes in four orders.
+ * once and in place on a span; list ops; the byte buffer's appends,
+ * reads into reserved room and consumes, against a growing buffer of
+ * pages written by hand, with the bytes each copies; and ld_sort of
+ * arrays of three sizes in four orders.
  */
 
 #include "bench.h"
 #include <lightc/heap.h>
+#include <lightc/memory.h>
 #include <lightc/string.h>
 #include <lightdata/array.h>
+#include <lightdata/bytes.h>
 #include <lightdata/hashmap.h>
 #include <lightdata/ringbuf.h>
 #include <lightdata/list.h>
@@ -282,6 +286,255 @@ static void bench_ringbuf_spans(bench_state *b) {
     ld_ringbuf_destroy(&ring);
 }
 
+/* --- Byte buffer ---
+ *
+ * ld_bytes over pages against a growing buffer of pages written by hand,
+ * of the shape such programs have used: the data, the bytes used, the
+ * pages held; room made by an overflow check, 4 pages at first, doubled,
+ * a new mapping, a copy of the bytes used and the old one unmapped; bytes
+ * written in place at the end, and a consume that moves the rest to the
+ * front, as a buffer with no start of its own must. Each op is one call,
+ * and each run starts empty and drops the buffer before it holds
+ * BYTES_RUN bytes, so the growths are in the time; BYTES_RUN is no power
+ * of 2, so that neither buffer's last growth is one the other does not
+ * make (a run of exactly 2^k bytes takes ld_bytes one doubling more, for
+ * its NUL). After each, the bytes copied for each byte added: by a
+ * growth, a move to the front or a consume's move. */
+
+#define BYTES_RUN ((size_t)1000000)   /* the most a buffer holds before it is dropped */
+
+typedef struct {
+    void  *data;
+    size_t used;
+    size_t pages;
+} page_buffer;
+
+static bool bytes_failed = false;
+static size_t bytes_copied, bytes_added;
+
+static void bytes_fail(const char *why) {
+    if (bytes_failed) return;
+    bytes_failed = true;
+    _bench_print("  FAIL: bytes: ");
+    _bench_print(why);
+    _bench_print("\n");
+}
+
+static bool page_room(page_buffer *m, size_t more) {
+    size_t need;
+    if (__builtin_add_overflow(m->used, more, &need)) return false;
+    if (need <= m->pages * LC_PAGE_SIZE) return true;
+    size_t pages = m->pages != 0 ? m->pages : 4;
+    while (pages * LC_PAGE_SIZE < need) {
+        if (pages > ((size_t)1 << 40)) return false;
+        pages *= 2;
+    }
+    lc_result_ptr r = lc_allocate_pages(pages);
+    if (lc_ptr_is_err(r)) return false;
+    if (m->used != 0) lc_bytes_copy(r.value, m->data, m->used);
+    bytes_copied += m->used;
+    if (m->data != NULL) lc_free_pages(m->data, m->pages);
+    m->data = r.value;
+    m->pages = pages;
+    return true;
+}
+
+static void page_drop(page_buffer *m) {
+    if (m->data != NULL) lc_free_pages(m->data, m->pages);
+    *m = (page_buffer){ 0 };
+}
+
+static void page_append(page_buffer *m, const void *src, size_t n) {
+    if (!page_room(m, n)) {
+        bytes_fail("the buffer by hand could not grow");
+        return;
+    }
+    lc_bytes_copy((uint8_t *)m->data + m->used, src, n);
+    m->used += n;
+}
+
+static void page_consume(page_buffer *m, size_t n) {
+    lc_bytes_move(m->data, (uint8_t *)m->data + n, m->used - n);
+    bytes_copied += m->used - n;
+    m->used -= n;
+}
+
+/* What a call moved of the readable bytes: all of them when the block
+ * moved, or when they went to its front. */
+typedef struct {
+    const uint8_t *data;
+    size_t start, count;
+} bytes_where;
+
+static bytes_where bytes_before(const ld_bytes *bytes) {
+    return (bytes_where){ bytes->data, bytes->start, ld_bytes_count(bytes) };
+}
+
+static void bytes_moved(const ld_bytes *bytes, bytes_where w) {
+    if (bytes->data != w.data || (w.start != 0 && bytes->start == 0)) bytes_copied += w.count;
+}
+
+static uint8_t bytes_piece[4096];
+
+static void bytes_append(bench_state *b, size_t n, bool pages) {
+    ld_bytes bytes = ld_bytes_create_with(pages ? lc_allocator_pages() : lc_allocator_heap(), LD_LIMITS_NONE);
+    bytes_copied = bytes_added = 0;
+    for (int64_t i = 0; i < b->iterations; i++) {
+        if (ld_bytes_count(&bytes) + n > BYTES_RUN) ld_bytes_destroy(&bytes);
+        bytes_where w = bytes_before(&bytes);
+        if (lc_is_err(ld_bytes_append(&bytes, bytes_piece, n))) bytes_fail("ld_bytes_append");
+        bytes_moved(&bytes, w);
+        bytes_added += n;
+    }
+    ld_bytes_destroy(&bytes);
+}
+
+static void hand_append(bench_state *b, size_t n) {
+    page_buffer m = { 0 };
+    bytes_copied = bytes_added = 0;
+    for (int64_t i = 0; i < b->iterations; i++) {
+        if (m.used + n > BYTES_RUN) page_drop(&m);
+        page_append(&m, bytes_piece, n);
+        bytes_added += n;
+    }
+    page_drop(&m);
+}
+
+static void bench_bytes_append_16(bench_state *b)        { bytes_append(b, 16, true); }
+static void bench_bytes_append_16_heap(bench_state *b)   { bytes_append(b, 16, false); }
+static void bench_hand_append_16(bench_state *b)         { hand_append(b, 16); }
+static void bench_bytes_append_4096(bench_state *b)      { bytes_append(b, 4096, true); }
+static void bench_hand_append_4096(bench_state *b)       { hand_append(b, 4096); }
+
+/* A read of 4 KiB into room made first, the read being a fill of what it
+ * returns; with zero, the 4 KiB asked are zeroed first, as a buffer that
+ * zeroed what it reserves would, and with zero_room all the room the
+ * reserve gives. */
+static void bytes_read(bench_state *b, bool zero, bool zero_room) {
+    ld_bytes bytes = ld_bytes_create_with(lc_allocator_pages(), LD_LIMITS_NONE);
+    bytes_copied = bytes_added = 0;
+    for (int64_t i = 0; i < b->iterations; i++) {
+        if (ld_bytes_count(&bytes) + 4096 > BYTES_RUN) ld_bytes_destroy(&bytes);
+        bytes_where w = bytes_before(&bytes);
+        size_t room = 0;
+        lc_result_ptr r = ld_bytes_reserve(&bytes, 4096, &room);
+        if (lc_ptr_is_err(r)) {
+            bytes_fail("ld_bytes_reserve");
+            break;
+        }
+        if (zero) lc_bytes_fill(r.value, 0, zero_room ? room : 4096);
+        lc_bytes_fill(r.value, (uint8_t)i, 4096);
+        ld_bytes_commit(&bytes, 4096);
+        bytes_moved(&bytes, w);
+        bytes_added += 4096;
+    }
+    ld_bytes_destroy(&bytes);
+}
+
+static void bench_bytes_read_4096(bench_state *b)             { bytes_read(b, false, false); }
+static void bench_bytes_read_4096_zeroed(bench_state *b)      { bytes_read(b, true, false); }
+static void bench_bytes_read_4096_room_zeroed(bench_state *b) { bytes_read(b, true, true); }
+
+static void bench_hand_read_4096(bench_state *b) {
+    page_buffer m = { 0 };
+    bytes_copied = bytes_added = 0;
+    for (int64_t i = 0; i < b->iterations; i++) {
+        if (m.used + 4096 > BYTES_RUN) page_drop(&m);
+        if (!page_room(&m, 4096)) {
+            bytes_fail("the buffer by hand could not grow");
+            break;
+        }
+        lc_bytes_fill((uint8_t *)m.data + m.used, (uint8_t)i, 4096);
+        m.used += 4096;
+        bytes_added += 4096;
+    }
+    page_drop(&m);
+}
+
+/* A stream: a read of 1,500 bytes, then a consume of what is held but the
+ * last 100, as a parser that leaves a part of a record does. */
+static void bench_bytes_stream(bench_state *b) {
+    ld_bytes bytes = ld_bytes_create_with(lc_allocator_pages(), LD_LIMITS_NONE);
+    bytes_copied = bytes_added = 0;
+    for (int64_t i = 0; i < b->iterations; i++) {
+        bytes_where w = bytes_before(&bytes);
+        lc_result_ptr r = ld_bytes_reserve(&bytes, 1500, NULL);
+        if (lc_ptr_is_err(r)) {
+            bytes_fail("ld_bytes_reserve");
+            break;
+        }
+        lc_bytes_fill(r.value, (uint8_t)i, 1500);
+        ld_bytes_commit(&bytes, 1500);
+        bytes_moved(&bytes, w);
+        bytes_added += 1500;
+        if (lc_is_err(ld_bytes_consume(&bytes, ld_bytes_count(&bytes) - 100))) bytes_fail("ld_bytes_consume");
+    }
+    ld_bytes_destroy(&bytes);
+}
+
+static void bench_hand_stream(bench_state *b) {
+    page_buffer m = { 0 };
+    bytes_copied = bytes_added = 0;
+    for (int64_t i = 0; i < b->iterations; i++) {
+        if (!page_room(&m, 1500)) {
+            bytes_fail("the buffer by hand could not grow");
+            break;
+        }
+        lc_bytes_fill((uint8_t *)m.data + m.used, (uint8_t)i, 1500);
+        m.used += 1500;
+        bytes_added += 1500;
+        page_consume(&m, m.used - 100);
+    }
+    page_drop(&m);
+}
+
+/* A consume of 16 bytes from a buffer of 64 KiB, filled again by an
+ * append of 16, as a reader that takes small records from a large
+ * buffer: O(1) for ld_bytes, a move of the rest for the buffer by hand. */
+static void bench_bytes_consume_16_of_64k(bench_state *b) {
+    ld_bytes bytes = ld_bytes_create_with(lc_allocator_pages(), LD_LIMITS_NONE);
+    for (int i = 0; i < 16; i++)
+        if (lc_is_err(ld_bytes_append(&bytes, bytes_piece, 4096))) bytes_fail("ld_bytes_append");
+    bytes_copied = bytes_added = 0;
+    for (int64_t i = 0; i < b->iterations; i++) {
+        if (lc_is_err(ld_bytes_consume(&bytes, 16))) bytes_fail("ld_bytes_consume");
+        bytes_where w = bytes_before(&bytes);
+        if (lc_is_err(ld_bytes_append(&bytes, bytes_piece, 16))) bytes_fail("ld_bytes_append");
+        bytes_moved(&bytes, w);
+        bytes_added += 16;
+    }
+    ld_bytes_destroy(&bytes);
+}
+
+static void bench_hand_consume_16_of_64k(bench_state *b) {
+    page_buffer m = { 0 };
+    for (int i = 0; i < 16; i++) page_append(&m, bytes_piece, 4096);
+    bytes_copied = bytes_added = 0;
+    for (int64_t i = 0; i < b->iterations; i++) {
+        page_consume(&m, 16);
+        page_append(&m, bytes_piece, 16);
+        bytes_added += 16;
+    }
+    page_drop(&m);
+}
+
+/* The bytes copied for each byte added, in the last run, to 2 places. */
+static void bytes_report_copied(void) {
+    _bench_print("      bytes copied per byte added: ");
+    size_t hundredths = bytes_added != 0 ? (size_t)_bench_mul_div(bytes_copied, 100, bytes_added) : 0;
+    _bench_print_thousands((int64_t)(hundredths / 100));
+    _bench_print(".");
+    _bench_print_number_padded((int64_t)(hundredths % 100 / 10), 1);
+    _bench_print_number_padded((int64_t)(hundredths % 10), 1);
+    _bench_print("\n");
+}
+
+#define BYTES_RUN_REPORT(label, fn) \
+    do {                            \
+        BENCH_RUN(label, fn);       \
+        bytes_report_copied();      \
+    } while (0)
+
 /* --- Linked List --- */
 
 typedef struct {
@@ -438,6 +691,21 @@ int main(int argc, char **argv, char **envp) {
     BENCH_RUN("push_n+pop_n 64",   bench_ringbuf_push_n_pop_n);
     BENCH_RUN("reserve+commit+peek_span+release 64", bench_ringbuf_spans);
 
+    BENCH_SUITE("bytes (by hand: a buffer of pages written by hand)");
+    BYTES_RUN_REPORT("append 16, pages", bench_bytes_append_16);
+    BYTES_RUN_REPORT("append 16, heap", bench_bytes_append_16_heap);
+    BYTES_RUN_REPORT("append 16, by hand", bench_hand_append_16);
+    BYTES_RUN_REPORT("append 4096, pages", bench_bytes_append_4096);
+    BYTES_RUN_REPORT("append 4096, by hand", bench_hand_append_4096);
+    BYTES_RUN_REPORT("reserve+read 4096+commit", bench_bytes_read_4096);
+    BYTES_RUN_REPORT("reserve+zero 4096+read 4096+commit", bench_bytes_read_4096_zeroed);
+    BYTES_RUN_REPORT("reserve+zero room+read 4096+commit", bench_bytes_read_4096_room_zeroed);
+    BYTES_RUN_REPORT("room+read 4096, by hand", bench_hand_read_4096);
+    BYTES_RUN_REPORT("read 1500+consume to 100", bench_bytes_stream);
+    BYTES_RUN_REPORT("read 1500+consume to 100, by hand", bench_hand_stream);
+    BYTES_RUN_REPORT("consume 16+append 16 (64K)", bench_bytes_consume_16_of_64k);
+    BYTES_RUN_REPORT("consume 16+append 16 (64K), by hand", bench_hand_consume_16_of_64k);
+
     BENCH_SUITE("linked list");
     BENCH_RUN("push_back+pop_front", bench_list_push_pop);
 
@@ -445,5 +713,5 @@ int main(int argc, char **argv, char **envp) {
     for (size_t i = 0; i < sizeof sort_cases / sizeof sort_cases[0]; i++)
         run_sort(sort_cases[i].label, sort_cases[i].order, sort_cases[i].count);
 
-    return sort_failed || ring_failed || hmap_failed ? 1 : 0;
+    return sort_failed || ring_failed || hmap_failed || bytes_failed ? 1 : 0;
 }

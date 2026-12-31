@@ -861,6 +861,151 @@ seed ringbuf limits
     b 8 0                              # ZERO, PUSH: not made, as it traps
 } >> "$file"
 
+# --- model_bytes: operations (see model_bytes.c) ---
+#
+# Kinds: 0 APPEND (a byte, where from, modulo 8 with a block: 0 new
+# bytes, 1 or 2 the buffer's own readable bytes, 3 bytes consumed, 4
+# readable bytes and past their end, 5 the NUL or the room past it, 6
+# from before the block into it, 7 a range that wraps; with no block,
+# new bytes; then a u32, the offset; then a count), 1 RESERVE (a count;
+# then, when it is given, a byte, modulo 4: 0 commit all the room, 1 or
+# 2 commit (a u32) modulo the room and 1, 3 leave the reserve going on),
+# 2 COMMIT (with a reserve going on, a u32, modulo the room and 1), 3
+# CONSUME (a byte, modulo 4: 0 all, 1 past the count by 1 and (the u32)
+# modulo 4, 2 SIZE_MAX less (the u32) modulo 4, 3 (the u32) modulo the
+# count and 1; then a u32), 4 CLEAR, 5 SHRINK, 6 STREAM (a byte, the
+# rounds modulo 64; a u16, the read: round i reads 1 and (it times i + 1)
+# modulo 1500 bytes; a byte, eight times which is kept after each
+# consume), 7 DESTROY, 8 CREATE_WITH (limits), 9 LIMITS (limits), 10
+# HEAP_FAIL, 11 TEXT. A count is a byte, modulo 8: 0 none, 1 or 2 one
+# and (a u16) modulo 16, 3 (the u16) modulo 400, 4 (the u16) modulo 5000,
+# 5 about the heap's budget, 6 half of it and (the u16) modulo 64, 7
+# SIZE_MAX less (the u16) modulo 4. Limits are max_count then max_bytes,
+# each a byte, modulo 7, then a u16: 0 0 when the u16 is a multiple of 3,
+# else none; 1 one and the u16 modulo 100; 2 the count less 2 and the u16
+# modulo 5; 3 the capacity less 2 and the u16 modulo 5; 4 the heap's
+# budget less 2 and the u16 modulo 5; 5 64 and the u16 modulo 4096; 6
+# none. The first buffer is of the heap, with no limits.
+
+seed bytes basics
+{
+    b 0 0; u32 0; b 1; u16 4        # APPEND 5 new bytes: the first block, of 64
+    b 0 1; u32 2; b 1; u16 2        # APPEND 3 of its own, from 2
+    b 11                            # TEXT
+    b 1 1; u16 9; b 0               # RESERVE 10, commit all the room
+    b 1 3; u16 100; b 1; u32 37     # RESERVE 100: a growth; commit 37
+    b 1 1; u16 3; b 3               # RESERVE 4, left going on
+    b 2; u32 2                      # COMMIT 2 of it
+    b 2                             # COMMIT 0, with none going on
+    b 3 3; u32 20                   # CONSUME 20
+    b 0 1; u32 0; b 3; u16 50       # APPEND its own bytes, from the first
+    b 3 0; u32 0                    # CONSUME all: the front again
+    b 11 4 5                        # TEXT, CLEAR, SHRINK: freed
+    b 0 0; u32 0; b 4; u16 3000     # APPEND 3000 new: the first block, of 4096
+    b 3 3; u32 2000                 # CONSUME 2000
+    b 0 0; u32 0; b 4; u16 2500     # APPEND 2500: a growth, with bytes consumed
+    b 3 3; u32 2600; b 5            # CONSUME, SHRINK: a new block
+    b 0 1; u32 0; b 3; u16 399      # APPEND its own: a reallocate
+    b 5 7 4 5 11                    # SHRINK, DESTROY, CLEAR, SHRINK, TEXT of no block
+} >> "$file"
+
+seed bytes ranges
+{
+    b 0 0; u32 0; b 3; u16 40       # APPEND 40 new
+    b 3 3; u32 10                   # CONSUME 10
+    b 0 3; u32 3; b 1; u16 2        # APPEND of bytes consumed: refused
+    b 0 4; u32 5; b 1; u16 0        # APPEND past the readable end: refused
+    b 0 5; u32 0; b 1; u16 0        # APPEND of the NUL: refused
+    b 0 5; u32 9; b 3; u16 9        # APPEND of the room: refused
+    b 0 6; u32 7; b 1; u16 1        # APPEND from before the block: refused
+    b 0 7; u32 3; b 1; u16 1        # APPEND of a range that wraps: refused
+    b 0 0; u32 0; b 7; u16 0        # APPEND of SIZE_MAX bytes: refused, wraps
+    b 0 0; u32 0; b 7; u16 1        # APPEND of SIZE_MAX - 1: no memory
+    b 0 2; u32 5; b 1; u16 9        # APPEND its own: 10 from 5
+    b 1 3; u16 30; b 3              # RESERVE 30, left going on
+    b 0 5; u32 0; b 1; u16 5        # APPEND of the room: refused, the reserve kept
+    b 0 0; u32 0; b 0; u16 0        # APPEND of 0: nothing, the reserve kept
+    b 2; u32 7                      # COMMIT 7
+    b 3 1; u32 0 3 2; u32 1         # CONSUME past the count, and SIZE_MAX - 1: refused
+    b 3 0; u32 0                    # CONSUME all
+} >> "$file"
+
+seed bytes front
+{
+    b 0 0; u32 0; b 3; u16 62       # APPEND 62: the block of 64 full
+    b 3 3; u32 50                   # CONSUME 50: 12 left
+    b 0 0; u32 0; b 1; u16 4        # APPEND 5: the readable bytes to the front
+    b 3 3; u32 4                    # CONSUME 4: 13 left, 4 at the front
+    b 1 3; u16 60; b 0              # RESERVE 60: a growth, by a new block
+    b 6 40; u16 333; b 30           # STREAM: 40 reads, keeping 240
+    b 6 63; u16 1499; b 0           # STREAM: 63 reads, keeping none
+    b 6 20; u16 77; b 255           # STREAM: 20 reads, keeping 2040
+} >> "$file"
+
+seed bytes limits
+{
+    b 8 1; u16 99; b 1; u16 99      # CREATE_WITH at most 100 readable and 100 held
+    b 0 0; u32 0; b 3; u16 99       # APPEND 99: refused, with its NUL past 100
+    b 0 0; u32 0; b 3; u16 98       # APPEND 98: the block of 64, then cut to 100
+    b 0 0; u32 0; b 1; u16 0        # APPEND 1: refused
+    b 1 0; u16 0; b 0               # RESERVE 0: no room; commit it
+    b 3 3; u32 10                   # CONSUME 10
+    b 0 0; u32 0; b 1; u16 7        # APPEND 8: at the limit, to the front
+    b 9 1; u16 50; b 6; u16 0       # LIMITS of 51 readable: refused, past the count
+    b 3 3; u32 60                   # CONSUME 60
+    b 9 1; u16 50; b 1; u16 50      # LIMITS of 51 held: refused, the block is larger
+    b 5                             # SHRINK
+    b 9 1; u16 50; b 3; u16 2       # LIMITS: 51 readable, the capacity held
+    b 1 1; u16 5; b 3               # RESERVE 6, left going on
+    b 9 6; u16 0; b 6; u16 0        # LIMITS none: the reserve ended
+    b 8 0; u16 3; b 6; u16 0        # CREATE_WITH a limit of 0
+    b 0 0; u32 0; b 1; u16 1        # APPEND 2: refused
+    b 1 0; u16 0                    # RESERVE 0: refused
+    b 9 0; u16 3; b 6; u16 0        # LIMITS of 0: refused
+    b 9 6; u16 0; b 6; u16 0        # LIMITS none
+    b 0 0; u32 0; b 5; u16 4        # APPEND about the heap's budget: refused or the whole of it
+} >> "$file"
+
+seed bytes heap
+{
+    b 10                            # HEAP_FAIL
+    b 0 0; u32 0; b 1; u16 4        # APPEND: the first block refused
+    b 0 0; u32 0; b 3; u16 60       # APPEND 61
+    b 10                            # HEAP_FAIL
+    b 1 3; u16 100; b 0             # RESERVE: the reallocate refused
+    b 3 3; u32 30                   # CONSUME 30
+    b 10                            # HEAP_FAIL
+    b 1 3; u16 100; b 0             # RESERVE: the new block refused
+    b 10                            # HEAP_FAIL
+    b 5                             # SHRINK: refused
+    b 5 3 0; u32 0                  # SHRINK; CONSUME all
+    b 1 6; u16 0; b 0               # RESERVE half the heap's budget
+    b 1 5; u16 4; b 3               # RESERVE about the budget: refused, the reserve kept
+    b 1 7; u16 0                    # RESERVE SIZE_MAX: no memory
+    b 7                             # DESTROY
+} >> "$file"
+
+seed bytes refused
+{
+    b 0 0; u32 0; b 3; u16 60       # APPEND 61: the block of 64
+    b 3 3; u32 30                   # CONSUME 30: 31 left, 30 at the front
+    b 10                            # HEAP_FAIL
+    b 0 0; u32 0; b 1; u16 15       # APPEND 16: the growth refused; the 31 to the front, and it succeeds
+    b 3 3; u32 20                   # CONSUME 20
+    b 10                            # HEAP_FAIL
+    b 0 1; u32 3; b 1; u16 9        # APPEND 10 of its own: refused, moved, src with them
+    b 10                            # HEAP_FAIL
+    b 1 3; u16 50; b 0              # RESERVE 50: refused, and the block cannot hold it: no memory
+    b 3 3; u32 10                   # CONSUME 10
+    b 10                            # HEAP_FAIL
+    b 1 1; u16 9; b 0               # RESERVE 10: refused, moved
+    b 7                             # DESTROY
+    b 0 0; u32 0; b 6; u16 0        # APPEND half the heap's budget: the block of 65,536
+    b 3 3; u32 3000                 # CONSUME 3,000
+    b 0 0; u32 0; b 6; u16 0        # APPEND half the budget: past it, refused; moved to the front
+    b 0 0; u32 0; b 6; u16 0        # APPEND half the budget: no memory
+} >> "$file"
+
 # --- model_sort: sorts (see model_sort.c) ---
 #
 # Kinds: 0 SORT, 1 CHAOS, then: the comparison, a byte (SORT's, modulo

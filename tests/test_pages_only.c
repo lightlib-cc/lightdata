@@ -3,7 +3,8 @@
  * pages alone, in a program that links no heap.o.
  *
  * ld_array_create_with, ld_hashmap_create_with,
- * ld_hashmap_create_keyed_with and ld_ringbuf_init_with take the
+ * ld_hashmap_create_keyed_with, ld_ringbuf_init_with and
+ * ld_bytes_create_with take the
  * allocator of pages, lc_allocator_pages(), which is inline in
  * <lightc/allocator.h>; the plain make functions, which use the heap, are
  * in src/plain.c, which this program does not call, and lightc's
@@ -15,13 +16,21 @@
  * tests/heap_free.sh checks the same with nm, from outside.
  *
  * Each container is used through its life over pages: made, filled past
- * a few growths, checked, emptied and destroyed, and made again.
+ * a few growths, checked, emptied and destroyed, and made again. The byte
+ * buffer is used as a growing buffer of pages written by hand is, by a
+ * program that builds an archive's records: a list of names, each with
+ * its NUL, written in place; records of a size known only once written,
+ * in room reserved first; a body of a size given ahead, read straight
+ * into the buffer; and the buffer reset for the next, its pages kept.
  */
 
 #include "test.h"
 #include <lightc/allocator.h>
 #include <lightc/format.h>
+#include <lightc/memory.h>
+#include <lightc/string.h>
 #include <lightdata/array.h>
+#include <lightdata/bytes.h>
 #include <lightdata/hashmap.h>
 #include <lightdata/ringbuf.h>
 
@@ -112,6 +121,68 @@ static void test_ringbuf_over_pages(void) {
     }
 }
 
+/* The byte buffer over pages: each block a whole number of pages, and
+ * each use of a growing buffer of pages written by hand. */
+static void test_bytes_over_pages(void) {
+    ld_bytes b = ld_bytes_create_with(lc_allocator_pages(), LD_LIMITS_NONE);
+    char name[32];
+    for (int round = 0; round < 2; round++) {
+        /* Names, each with its NUL, written in place: the bytes in a row,
+         * through growths of whole pages. */
+        size_t total = 0;
+        for (uintptr_t i = 0; i < 3000; i++) {
+            lc_format fmt = lc_format_start(name, sizeof name);
+            lc_format_add_text(&fmt, "dir/file");
+            lc_format_add_unsigned(&fmt, i);
+            size_t length = lc_format_finish(&fmt);
+            lc_result_ptr room = ld_bytes_reserve(&b, length + 1, NULL);
+            TEST_REQUIRE_PTR_OK(room);
+            lc_bytes_copy(room.value, name, length + 1);
+            ld_bytes_commit(&b, length + 1);
+            total += length + 1;
+            TEST_REQUIRE_EQ(b.capacity % LC_PAGE_SIZE, (size_t)0);
+        }
+        ld_bytes_check(&b);
+        TEST_ASSERT_EQ(ld_bytes_count(&b), total);
+        const char *names = (const char *)ld_bytes_data(&b);
+        TEST_ASSERT_EQ(lc_string_length(names), (size_t)9);            /* "dir/file0" */
+        TEST_ASSERT_EQ(lc_string_length(names + 10), (size_t)9);       /* "dir/file1" */
+        ld_bytes_clear(&b);                                             /* reset, the pages kept */
+        TEST_ASSERT_NOT_NULL(b.data);
+
+        /* A record whose size is known once it is written: room for the
+         * most it may take, then a commit of what it took. */
+        size_t room = 0;
+        lc_result_ptr record = ld_bytes_reserve(&b, 512, &room);
+        TEST_REQUIRE_PTR_OK(record);
+        TEST_ASSERT(room >= 512);
+        lc_format fmt = lc_format_start(record.value, room);
+        lc_format_add_text(&fmt, "30 path=a/long/name/of/a/file\n");
+        size_t written = lc_format_finish(&fmt);
+        ld_bytes_commit(&b, written);
+        TEST_ASSERT_EQ(ld_bytes_count(&b), written);
+        TEST_ASSERT_EQ(ld_bytes_text(&b)[0], '3');
+        ld_bytes_clear(&b);
+
+        /* A body of a size given ahead, read straight in, with its NUL
+         * after it for the parser that reads it as text. */
+        size_t size = 3 * LC_PAGE_SIZE + 100;
+        lc_result_ptr body = ld_bytes_reserve(&b, size, NULL);
+        TEST_REQUIRE_PTR_OK(body);
+        lc_bytes_fill(body.value, 'x', size);   /* the read */
+        ld_bytes_commit(&b, size);
+        TEST_ASSERT_EQ(lc_string_length(ld_bytes_text(&b)), size);
+        TEST_ASSERT_EQ(b.capacity % LC_PAGE_SIZE, (size_t)0);
+        TEST_ASSERT_OK(ld_bytes_consume(&b, size - 10));
+        TEST_ASSERT_OK(ld_bytes_shrink(&b));
+        TEST_ASSERT_EQ(b.capacity, (size_t)LC_PAGE_SIZE);
+        ld_bytes_check(&b);
+        ld_bytes_destroy(&b);
+        ld_bytes_check(&b);
+        TEST_ASSERT_EQ(b.allocator.kind, (uint32_t)LC_ALLOCATOR_PAGES);   /* kept through destroy */
+    }
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     test_init(argc, argv);
@@ -120,6 +191,7 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_array_over_pages);
     TEST_RUN(test_hashmap_over_pages);
     TEST_RUN(test_ringbuf_over_pages);
+    TEST_RUN(test_bytes_over_pages);
 
     return test_main();
 }

@@ -2,8 +2,8 @@
  * test_allocator.c — the containers over lightc's allocator
  * (<lightc/allocator.h>), and their failures of memory.
  *
- * Each container that allocates, the array, the hash map and the ring
- * buffer, keeps the allocator it was made with and passes the size of each
+ * Each container that allocates, the array, the hash map, the ring
+ * buffer and the byte buffer, keeps the allocator it was made with and passes the size of each
  * block to its free and reallocate. These check, through the test
  * allocator of tests/test_allocator.h, which wraps lightc's heap in this
  * program's link alone:
@@ -30,8 +30,8 @@
  *     and never more than it, through a run of growths and removals.
  *
  * test_pages_only runs each over pages, in a program that links no
- * heap.o, and test_containers_pages and test_check_pages run the suites
- * again with every container over pages.
+ * heap.o, and test_containers_pages, test_bytes_pages and
+ * test_check_pages run the suites again with every container over pages.
  */
 
 #include "test.h"
@@ -41,6 +41,7 @@
 #include <lightc/memory.h>
 #include <lightc/signal.h>
 #include <lightdata/array.h>
+#include <lightdata/bytes.h>
 #include <lightdata/hashmap.h>
 #include <lightdata/ringbuf.h>
 #include <lightdata/limits.h>
@@ -432,13 +433,365 @@ static void test_ringbuf_survives_each_failure_in_turn(void) {
 }
 
 /* ========================================================================
+ * The byte buffer
+ * ======================================================================== */
+
+#define BYTES_MOST 16384
+static uint8_t bytes_model[BYTES_MOST];
+static size_t bytes_model_count;
+
+/* The buffer holds what the model does, in order, with the NUL after. */
+static void bytes_matches(const ld_bytes *b) {
+    ld_bytes_check(b);
+    TEST_ASSERT_EQ(ld_bytes_count(b), bytes_model_count);
+    if (bytes_model_count > 0 && ld_bytes_count(b) == bytes_model_count) {
+        TEST_ASSERT(lc_bytes_compare(ld_bytes_data(b), bytes_model, bytes_model_count) == 0);
+        TEST_ASSERT_EQ(ld_bytes_data(b)[bytes_model_count], (uint8_t)0);
+    }
+}
+
+/* The refusals so far, and the buffer before a call: its block, its
+ * capacity, where its readable bytes begin and its reserve. */
+typedef struct {
+    size_t         refused;
+    const uint8_t *block;
+    size_t         capacity;
+    size_t         start;
+    size_t         reserved;
+} bytes_state;
+
+static bytes_state bytes_state_of(const ld_bytes *b) {
+    return (bytes_state){ test_allocator.refused, b->data, b->capacity, b->start, b->reserved };
+}
+
+/* The calls that met the refusal and succeeded, by the move of the
+ * readable bytes to the front of the block they had. */
+static size_t bytes_rescued;
+
+/* What a call that may allocate saw, when it met the refusal: success,
+ * when the block it had holds what was asked once the readable bytes move
+ * to its front, which they then did, in the same block; else
+ * LC_ERR_NOMEM with the buffer as it was, its block, capacity, start and
+ * reserve too. Without the refusal, success. Gives whether it failed. */
+static bool bytes_after(const ld_bytes *b, int32_t error, bytes_state s) {
+    if (met_refusal(s.refused) && error == 0) {
+        TEST_ASSERT(s.start > 0);   /* else the back would have held it */
+        TEST_ASSERT(b->data == s.block);
+        TEST_ASSERT_EQ(b->capacity, s.capacity);
+        TEST_ASSERT_EQ(b->start, (size_t)0);
+        bytes_rescued++;
+        return false;
+    }
+    if (met_refusal(s.refused)) {
+        TEST_ASSERT_EQ(error, (int32_t)LC_ERR_NOMEM);
+        TEST_ASSERT(b->data == s.block);
+        TEST_ASSERT_EQ(b->capacity, s.capacity);
+        TEST_ASSERT_EQ(b->start, s.start);
+        TEST_ASSERT_EQ(b->reserved, s.reserved);
+        if (s.reserved == 0) bytes_matches(b);
+        return true;
+    }
+    TEST_ASSERT_EQ(error, 0);
+    return false;
+}
+
+static void bytes_model_add(const uint8_t *src, size_t n) {
+    for (size_t i = 0; i < n; i++) bytes_model[bytes_model_count + i] = src[i];
+    bytes_model_count += n;
+}
+
+static void bytes_model_take(size_t n) {
+    for (size_t i = n; i < bytes_model_count; i++) bytes_model[i - n] = bytes_model[i];
+    bytes_model_count -= n;
+}
+
+/* A life of a buffer, twice: small appends, through the first block and
+ * its growths by reallocate; reads of 700 bytes reserved and committed; a
+ * consume of part of it and appends that grow it with bytes consumed at
+ * its front, by a new block; a shrink with bytes consumed, by a new block;
+ * an append of its own bytes; a shrink without bytes consumed, by a
+ * reallocate; a clear and a shrink, which frees; a destroy. */
+static size_t bytes_run(size_t fail_at) {
+    test_allocator_reset(fail_at);
+    size_t failed = 0;
+    bytes_model_count = 0;
+    ld_bytes b = ld_bytes_create();
+    uint8_t piece[700];
+    for (size_t i = 0; i < sizeof piece; i++) piece[i] = (uint8_t)(i * 31 + 7);
+    for (int life = 0; life < 2; life++) {
+        for (size_t i = 0; i < 100; i++) {
+            bytes_state s = bytes_state_of(&b);
+            if (bytes_after(&b, ld_bytes_append(&b, piece + i, 1 + i % 5).error, s)) failed++;
+            else bytes_model_add(piece + i, 1 + i % 5);
+        }
+        bytes_matches(&b);
+        for (int read = 0; read < 4; read++) {
+            bytes_state s = bytes_state_of(&b);
+            size_t room = 0;
+            lc_result_ptr r = ld_bytes_reserve(&b, 700, &room);
+            if (bytes_after(&b, r.error, s)) {
+                failed++;
+                continue;
+            }
+            TEST_ASSERT(room >= 700);
+            if (room < 700) return failed + 100;
+            lc_bytes_copy(r.value, piece, 700);
+            ld_bytes_commit(&b, 700);
+            bytes_model_add(piece, 700);
+        }
+        bytes_matches(&b);
+
+        /* A third of it consumed, then appends past the block: a growth
+         * with bytes at the front consumed, as the front is smaller than
+         * what is left, by a new block; refused, the block holds them once
+         * the readable bytes move to its front, which they then do. */
+        size_t taken = bytes_model_count / 3;
+        TEST_ASSERT_OK(ld_bytes_consume(&b, taken));
+        bytes_model_take(taken);
+        for (int i = 0; i < 6; i++) {
+            bytes_state s = bytes_state_of(&b);
+            if (bytes_after(&b, ld_bytes_append(&b, piece, 700).error, s)) failed++;
+            else bytes_model_add(piece, 700);
+        }
+        bytes_matches(&b);
+
+        /* A shrink with bytes consumed: a new block. */
+        TEST_ASSERT_OK(ld_bytes_consume(&b, bytes_model_count - 300));
+        bytes_model_take(bytes_model_count - 300);
+        bytes_state s = bytes_state_of(&b);
+        if (bytes_after(&b, ld_bytes_shrink(&b).error, s)) failed++;
+        else TEST_ASSERT_EQ(b.capacity, (size_t)301);
+        bytes_matches(&b);
+
+        /* Its own bytes appended: a growth by a reallocate, of a block
+         * whose readable bytes begin at its front. */
+        s = bytes_state_of(&b);
+        if (bytes_after(&b, ld_bytes_append(&b, ld_bytes_data(&b), bytes_model_count).error, s)) failed++;
+        else bytes_model_add(bytes_model, bytes_model_count);
+        bytes_matches(&b);
+
+        /* A shrink without bytes consumed: a reallocate. */
+        if (b.start == 0 && b.capacity > bytes_model_count + 1) {
+            s = bytes_state_of(&b);
+            if (bytes_after(&b, ld_bytes_shrink(&b).error, s)) failed++;
+            else TEST_ASSERT_EQ(b.capacity, bytes_model_count + 1);
+            bytes_matches(&b);
+        }
+
+        ld_bytes_clear(&b);
+        bytes_model_count = 0;
+        TEST_ASSERT_OK(ld_bytes_shrink(&b));   /* a free: nothing to refuse */
+        TEST_ASSERT_NULL(b.data);
+        s = bytes_state_of(&b);
+        if (bytes_after(&b, ld_bytes_append(&b, piece, 3).error, s)) failed++;
+        ld_bytes_destroy(&b);
+        bytes_matches(&b);
+    }
+    return failed;
+}
+
+/* each_failure_in_turn, for the byte buffer, where a refused growth that
+ * the block it has can hold once its readable bytes move to its front
+ * succeeds by that move: each run with a refusal has one call that failed,
+ * or none and one that the move rescued, and which allocations those are
+ * is given; nothing leaks either way, and bytes_matches has checked that
+ * no byte was lost. */
+static void test_bytes_survives_each_failure_in_turn(void) {
+    /* 2 lives, each of 4 in the small appends, the first block of 64 and
+     * 3 reallocates, to 512, 3 reallocates in the reads, to 4096, 1 new
+     * block in the appends after the consume, to 8192, a new block in the
+     * shrink, to 301, a reallocate in the append of itself, to 602, one in
+     * the shrink, to 601, and the first block of the last append. Of
+     * those, the growth after the consume, the 8th of each life, is the one
+     * a move to the front rescues: 2,767 bytes from 1,033 in a block of
+     * 4,096 that holds the 3,468 asked. */
+    size_t live = test_allocator.live;
+    bytes_rescued = 0;
+    TEST_ASSERT_EQ(bytes_run(0), (size_t)0);
+    TEST_ASSERT_EQ(bytes_rescued, (size_t)0);
+    size_t allocations = test_allocator.allocations;
+    TEST_ASSERT_EQ(allocations, (size_t)24);
+    TEST_ASSERT_EQ(test_allocator.live, live);
+    for (size_t n = 1; n <= allocations; n++) {
+        bytes_rescued = 0;
+        size_t failed = bytes_run(n);
+        bool rescued = n == 8 || n == 20;
+        TEST_ASSERT_EQ(test_allocator.refused, (size_t)1);
+        TEST_ASSERT_EQ(failed, rescued ? (size_t)0 : (size_t)1);
+        TEST_ASSERT_EQ(bytes_rescued, rescued ? (size_t)1 : (size_t)0);
+        TEST_ASSERT_EQ(test_allocator.live, live);   /* nothing leaked */
+        if (failed + bytes_rescued != 1 || test_allocator.live != live) {
+            lc_print_string(1, "  with allocation ", 18);
+            lc_print_unsigned(1, n);
+            lc_print_string(1, " refused\n", 9);
+            break;
+        }
+    }
+    TEST_ASSERT_EQ(test_allocator.mismatches, (size_t)0);
+    TEST_ASSERT(!test_allocator.overflowed);
+}
+
+/* The block a buffer of 64 bytes holds, 10 of them consumed and 40
+ * readable, over an allocator that cannot grow it: an append of 20, which
+ * needs 61, moves the 40 to the front of the same block and succeeds; one
+ * of the buffer's own readable bytes the same, src moved with them; and
+ * one the block cannot hold either is LC_ERR_NOMEM, the buffer as it was. */
+static void bytes_refused_but_room(lc_allocator (*fresh)(void), size_t (*rest)(void)) {
+    uint8_t piece[64];
+    for (size_t i = 0; i < sizeof piece; i++) piece[i] = (uint8_t)(i + 1);
+    for (int own = 0; own < 2; own++) {
+        lc_allocator allocator = fresh();
+        ld_bytes b = ld_bytes_create_with(allocator, LD_LIMITS_NONE);
+        TEST_REQUIRE_OK(ld_bytes_append(&b, piece, 50));
+        TEST_REQUIRE_EQ(b.capacity, (size_t)64);
+        TEST_REQUIRE_OK(ld_bytes_consume(&b, 10));
+        /* Nothing left for a growth: the allocator refuses it. */
+        TEST_REQUIRE(lc_ptr_is_ok(lc_allocator_allocate(allocator, rest(), 1)));
+        const uint8_t *block = b.data;
+        uint8_t expect[60];
+        lc_bytes_copy(expect, piece + 10, 40);
+        if (own) lc_bytes_copy(expect + 40, piece + 15, 20);   /* readable bytes 5 to 25 */
+        else lc_bytes_copy(expect + 40, piece, 20);
+        lc_result r = own ? ld_bytes_append(&b, ld_bytes_data(&b) + 5, 20) : ld_bytes_append(&b, piece, 20);
+        TEST_ASSERT_OK(r);
+        TEST_ASSERT(b.data == block);
+        TEST_ASSERT_EQ(b.capacity, (size_t)64);
+        TEST_ASSERT_EQ(b.start, (size_t)0);
+        TEST_ASSERT_EQ(ld_bytes_count(&b), (size_t)60);
+        TEST_ASSERT(lc_bytes_compare(ld_bytes_data(&b), expect, 60) == 0);
+        ld_bytes_check(&b);
+        /* 4 more need 65: the block cannot hold them. */
+        TEST_ASSERT_EQ(ld_bytes_append(&b, piece, 4).error, (int32_t)LC_ERR_NOMEM);
+        TEST_ASSERT_EQ(ld_bytes_reserve(&b, 4, NULL).error, (int32_t)LC_ERR_NOMEM);
+        TEST_ASSERT(b.data == block);
+        TEST_ASSERT_EQ(ld_bytes_count(&b), (size_t)60);
+        TEST_ASSERT(lc_bytes_compare(ld_bytes_data(&b), expect, 60) == 0);
+        /* A reserve the block holds, once the front is given back. */
+        TEST_REQUIRE_OK(ld_bytes_consume(&b, 30));
+        size_t room = 0;
+        lc_result_ptr p = ld_bytes_reserve(&b, 20, &room);
+        TEST_ASSERT(lc_ptr_is_ok(p) && p.value == block + 30 && room == 33);
+        ld_bytes_commit(&b, 0);
+        ld_bytes_check(&b);
+        ld_bytes_destroy(&b);
+    }
+}
+
+/* A buffer of the caller's, and an arena, each empty again for each use. */
+static _Alignas(16) uint8_t refused_memory[4096];
+static lc_allocator_buffer refused_buffer;
+static lc_allocator buffer_fresh(void) {
+    return lc_allocator_from_buffer(&refused_buffer, refused_memory, sizeof refused_memory);
+}
+static size_t buffer_rest(void) { return refused_buffer.capacity - refused_buffer.used; }
+static lc_arena refused_arena;
+static lc_allocator arena_fresh(void) {
+    lc_arena_reset(&refused_arena);
+    return lc_allocator_from_arena(&refused_arena);
+}
+static size_t arena_rest(void) { return refused_arena.capacity - refused_arena.used; }
+
+static void test_bytes_refused_growth_gives_back_the_front(void) {
+    test_allocator_reset(0);
+    bytes_refused_but_room(buffer_fresh, buffer_rest);
+    refused_arena = lc_arena_create(4096);
+    TEST_REQUIRE_NOT_NULL(refused_arena.base);
+    bytes_refused_but_room(arena_fresh, arena_rest);
+    lc_arena_destroy(&refused_arena);
+    TEST_ASSERT_EQ(test_allocator.allocations, (size_t)0);   /* no heap call */
+}
+
+/* Over an arena the buffer makes no heap call; over a buffer that runs
+ * out it fails as with no memory, LC_ERR_NOMEM and the buffer as it was,
+ * its reserve too; and the plain make function's heap is kept through
+ * destroy. */
+static void test_bytes_over_an_arena_and_a_buffer(void) {
+    lc_arena arena = lc_arena_create((size_t)1 << 20);
+    TEST_REQUIRE_NOT_NULL(arena.base);
+    uintptr_t low = (uintptr_t)arena.base, high = low + arena.capacity;
+    test_allocator_reset(0);
+    ld_bytes b = ld_bytes_create_with(lc_allocator_from_arena(&arena), LD_LIMITS_NONE);
+    uint8_t piece[100];
+    lc_bytes_fill(piece, 'a', sizeof piece);
+    for (int i = 0; i < 1000; i++) TEST_REQUIRE_OK(ld_bytes_append(&b, piece, sizeof piece));
+    TEST_ASSERT((uintptr_t)b.data >= low && (uintptr_t)b.data < high);
+    TEST_ASSERT_EQ((uintptr_t)b.data % 16, (uintptr_t)0);
+    TEST_ASSERT_EQ(ld_bytes_count(&b), (size_t)100000);
+    ld_bytes_check(&b);
+    ld_bytes_destroy(&b);
+    TEST_ASSERT_EQ(b.allocator.kind, (uint32_t)LC_ALLOCATOR_ARENA);
+    TEST_ASSERT(b.allocator.context == &arena);
+    lc_arena_reset(&arena);
+    TEST_REQUIRE_OK(ld_bytes_append(&b, piece, 10));
+    ld_bytes_destroy(&b);
+    lc_arena_destroy(&arena);
+
+    /* The buffer grows in place, its block the one allocated last, to the
+     * whole memory, then fails; the readable bytes stay. */
+    static _Alignas(16) uint8_t memory[8192];
+    lc_allocator_buffer buffer;
+    ld_bytes over = ld_bytes_create_with(lc_allocator_from_buffer(&buffer, memory, sizeof memory), LD_LIMITS_NONE);
+    size_t n = 0;
+    lc_result added;
+    while (!lc_is_err(added = ld_bytes_append(&over, piece, 1))) n++;
+    TEST_ASSERT_EQ(added.error, (int32_t)LC_ERR_NOMEM);
+    TEST_ASSERT_EQ(n, (size_t)8191);   /* the whole 8192 bytes, one of them the NUL */
+    TEST_ASSERT(over.data == memory);
+    ld_bytes_check(&over);
+    /* A shrink with bytes consumed needs a new block, which the full
+     * memory cannot give: LC_ERR_NOMEM, and the buffer as it was. */
+    TEST_ASSERT_OK(ld_bytes_consume(&over, 8000));
+    TEST_ASSERT_EQ(ld_bytes_shrink(&over).error, (int32_t)LC_ERR_NOMEM);
+    TEST_ASSERT(over.data == memory);
+    TEST_ASSERT_EQ(over.capacity, (size_t)8192);
+    TEST_ASSERT_EQ(ld_bytes_count(&over), (size_t)191);
+    ld_bytes_check(&over);
+    /* A reserve the back has no room for, but the front has: the readable
+     * bytes move there, with no allocation; then one that needs a larger
+     * block fails, and keeps the reserve before it. */
+    size_t room = 0;
+    lc_result_ptr r = ld_bytes_reserve(&over, 5, &room);
+    TEST_REQUIRE_PTR_OK(r);
+    TEST_ASSERT(r.value == memory + 191);
+    TEST_ASSERT_EQ(room, (size_t)(8192 - 192));
+    TEST_ASSERT_EQ(ld_bytes_reserve(&over, 8192, NULL).error, (int32_t)LC_ERR_NOMEM);
+    TEST_ASSERT_EQ(over.reserved, room);
+    ld_bytes_commit(&over, 0);
+    TEST_ASSERT_EQ(ld_bytes_count(&over), (size_t)191);
+    /* A shrink of the block allocated last, which starts at its front, in
+     * place. */
+    TEST_ASSERT_OK(ld_bytes_shrink(&over));
+    TEST_ASSERT(over.data == memory);
+    TEST_ASSERT_EQ(over.capacity, (size_t)192);
+    TEST_ASSERT_EQ(buffer.used, (size_t)192);
+    ld_bytes_check(&over);
+    ld_bytes_destroy(&over);
+    TEST_ASSERT_EQ(test_allocator.allocations, (size_t)0);   /* no heap call */
+
+    ld_bytes heap = ld_bytes_create();
+    TEST_ASSERT_EQ(heap.allocator.kind, (uint32_t)LC_ALLOCATOR_HEAP);
+    TEST_REQUIRE_OK(ld_bytes_append(&heap, piece, 1));
+    ld_bytes_destroy(&heap);
+    TEST_ASSERT_EQ(heap.allocator.kind, (uint32_t)LC_ALLOCATOR_HEAP);
+}
+
+/* A buffer made with an allocator that is none of lightc's stops the
+ * program at its first allocation, in lightc. */
+static void test_bytes_with_a_zeroed_allocator_traps_at_the_first_allocation(void) {
+    ld_bytes b = ld_bytes_create_with((lc_allocator){ .kind = 0, .context = NULL }, LD_LIMITS_NONE);
+    TEST_EXPECT_SIGNAL(TRAP_SIGNAL);
+    (void)ld_bytes_append(&b, "a", 1);
+}
+
+/* ========================================================================
  * Each free and reallocate gives the block's size
  * ======================================================================== */
 
 /* Each container's frees and reallocates of the heap give the size the
  * block has, which the test allocator checks against its record: arrays
- * of odd element sizes through their growths, a map whose keys have
- * every length from 0 to 40, and rings of odd sizes. */
+ * of odd element sizes through their growths, byte buffers grown by odd
+ * sizes and shrunk with bytes consumed, a map whose keys have every
+ * length from 0 to 40, and rings of odd sizes. */
 static void test_every_free_gives_the_size_of_its_block(void) {
     size_t live = test_allocator.live;
     test_allocator_reset(0);
@@ -449,6 +802,13 @@ static void test_every_free_gives_the_size_of_its_block(void) {
         for (size_t i = 0; i < 70; i++) TEST_REQUIRE_PTR_OK(ld_array_push(&arr, element));
         TEST_ASSERT_OK(ld_array_reserve(&arr, 1000));
         ld_array_destroy(&arr);
+
+        ld_bytes bytes = ld_bytes_create();
+        for (size_t i = 0; i < 70; i++) TEST_REQUIRE_OK(ld_bytes_append(&bytes, element, sizes[s]));
+        TEST_REQUIRE_OK(ld_bytes_consume(&bytes, sizes[s]));
+        TEST_REQUIRE_OK(ld_bytes_shrink(&bytes));
+        TEST_REQUIRE_OK(ld_bytes_append(&bytes, element, 129));
+        ld_bytes_destroy(&bytes);
 
         ld_ringbuf ring;
         TEST_REQUIRE_OK(ld_ringbuf_init(&ring, sizes[s], 33));
@@ -821,6 +1181,101 @@ static void test_the_bytes_held_are_what_max_bytes_counts(void) {
     TEST_ASSERT_EQ(test_allocator.live, blocks);
 }
 
+/* The byte buffer, refused by each limit: LC_ERR_NOSPC, with no
+ * allocation asked of the heap, no block freed, and the buffer as it was;
+ * then, once bytes are consumed, the append succeeds without an
+ * allocation, as the room consumed at the front is given back. */
+static void test_bytes_limits_refuse_before_they_allocate(void) {
+    size_t before = live_bytes(), blocks = test_allocator.live;
+    uint8_t piece[64];
+    lc_bytes_fill(piece, 'p', sizeof piece);
+
+    /* max_bytes: 100 bytes hold 99 readable bytes and the NUL. */
+    ld_bytes b = ld_bytes_create_with(lc_allocator_heap(), (ld_limits){ .max_count = LD_NO_LIMIT, .max_bytes = 100 });
+    size_t n = 0;
+    lc_result added;
+    while (!lc_is_err(added = ld_bytes_append(&b, piece, 1))) n++;
+    TEST_ASSERT_EQ(added.error, (int32_t)LC_ERR_NOSPC);
+    TEST_ASSERT_EQ(n, (size_t)99);
+    TEST_ASSERT_EQ(live_bytes() - before, (size_t)100);
+    const uint8_t *data = b.data;
+    test_allocator_reset(0);
+    TEST_ASSERT_EQ(ld_bytes_reserve(&b, 1, NULL).error, (int32_t)LC_ERR_NOSPC);
+    TEST_ASSERT_EQ(ld_bytes_append(&b, piece, 64).error, (int32_t)LC_ERR_NOSPC);
+    TEST_ASSERT_EQ(test_allocator.allocations, (size_t)0);
+    TEST_ASSERT_EQ(test_allocator.frees, (size_t)0);
+    TEST_ASSERT(b.data == data);
+    TEST_ASSERT_EQ(ld_bytes_count(&b), (size_t)99);
+    TEST_ASSERT_OK(ld_bytes_consume(&b, 30));
+    TEST_ASSERT_OK(ld_bytes_append(&b, piece, 30));   /* at max_bytes: the front given back */
+    TEST_ASSERT_EQ(test_allocator.allocations, (size_t)0);
+    TEST_ASSERT(b.data == data);
+    ld_bytes_check(&b);
+    ld_bytes_destroy(&b);
+    TEST_ASSERT_EQ(test_allocator.live, blocks);
+
+    /* max_count: the readable bytes, and a reserve's room with them. */
+    ld_bytes c = ld_bytes_create_with(lc_allocator_heap(), (ld_limits){ .max_count = 40, .max_bytes = LD_NO_LIMIT });
+    test_allocator_reset(0);
+    TEST_ASSERT_EQ(ld_bytes_reserve(&c, 41, NULL).error, (int32_t)LC_ERR_NOSPC);
+    TEST_ASSERT_EQ(test_allocator.allocations, (size_t)0);
+    TEST_ASSERT_NULL(c.data);
+    size_t room = 0;
+    lc_result_ptr r = ld_bytes_reserve(&c, 40, &room);
+    TEST_REQUIRE_PTR_OK(r);
+    TEST_ASSERT_EQ(room, (size_t)40);   /* the block holds 63, the limit 40 */
+    lc_bytes_copy(r.value, piece, 40);
+    ld_bytes_commit(&c, 40);
+    TEST_ASSERT_EQ(ld_bytes_append(&c, piece, 1).error, (int32_t)LC_ERR_NOSPC);
+    TEST_ASSERT_EQ(test_allocator.allocations, (size_t)1);
+    ld_bytes_check(&c);
+    ld_bytes_destroy(&c);
+    TEST_ASSERT_EQ(test_allocator.live, blocks);
+}
+
+/* A run of appends, reserves, commits, consumes and shrinks, each drawn
+ * from the small generator: after each, the bytes the buffer holds of the
+ * heap, counted here from its blocks, are its capacity, which max_bytes
+ * counts, and never more than the limit; and the readable bytes are never
+ * more than max_count. */
+static void test_bytes_held_are_what_max_bytes_counts(void) {
+    size_t before = live_bytes(), blocks = test_allocator.live;
+    const ld_limits limits = { .max_count = 2000, .max_bytes = 3000 };
+    ld_bytes b = ld_bytes_create_with(lc_allocator_heap(), limits);
+    uint8_t chunk[400] = { 0 };
+    size_t refused = 0;
+    for (int step = 0; step < 6000; step++) {
+        uint64_t r = limit_draw();
+        size_t n = (size_t)(r >> 8) % 400;
+        lc_result result = lc_ok(0);
+        switch (r % 6) {
+        case 0: case 1: result = ld_bytes_append(&b, chunk, n); break;
+        case 2: {
+            size_t room = 0;
+            lc_result_ptr p = ld_bytes_reserve(&b, n, &room);
+            result = (lc_result){ .value = 0, .error = p.error };
+            if (lc_ptr_is_ok(p)) ld_bytes_commit(&b, room < n ? room : n);
+            break;
+        }
+        case 3: case 4: {
+            size_t count = ld_bytes_count(&b);
+            TEST_REQUIRE_OK(ld_bytes_consume(&b, n < count ? n : count));
+            break;
+        }
+        default: TEST_REQUIRE_OK(ld_bytes_shrink(&b)); break;
+        }
+        TEST_REQUIRE(!lc_is_err(result) || result.error == (int32_t)LC_ERR_NOSPC);
+        refused += lc_is_err(result);
+        TEST_REQUIRE_EQ(live_bytes() - before, b.capacity);
+        TEST_REQUIRE(b.capacity <= limits.max_bytes);
+        TEST_REQUIRE(ld_bytes_count(&b) <= limits.max_count);
+    }
+    TEST_ASSERT(refused > 0);
+    ld_bytes_check(&b);
+    ld_bytes_destroy(&b);
+    TEST_ASSERT_EQ(test_allocator.live, blocks);
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     test_init(argc, argv);
@@ -828,6 +1283,10 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_array_survives_each_failure_in_turn);
     TEST_RUN(test_hashmap_survives_each_failure_in_turn);
     TEST_RUN(test_ringbuf_survives_each_failure_in_turn);
+    TEST_RUN(test_bytes_survives_each_failure_in_turn);
+    TEST_RUN(test_bytes_refused_growth_gives_back_the_front);
+    TEST_RUN(test_bytes_over_an_arena_and_a_buffer);
+    TEST_RUN(test_bytes_with_a_zeroed_allocator_traps_at_the_first_allocation);
     TEST_RUN(test_every_free_gives_the_size_of_its_block);
     TEST_RUN(test_containers_over_an_arena);
     TEST_RUN(test_containers_over_a_buffer_that_runs_out);
@@ -835,6 +1294,8 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_a_zeroed_allocator_traps_at_the_first_allocation);
     TEST_RUN(test_a_limit_refuses_before_it_allocates_and_a_removal_makes_room);
     TEST_RUN(test_the_bytes_held_are_what_max_bytes_counts);
+    TEST_RUN(test_bytes_limits_refuse_before_they_allocate);
+    TEST_RUN(test_bytes_held_are_what_max_bytes_counts);
 
     return test_main();
 }

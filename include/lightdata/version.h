@@ -123,5 +123,7 @@ __asm__(".pushsection .lightc_abi,\"\",%progbits\n\t"
 /* <lightdata/limits.h>: ld_limits, and the limits the array, the hash map
  * and the ring buffer take */
 #define LD_HAS_LIMITS   20099
+/* <lightdata/bytes.h>: ld_bytes */
+#define LD_HAS_BYTES    20099
 
 #endif /* LIGHTDATA_VERSION_H */
