@@ -2,8 +2,10 @@
  * bench_containers.c — data structure benchmarks.
  *
  * Measures: array push/pop, n at once and swap_remove; hashmap set/find,
- * a pass by iterate and by a cursor, of a full table and of one a burst
- * left nearly empty, before and after a shrink; ringbuf push/pop, n at
+ * a find that misses, a pass by iterate and by a cursor, of a full table
+ * and of one a burst left nearly empty, before and after a shrink; the
+ * byte map's fills of short and long keys, copied and borrowed, with a
+ * reserve and without, and its finds; ringbuf push/pop, n at
  * once and in place on a span; list ops; the byte buffer's appends,
  * reads into reserved room and consumes, against a growing buffer of
  * pages written by hand, with the bytes each copies; and ld_sort of
@@ -18,6 +20,10 @@
 #include <lightdata/bytes.h>
 #include <lightdata/hashmap.h>
 #include <lightdata/ringbuf.h>
+#include <lightdata/version.h>
+#ifdef LD_HAS_BYTEMAP
+#include <lightdata/bytemap.h>
+#endif
 #include <lightdata/list.h>
 #include <lightdata/sort.h>
 
@@ -151,6 +157,29 @@ static void bench_hashmap_find(bench_state *b) {
     ld_hashmap_destroy(&map);
 }
 
+/* A find of a key the map does not hold, "key_" and a number past those
+ * of the 10,000 it holds: a probe that stops at an empty slot or at an
+ * entry nearer its home, with no key's bytes compared but by chance of a
+ * hash alike. */
+static void bench_hashmap_find_miss(bench_state *b) {
+    ensure_hmap_keys();
+    ld_hashmap map = ld_hashmap_create();
+    for (int i = 0; i < HMAP_KEYS; i++) (void)ld_hashmap_set(&map, hmap_keys[i], (void *)(int64_t)i);
+    static char misses[HMAP_KEYS][16];
+    for (int i = 0; i < HMAP_KEYS; i++) {
+        lc_bytes_copy(misses[i], hmap_keys[i], 16);
+        misses[i][3] = '-';   /* "key-NNNN": none of the map's */
+    }
+    int64_t found = 0;
+    for (int64_t i = 0; i < b->iterations; i++) {
+        void *value;
+        found += ld_hashmap_find(&map, misses[i % HMAP_KEYS], &value);
+    }
+    if (found != 0 && !hmap_failed) _bench_print("  FAIL: hashmap: a find found a key the map does not hold\n");
+    hmap_failed |= found != 0;
+    ld_hashmap_destroy(&map);
+}
+
 static void bench_hashmap_set_remove(bench_state *b) {
     ensure_hmap_keys();
     ld_hashmap map = ld_hashmap_create();
@@ -161,6 +190,87 @@ static void bench_hashmap_set_remove(bench_state *b) {
     }
     ld_hashmap_destroy(&map);
 }
+
+#ifdef LD_HAS_BYTEMAP
+/* --- The byte map ---
+ *
+ * Keys of 8 bytes, a number in binary with NULs among its bytes, and of 64
+ * bytes, the same 8 then 56 bytes alike, so that two long keys differ in
+ * their first 8. A fill row times one insert of a new key a op, into a map
+ * made again, and destroyed, every 10,000 keys, its destroy in the time;
+ * with a reserve of 10,000 at each make, the map grows no table. Copied
+ * against borrowed is the cost of the keys' copies, an allocation and a
+ * free each, the most a store of keys in blocks of their own could save. */
+#define BMAP_KEYS 10000
+static uint8_t bmap_keys[BMAP_KEYS][64];
+static bool bmap_failed = false;
+
+static void ensure_bmap_keys(void) {
+    static bool made = false;
+    if (made) return;
+    for (uint64_t i = 0; i < BMAP_KEYS; i++) {
+        uint64_t n = i * 0x9e3779b97f4a7c15u;
+        for (int b = 0; b < 8; b++) bmap_keys[i][b] = (uint8_t)(b < 4 ? n >> (8 * b) : 0);
+        bmap_keys[i][4] = (uint8_t)(i >> 8);
+        bmap_keys[i][5] = (uint8_t)i;
+        lc_bytes_fill(bmap_keys[i] + 8, 'x', 56);
+    }
+    made = true;
+}
+
+static void bmap_fill(bench_state *b, size_t length, unsigned flags, bool reserve) {
+    ensure_bmap_keys();
+    ld_bytemap map = ld_bytemap_create(flags);
+    for (int64_t i = 0; i < b->iterations; i++) {
+        size_t k = (size_t)(i % BMAP_KEYS);
+        if (k == 0) {
+            ld_bytemap_destroy(&map);
+            if (reserve) bmap_failed |= lc_is_err(ld_bytemap_reserve(&map, BMAP_KEYS));
+        }
+        bool added;
+        lc_result_ptr place = ld_bytemap_insert(&map, bmap_keys[k], length, &added);
+        if (lc_ptr_is_err(place) || !added) bmap_failed = true;
+        else *(void **)place.value = (void *)i;
+    }
+    if (bmap_failed) _bench_print("  FAIL: bytemap: an insert of a new key failed, or found it\n");
+    ld_bytemap_destroy(&map);
+}
+
+static void bench_bytemap_fill_short(bench_state *b)                 { bmap_fill(b, 8, LD_KEYS_COPIED, false); }
+static void bench_bytemap_fill_short_reserved(bench_state *b)        { bmap_fill(b, 8, LD_KEYS_COPIED, true); }
+static void bench_bytemap_fill_short_borrowed(bench_state *b)        { bmap_fill(b, 8, LD_KEYS_BORROWED, false); }
+static void bench_bytemap_fill_short_borrowed_reserved(bench_state *b) { bmap_fill(b, 8, LD_KEYS_BORROWED, true); }
+static void bench_bytemap_fill_long(bench_state *b)                  { bmap_fill(b, 64, LD_KEYS_COPIED, false); }
+static void bench_bytemap_fill_long_reserved(bench_state *b)         { bmap_fill(b, 64, LD_KEYS_COPIED, true); }
+static void bench_bytemap_fill_long_borrowed(bench_state *b)         { bmap_fill(b, 64, LD_KEYS_BORROWED, false); }
+static void bench_bytemap_fill_long_borrowed_reserved(bench_state *b) { bmap_fill(b, 64, LD_KEYS_BORROWED, true); }
+
+/* A find of a key the map holds, of 10,000, or an insert that finds it. */
+static void bmap_find(bench_state *b, size_t length, bool by_insert) {
+    ensure_bmap_keys();
+    ld_bytemap map = ld_bytemap_create(LD_KEYS_BORROWED);
+    for (size_t k = 0; k < BMAP_KEYS; k++) bmap_failed |= lc_is_err(ld_bytemap_set(&map, bmap_keys[k], length, NULL));
+    int64_t missed = 0;
+    for (int64_t i = 0; i < b->iterations; i++) {
+        const uint8_t *key = bmap_keys[i % BMAP_KEYS];
+        if (by_insert) {
+            bool added;
+            lc_result_ptr place = ld_bytemap_insert(&map, key, length, &added);
+            missed += lc_ptr_is_err(place) || added;
+        } else {
+            void *value;
+            missed += !ld_bytemap_find(&map, key, length, &value);
+        }
+    }
+    if (missed != 0 && !bmap_failed) _bench_print("  FAIL: bytemap: a find missed a key the map holds\n");
+    bmap_failed |= missed != 0;
+    ld_bytemap_destroy(&map);
+}
+
+static void bench_bytemap_find_short(bench_state *b)   { bmap_find(b, 8, false); }
+static void bench_bytemap_find_long(bench_state *b)    { bmap_find(b, 64, false); }
+static void bench_bytemap_insert_found(bench_state *b) { bmap_find(b, 8, true); }
+#endif
 
 /* The maps of the passes, made before they are timed: one of 10,000
  * keys, in 16,384 slots, and one that held as many and has 100 left, in
@@ -673,6 +783,7 @@ int main(int argc, char **argv, char **envp) {
     BENCH_SUITE("hashmap");
     BENCH_RUN("set",         bench_hashmap_set);
     BENCH_RUN("find (10K)",  bench_hashmap_find);
+    BENCH_RUN("find miss (10K)", bench_hashmap_find_miss);
     BENCH_RUN("set+remove",  bench_hashmap_set_remove);
     make_pass_maps();
     BENCH_RUN("iterate (10K)",  bench_hashmap_iterate_full);
@@ -684,6 +795,21 @@ int main(int argc, char **argv, char **envp) {
     BENCH_RUN("next (100, shrunk)",    bench_hashmap_next_burst);
     ld_hashmap_destroy(&pass_full);
     ld_hashmap_destroy(&pass_burst);
+
+#ifdef LD_HAS_BYTEMAP
+    BENCH_SUITE("bytemap");
+    BENCH_RUN("fill 8 B, copied",              bench_bytemap_fill_short);
+    BENCH_RUN("fill 8 B, copied, reserved",    bench_bytemap_fill_short_reserved);
+    BENCH_RUN("fill 8 B, borrowed",            bench_bytemap_fill_short_borrowed);
+    BENCH_RUN("fill 8 B, borrowed, reserved",  bench_bytemap_fill_short_borrowed_reserved);
+    BENCH_RUN("fill 64 B, copied",             bench_bytemap_fill_long);
+    BENCH_RUN("fill 64 B, copied, reserved",   bench_bytemap_fill_long_reserved);
+    BENCH_RUN("fill 64 B, borrowed",           bench_bytemap_fill_long_borrowed);
+    BENCH_RUN("fill 64 B, borrowed, reserved", bench_bytemap_fill_long_borrowed_reserved);
+    BENCH_RUN("find 8 B (10K)",                bench_bytemap_find_short);
+    BENCH_RUN("find 64 B (10K)",               bench_bytemap_find_long);
+    BENCH_RUN("insert, found (10K)",           bench_bytemap_insert_found);
+#endif
 
     BENCH_SUITE("ringbuffer");
     BENCH_RUN("push+pop",         bench_ringbuf_push_pop);

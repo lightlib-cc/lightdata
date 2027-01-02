@@ -3,7 +3,8 @@
  * pages alone, in a program that links no heap.o.
  *
  * ld_array_create_with, ld_hashmap_create_with,
- * ld_hashmap_create_keyed_with, ld_ringbuf_init_with and
+ * ld_hashmap_create_keyed_with, ld_bytemap_create_with,
+ * ld_bytemap_create_keyed_with, ld_ringbuf_init_with and
  * ld_bytes_create_with take the
  * allocator of pages, lc_allocator_pages(), which is inline in
  * <lightc/allocator.h>; the plain make functions, which use the heap, are
@@ -16,7 +17,9 @@
  * tests/heap_free.sh checks the same with nm, from outside.
  *
  * Each container is used through its life over pages: made, filled past
- * a few growths, checked, emptied and destroyed, and made again. The byte
+ * a few growths, checked, emptied and destroyed, and made again; the byte
+ * map of borrowed keys holds the names of a source text, reserved for
+ * them first, so its only block is its table. The byte
  * buffer is used as a growing buffer of pages written by hand is, by a
  * program that builds an archive's records: a list of names, each with
  * its NUL, written in place; records of a size known only once written,
@@ -31,6 +34,7 @@
 #include <lightc/string.h>
 #include <lightdata/array.h>
 #include <lightdata/bytes.h>
+#include <lightdata/bytemap.h>
 #include <lightdata/hashmap.h>
 #include <lightdata/ringbuf.h>
 
@@ -101,6 +105,52 @@ static void test_hashmap_over_pages(void) {
     ld_hashmap map = ld_hashmap_create_with(lc_allocator_pages(), LD_LIMITS_NONE);
     map_life(&map);
     TEST_ASSERT_EQ(map.allocator.kind, (uint32_t)LC_ALLOCATOR_PAGES);   /* kept through destroy */
+}
+
+/* The words of a text, borrowed, in a map reserved for them: one table of
+ * pages, and nothing else allocated, through a reserve, inserts that find
+ * or add, removals and a clear. And copied keys, NULs among them. */
+static void test_bytemap_over_pages(void) {
+    static const char text[] = "let a = b in let b = a in a b c a\0b";
+    ld_bytemap names = ld_bytemap_create_keyed_with(map_key, lc_allocator_pages(), LD_LIMITS_NONE, LD_KEYS_BORROWED);
+    TEST_REQUIRE_OK(ld_bytemap_reserve(&names, 20));
+    const ld_bytemap_entry *table = names.entries;
+    size_t words = 0, start = 0;
+    for (size_t i = 0; i <= sizeof text - 1; i++) {
+        if (i < sizeof text - 1 && text[i] != ' ') continue;
+        if (i > start) {
+            bool added;
+            lc_result_ptr place = ld_bytemap_insert(&names, text + start, i - start, &added);
+            TEST_REQUIRE_PTR_OK(place);
+            *(uintptr_t *)place.value += 1;   /* how many times each word comes */
+            words++;
+        }
+        start = i + 1;
+    }
+    TEST_ASSERT_EQ(words, (size_t)14);
+    TEST_ASSERT_EQ(ld_bytemap_count(&names), (size_t)7);   /* let a = b in c a\0b */
+    void *seen;
+    TEST_ASSERT(ld_bytemap_find(&names, "a", 1, &seen));
+    TEST_ASSERT_EQ((uintptr_t)seen, (uintptr_t)3);
+    TEST_ASSERT(ld_bytemap_find(&names, "a\0b", 3, &seen));
+    TEST_ASSERT_EQ((uintptr_t)seen, (uintptr_t)1);
+    TEST_ASSERT(names.entries == table);
+    TEST_ASSERT_EQ(names.key_bytes, (size_t)0);
+    ld_bytemap_check(&names);
+    TEST_ASSERT(ld_bytemap_remove(&names, "in", 2, NULL));
+    ld_bytemap_clear(&names, NULL);
+    ld_bytemap_destroy(&names);
+    TEST_ASSERT_EQ(names.allocator.kind, (uint32_t)LC_ALLOCATOR_PAGES);
+
+    ld_bytemap copied = ld_bytemap_create_with(lc_allocator_pages(), LD_LIMITS_NONE, LD_KEYS_COPIED);
+    for (uint32_t i = 0; i < 300; i++) {
+        uint8_t key[4] = { (uint8_t)i, 0, (uint8_t)(i >> 8), 0 };
+        TEST_REQUIRE_OK(ld_bytemap_set(&copied, key, sizeof key, (void *)(uintptr_t)(i + 1)));
+    }
+    ld_bytemap_check(&copied);
+    TEST_ASSERT_EQ(ld_bytemap_count(&copied), (size_t)300);
+    TEST_ASSERT_EQ(copied.key_bytes, (size_t)300 * 5);
+    ld_bytemap_destroy(&copied);
 }
 
 static void test_ringbuf_over_pages(void) {
@@ -190,6 +240,7 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_no_heap_is_linked);
     TEST_RUN(test_array_over_pages);
     TEST_RUN(test_hashmap_over_pages);
+    TEST_RUN(test_bytemap_over_pages);
     TEST_RUN(test_ringbuf_over_pages);
     TEST_RUN(test_bytes_over_pages);
 

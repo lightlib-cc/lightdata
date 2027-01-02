@@ -2,8 +2,9 @@
  * test_allocator.c — the containers over lightc's allocator
  * (<lightc/allocator.h>), and their failures of memory.
  *
- * Each container that allocates, the array, the hash map, the ring
- * buffer and the byte buffer, keeps the allocator it was made with and passes the size of each
+ * Each container that allocates, the array, the hash map, the byte map,
+ * the ring buffer and the byte buffer, keeps the allocator it was made
+ * with and passes the size of each
  * block to its free and reallocate. These check, through the test
  * allocator of tests/test_allocator.h, which wraps lightc's heap in this
  * program's link alone:
@@ -27,7 +28,10 @@
  *     allocated, with the container as it was, and that a removal makes
  *     room again; and that the bytes each container holds of its
  *     allocator, counted here block by block, are what max_bytes counts,
- *     and never more than it, through a run of growths and removals.
+ *     and never more than it, through a run of growths and removals;
+ *   - that after ld_bytemap_reserve(n), n sets and inserts of new keys
+ *     allocate their keys' copies and nothing else, and free nothing: no
+ *     growth and no rehash, which would allocate a table and free one.
  *
  * test_pages_only runs each over pages, in a program that links no
  * heap.o, and test_containers_pages, test_bytes_pages and
@@ -42,6 +46,7 @@
 #include <lightc/signal.h>
 #include <lightdata/array.h>
 #include <lightdata/bytes.h>
+#include <lightdata/bytemap.h>
 #include <lightdata/hashmap.h>
 #include <lightdata/ringbuf.h>
 #include <lightdata/limits.h>
@@ -393,6 +398,206 @@ static void test_hashmap_survives_each_failure_in_turn(void) {
     size_t kernel_keyed = each_failure_in_turn(map_run);
     TEST_ASSERT_EQ(keyed, kernel_keyed);
     TEST_ASSERT(keyed >= 2 * (5 + 1 + 3 + 150));
+}
+
+/* ========================================================================
+ * The byte map
+ * ======================================================================== */
+
+#define BYTEMAP_KEYS 120
+static uint8_t bytemap_keys[BYTEMAP_KEYS][12];
+static size_t bytemap_length[BYTEMAP_KEYS];
+static bool bytemap_held[BYTEMAP_KEYS];
+
+/* Key i: 1 to 12 bytes, NULs among them, 0 bytes for key 0; no two of
+ * the same length share a first byte, so no two are the same. */
+static void bytemap_make_keys(void) {
+    for (size_t i = 0; i < BYTEMAP_KEYS; i++) {
+        bytemap_length[i] = i == 0 ? 0 : 1 + i % 12;
+        for (size_t b = 0; b < 12; b++) bytemap_keys[i][b] = (uint8_t)((i >> (b % 3 * 3)) & 7);
+        bytemap_keys[i][0] = (uint8_t)(i / 12);
+    }
+}
+
+/* The map holds the model's keys, each with its value, i + 1. */
+static void bytemap_matches(const ld_bytemap *map) {
+    ld_bytemap_check(map);
+    size_t count = 0;
+    for (size_t i = 0; i < BYTEMAP_KEYS; i++) {
+        void *value = (void *)1;
+        bool found = ld_bytemap_find(map, bytemap_keys[i], bytemap_length[i], &value);
+        TEST_ASSERT_EQ(found, bytemap_held[i]);
+        if (found) {
+            TEST_ASSERT(value == (void *)(i + 1));
+            count++;
+        }
+    }
+    TEST_ASSERT_EQ(ld_bytemap_count(map), count);
+}
+
+/* Key i set, through insert when by_insert, with value i + 1. Gives
+ * whether it failed, with the map as it was, table and all. */
+static bool bytemap_put(ld_bytemap *map, size_t i, bool by_insert) {
+    size_t refused = test_allocator.refused;
+    const ld_bytemap_entry *table = map->entries;
+    size_t capacity = map->capacity;
+    lc_result r;
+    bool added = false;
+    if (by_insert) {
+        lc_result_ptr place = ld_bytemap_insert(map, bytemap_keys[i], bytemap_length[i], &added);
+        r = lc_ptr_is_err(place) ? lc_err(place.error) : lc_ok(0);
+        if (lc_ptr_is_ok(place)) {
+            TEST_ASSERT_EQ(added, !bytemap_held[i]);
+            *(void **)place.value = (void *)(i + 1);
+        } else {
+            TEST_ASSERT(!added);
+        }
+    } else {
+        r = ld_bytemap_set(map, bytemap_keys[i], bytemap_length[i], (void *)(i + 1));
+    }
+    if (met_refusal(refused)) {
+        TEST_ASSERT_EQ(r.error, (int32_t)LC_ERR_NOMEM);
+        TEST_ASSERT(!bytemap_held[i]);
+        TEST_ASSERT(map->entries == table);
+        TEST_ASSERT_EQ(map->capacity, capacity);
+        bytemap_matches(map);
+        return true;
+    }
+    TEST_ASSERT_OK(r);
+    bytemap_held[i] = true;
+    return false;
+}
+
+/* A reserve, or a shrink: an error with the map as it was when it met the
+ * refusal. */
+static bool bytemap_resize(ld_bytemap *map, size_t reserve) {
+    size_t refused = test_allocator.refused;
+    const ld_bytemap_entry *table = map->entries;
+    size_t capacity = map->capacity;
+    lc_result r = reserve != 0 ? ld_bytemap_reserve(map, reserve) : ld_bytemap_shrink(map);
+    bytemap_matches(map);
+    if (met_refusal(refused)) {
+        TEST_ASSERT_EQ(r.error, (int32_t)LC_ERR_NOMEM);
+        TEST_ASSERT(map->entries == table);
+        TEST_ASSERT_EQ(map->capacity, capacity);
+        return true;
+    }
+    TEST_ASSERT_OK(r);
+    return false;
+}
+
+static unsigned bytemap_flags;
+static bool bytemap_keyed;
+
+/* A reserve, then keys by set and by insert, held ones again, removals,
+ * a reserve that grows, more keys, a shrink, clear, keys again, destroy,
+ * and a life again after it. */
+static size_t bytemap_run(size_t fail_at) {
+    test_allocator_reset(fail_at);
+    size_t failed = 0;
+    for (size_t i = 0; i < BYTEMAP_KEYS; i++) bytemap_held[i] = false;
+    ld_bytemap map = bytemap_keyed ? ld_bytemap_create_keyed(map_key, bytemap_flags) : ld_bytemap_create(bytemap_flags);
+    for (int life = 0; life < 2; life++) {
+        failed += bytemap_resize(&map, 40);
+        for (size_t i = 0; i < 40; i++) failed += bytemap_put(&map, i, i % 2 == 0);
+        bytemap_matches(&map);
+        for (size_t i = 0; i < 40; i += 3) failed += bytemap_put(&map, i, i % 2 != 0);   /* held, or not if refused */
+        for (size_t i = 0; i < 40; i += 4) {
+            void *value;
+            TEST_ASSERT_EQ(ld_bytemap_remove(&map, bytemap_keys[i], bytemap_length[i], &value), bytemap_held[i]);
+            bytemap_held[i] = false;
+        }
+        failed += bytemap_resize(&map, 80);
+        for (size_t i = 40; i < BYTEMAP_KEYS; i++) failed += bytemap_put(&map, i, i % 3 == 0);
+        bytemap_matches(&map);
+        failed += bytemap_resize(&map, 0);
+        ld_bytemap_clear(&map, NULL);
+        for (size_t i = 0; i < BYTEMAP_KEYS; i++) bytemap_held[i] = false;
+        bytemap_matches(&map);
+        for (size_t i = 0; i < 20; i++) failed += bytemap_put(&map, i, false);
+        ld_bytemap_destroy(&map);
+        for (size_t i = 0; i < BYTEMAP_KEYS; i++) bytemap_held[i] = false;
+        bytemap_matches(&map);
+    }
+    return failed;
+}
+
+static void test_bytemap_survives_each_failure_in_turn(void) {
+    bytemap_make_keys();
+    size_t counts[2][2];
+    for (unsigned flags = 0; flags <= LD_KEYS_BORROWED; flags++) {
+        for (int keyed = 0; keyed < 2; keyed++) {
+            bytemap_flags = flags;
+            bytemap_keyed = keyed != 0;
+            counts[flags][keyed] = each_failure_in_turn(bytemap_run);
+        }
+        TEST_ASSERT_EQ(counts[flags][0], counts[flags][1]);
+    }
+    /* A map of borrowed keys allocates its tables alone; one of copied
+     * keys a copy for each key it adds besides. */
+    TEST_ASSERT(counts[1][0] < counts[0][0]);
+    TEST_ASSERT(counts[1][0] <= 2 * 8);
+}
+
+/* The bytes the live blocks hold. */
+static size_t live_bytes(void);
+
+/* After ld_bytemap_reserve(n), n sets and inserts of new keys allocate one
+ * block each, their copies, in a map of copied keys, and none in a map of
+ * borrowed keys, and free nothing: no growth, and no rehash, as each would
+ * allocate a table and free the old one. The bytes held stay the table's
+ * and the copies'. */
+static void test_bytemap_reserve_then_no_rehash_which_the_allocator_counts(void) {
+    static const size_t asks[] = { 1, 12, 13, 48, 49, 500, 3000 };
+    static uint8_t keys[3000][18];
+    for (size_t k = 0; k < 3000; k++) {   /* k in the first two bytes, then NULs among others */
+        for (size_t b = 0; b < 18; b++) keys[k][b] = (uint8_t)(b < 2 ? k >> (8 * b) : (k * b) % 3);
+    }
+    for (size_t a = 0; a < sizeof asks / sizeof asks[0]; a++) {
+        for (unsigned flags = 0; flags <= LD_KEYS_BORROWED; flags++) {
+            for (int keyed = 0; keyed < 2; keyed++) {
+                size_t n = asks[a], before = live_bytes(), blocks = test_allocator.live;
+                ld_bytemap map = keyed ? ld_bytemap_create_keyed(map_key, flags) : ld_bytemap_create(flags);
+                test_allocator_reset(0);
+                TEST_REQUIRE_OK(ld_bytemap_reserve(&map, n));
+                TEST_ASSERT_EQ(test_allocator.allocations, (size_t)1);   /* the table */
+                TEST_ASSERT_EQ(test_allocator.frees, (size_t)0);
+                const ld_bytemap_entry *table = map.entries;
+                size_t capacity = map.capacity;
+                test_allocator_reset(0);
+                size_t key_bytes = 0;
+                for (size_t k = 0; k < n; k++) {
+                    size_t length = 2 + k % 17;    /* 2 to 18 bytes */
+                    if (k % 2 == 0) {
+                        TEST_REQUIRE_OK(ld_bytemap_set(&map, keys[k], length, (void *)(k + 1)));
+                    } else {
+                        bool added = false;
+                        TEST_REQUIRE_PTR_OK(ld_bytemap_insert(&map, keys[k], length, &added));
+                        TEST_REQUIRE(added);
+                    }
+                    if (flags == 0) key_bytes += length + 1;
+                }
+                TEST_ASSERT_EQ(ld_bytemap_count(&map), n);
+                TEST_ASSERT_EQ(test_allocator.allocations, flags == 0 ? n : (size_t)0);
+                TEST_ASSERT_EQ(test_allocator.frees, (size_t)0);   /* no table freed: no rehash */
+                TEST_ASSERT(map.entries == table);
+                TEST_ASSERT_EQ(map.capacity, capacity);
+                TEST_ASSERT_EQ(map.key_bytes, key_bytes);
+                TEST_ASSERT_EQ(live_bytes() - before, capacity * sizeof(ld_bytemap_entry) + key_bytes);
+                ld_bytemap_check(&map);
+                /* One more key past the reserve grows the table when the
+                 * n filled 3/4 of it. */
+                if (n == capacity - capacity / 4) {
+                    test_allocator_reset(0);
+                    TEST_REQUIRE_OK(ld_bytemap_set(&map, "past", 4, NULL));
+                    TEST_ASSERT(map.capacity == 2 * capacity);
+                    TEST_ASSERT_EQ(test_allocator.frees, (size_t)1);   /* the old table */
+                }
+                ld_bytemap_destroy(&map);
+                TEST_ASSERT_EQ(test_allocator.live, blocks);
+            }
+        }
+    }
 }
 
 /* ========================================================================
@@ -1282,6 +1487,8 @@ int main(int argc, char **argv, char **envp) {
 
     TEST_RUN(test_array_survives_each_failure_in_turn);
     TEST_RUN(test_hashmap_survives_each_failure_in_turn);
+    TEST_RUN(test_bytemap_survives_each_failure_in_turn);
+    TEST_RUN(test_bytemap_reserve_then_no_rehash_which_the_allocator_counts);
     TEST_RUN(test_ringbuf_survives_each_failure_in_turn);
     TEST_RUN(test_bytes_survives_each_failure_in_turn);
     TEST_RUN(test_bytes_refused_growth_gives_back_the_front);

@@ -11,6 +11,7 @@
 
 #include <lightc/allocator.h>
 #include <lightc/assert.h>
+#include <lightdata/bytemap.h>
 #include <lightdata/hashmap.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -119,7 +120,23 @@ uint64_t ld_siphash13(const uint8_t key[16], const void *data, size_t length);
  */
 uint64_t ld_siphash24(const uint8_t key[16], const void *data, size_t length);
 
-/* --- The hash map: src/containers.c --- */
+/* --- The hash map: src/bytemap.c --- */
+
+/*
+ * Whether flags are ones the byte map's make functions know: LD_KEYS_COPIED,
+ * 0, or LD_KEYS_BORROWED. Each make function stops the program on any
+ * other, as only a mistake of the program passes one; src/plain.c's ask it
+ * too, so that the trap names the function the program called.
+ */
+static inline bool ld_bytemap_flags_known(unsigned flags) {
+    return (flags & ~LD_KEYS_BORROWED) == 0;
+}
+
+/*
+ * The functions below are named ld_hashmap_, as they were before the hash
+ * map became a layer over ld_bytemap; ld_hashmap is the type ld_bytemap
+ * is (<lightdata/hashmap.h>), so each applies to a map of either name.
+ */
 
 /*
  * The size of the table that a map's table of capacity slots grows to:
@@ -140,7 +157,7 @@ bool ld_hashmap_grown_size(size_t capacity, size_t *slots, size_t *bytes);
  * The probe bound of a table of capacity slots, a power of two of at
  * least 16: 2 log2(capacity) + 64, the most slots past its home slot that
  * an entry of it may lie before ld_hashmap_set takes the map's key as
- * known, and rekeys the map, once for each table. src/containers.c gives
+ * known, and rekeys the map, once for each table. src/bytemap.c gives
  * the reason for it, beside its definition. It is here so that the tests
  * compare a map's longest distance with the bound the map uses.
  *
@@ -156,15 +173,15 @@ size_t ld_hashmap_probe_bound(size_t capacity);
  * entries of one stretch, and a set of a new key moves on entries into
  * one, so while the table's rekey is not spent, neither moves more. It is
  * the same at every capacity, and above the 768 entries a table of 1,024
- * slots holds, so no smaller table reaches it. src/containers.c gives the
+ * slots holds, so no smaller table reaches it. src/bytemap.c gives the
  * reason for it, beside its use. It is here so that the tests compare a
  * map's stretches with the bound the map uses.
  */
 #define LD_HASHMAP_SHIFT_BOUND ((size_t)1152)
 
 /*
- * The rekeys ld_hashmap_set made in map since ld_hashmap_create,
- * ld_hashmap_create_keyed or ld_hashmap_destroy last left it empty, and,
+ * The rekeys a set, an insert, a reserve or a shrink made in map since
+ * a make function or destroy last left it empty, or a shrink, and,
  * in *skipped, those that the probe bound or the shift bound called for
  * and the map did not make: its table or its key could not be had, or the
  * key is the caller's. Each table of the map spends at most one, made or

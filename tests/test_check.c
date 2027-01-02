@@ -1,7 +1,7 @@
 /*
  * test_check.c — the checkers, ld_array_check, ld_hashmap_check,
- * ld_list_check, ld_ringbuf_check and ld_bytes_check, and the build with
- * LD_PARANOID.
+ * ld_bytemap_check, ld_list_check, ld_ringbuf_check and ld_bytes_check, and
+ * the build with LD_PARANOID.
  *
  * Each checker returns on a structure that is whole all through its life:
  * made, grown, emptied, destroyed and made again; for the map, of either
@@ -25,6 +25,7 @@
 #include <lightc/thread.h>
 #include <lightdata/array.h>
 #include <lightdata/bytes.h>
+#include <lightdata/bytemap.h>
 #include <lightdata/hashmap.h>
 #include <lightdata/list.h>
 #include <lightdata/ringbuf.h>
@@ -642,6 +643,150 @@ static void test_hashmap_check_traps_on_each_invariant_broken(void) {
 }
 
 /* ========================================================================
+ * ld_bytemap_check
+ *
+ * The byte map is the hash map's table (src/bytemap.c), so the cases above
+ * cover every invariant the two share; these cover what ld_bytemap_check
+ * adds, of a key's bytes and length, copied or borrowed, and that a broken
+ * invariant of the shared ones names ld_bytemap_check.
+ * ======================================================================== */
+
+#define BYTEMAP_KEYS 40
+#define MAP_KEY_BYTES_WHY "a count of the keys' copies' bytes that is not the sum of their lengths and NULs"
+
+/* Keys of 9 bytes, "b", a NUL, then the number in 7 digits, which the
+ * borrowed map points into; the copied map copies them. */
+static char bytemap_key_text[BYTEMAP_KEYS][9];
+
+/* Set the BYTEMAP_KEYS keys, checking the map after each. */
+static bool bytemap_fill(ld_bytemap *map) {
+    for (uintptr_t i = 0; i < BYTEMAP_KEYS; i++) {
+        char digits[8];
+        numbered_key(digits, sizeof digits, "", i);
+        bytemap_key_text[i][0] = 'b';
+        bytemap_key_text[i][1] = '\0';
+        lc_bytes_copy(bytemap_key_text[i] + 2, digits, 7);
+        if (lc_is_err(ld_bytemap_set(map, bytemap_key_text[i], sizeof bytemap_key_text[i], (void *)(i + 1))))
+            return false;
+        ld_bytemap_check(map);
+    }
+    return true;
+}
+
+static ld_bytemap *bytemap_pass;
+
+static bool bytemap_check_inside(const void *key, size_t length, void *value, void *user_data) {
+    (void)value, (void)user_data;
+    ld_bytemap_check(bytemap_pass);
+    bool added;
+    lc_result_ptr found = ld_bytemap_insert(bytemap_pass, key, length, &added);
+    TEST_ASSERT(lc_ptr_is_ok(found) && !added);
+    ld_bytemap_check(bytemap_pass);
+    return true;
+}
+
+/* A byte map of either kind returns through its life: filled, with keys
+ * found by insert, reserved for more, removed, shrunk, cleared, destroyed
+ * and filled again, and inside a pass. */
+static void test_bytemap_check_returns_through_its_life(void) {
+    for (unsigned flags = 0; flags <= LD_KEYS_BORROWED; flags++) {
+        ld_bytemap map = ld_bytemap_create(flags);
+        ld_bytemap_check(&map);
+        TEST_REQUIRE_OK(ld_bytemap_reserve(&map, 100));
+        ld_bytemap_check(&map);
+        TEST_REQUIRE(bytemap_fill(&map));
+        TEST_ASSERT_EQ(map.key_bytes, flags == 0 ? (size_t)BYTEMAP_KEYS * 10 : (size_t)0);
+        bytemap_pass = &map;
+        ld_bytemap_iterate(&map, bytemap_check_inside, NULL);
+        for (size_t i = 0; i < BYTEMAP_KEYS; i += 2) {
+            TEST_ASSERT(ld_bytemap_remove(&map, bytemap_key_text[i], 9, NULL));
+            ld_bytemap_check(&map);
+        }
+        TEST_REQUIRE_OK(ld_bytemap_shrink(&map));
+        ld_bytemap_check(&map);
+        ld_bytemap_clear(&map, NULL);
+        ld_bytemap_check(&map);
+        TEST_REQUIRE(bytemap_fill(&map));
+        ld_bytemap_destroy(&map);
+        ld_bytemap_check(&map);
+        TEST_REQUIRE(bytemap_fill(&map));
+        ld_bytemap_destroy(&map);
+    }
+}
+
+static ld_bytemap broken_bytemap;
+
+/* The first slot that holds an entry; the fill leaves one. */
+static ld_bytemap_entry *bytemap_first(ld_bytemap *map) {
+    for (size_t i = 0; i < map->capacity; i++)
+        if (map->entries[i].key != NULL) return &map->entries[i];
+    return &map->entries[0];
+}
+
+static void bytemap_key_bytes(ld_bytemap *map)    { map->key_bytes++; }
+static void bytemap_length(ld_bytemap *map)       { bytemap_first(map)->length++; }
+static void bytemap_length_past(ld_bytemap *map)  { bytemap_first(map)->length = LD_BYTEMAP_KEY_MAX + 1; }
+static void bytemap_nul(ld_bytemap *map)          { bytemap_first(map)->key[9] = 'x'; }
+static void bytemap_byte(ld_bytemap *map)         { bytemap_first(map)->key[3] ^= 1; }
+static void bytemap_made_borrowed(ld_bytemap *map) { map->borrowed = true; }
+static void bytemap_made_copied(ld_bytemap *map)  { map->borrowed = false; }
+static void bytemap_borrowed_bytes(ld_bytemap *map) { map->key_bytes = 10; }
+static void bytemap_capacity_0(ld_bytemap *map)   { map->capacity = 0; }
+static void bytemap_clearing(ld_bytemap *map)     { map->clearing = true; }
+static void bytemap_callers_byte(ld_bytemap *map) {
+    (void)map;
+    bytemap_key_text[7][4] ^= 1;   /* the caller broke its promise */
+}
+
+static const struct {
+    bool borrowed;
+    void (*breaks)(ld_bytemap *map);
+    const char *why;
+} bytemap_cases[] = {
+    /* A map of copied keys: the lengths are summed first, so a length
+     * broken alone is found before any copy is read past its end. */
+    { false, bytemap_key_bytes,     MAP_KEY_BYTES_WHY },
+    { false, bytemap_length,        MAP_KEY_BYTES_WHY },
+    { false, bytemap_length_past,   "an entry's length past LD_BYTEMAP_KEY_MAX" },
+    { false, bytemap_nul,           "an entry's length is not its key's" },
+    { false, bytemap_byte,          "an entry's hash is not its key's SipHash-1-3 under the map's key" },
+    { false, bytemap_made_borrowed, MAP_KEY_BYTES_WHY },
+    /* A map of borrowed keys. */
+    { true,  bytemap_borrowed_bytes, MAP_KEY_BYTES_WHY },
+    { true,  bytemap_length_past,   "an entry's length past LD_BYTEMAP_KEY_MAX" },
+    { true,  bytemap_callers_byte,  "an entry's hash is not its key's SipHash-1-3 under the map's key" },
+    { true,  bytemap_made_copied,   MAP_KEY_BYTES_WHY },
+    /* The invariants it shares with the hash map, naming it. */
+    { false, bytemap_capacity_0,    "a capacity of 0, but a table" },
+    { true,  bytemap_clearing,      "ld_bytemap_clear's pass marked, with no pass going on" },
+};
+static size_t bytemap_case;
+
+static int32_t bytemap_broken(void) {
+    broken_bytemap = ld_bytemap_create_keyed(reference_key, bytemap_cases[bytemap_case].borrowed ? LD_KEYS_BORROWED : 0);
+    if (!bytemap_fill(&broken_bytemap)) return MISUSE_STEP_SETUP;
+    bytemap_cases[bytemap_case].breaks(&broken_bytemap);
+    ld_bytemap_check(&broken_bytemap);
+    return MISUSE_WENT_ON;
+}
+
+/* A copied key with a NUL in it is a byte map's key, which
+ * ld_hashmap_check takes for a C string's copy, as hashmap.h says. */
+static int32_t bytemap_checked_as_hashmap(void) {
+    broken_bytemap = ld_bytemap_create_keyed(reference_key, 0);
+    if (!bytemap_fill(&broken_bytemap)) return MISUSE_STEP_SETUP;
+    ld_bytemap_check(&broken_bytemap);
+    ld_hashmap_check(&broken_bytemap);
+    return MISUSE_WENT_ON;
+}
+
+static void test_bytemap_check_traps_on_each_invariant_broken(void) {
+    for (bytemap_case = 0; bytemap_case < sizeof bytemap_cases / sizeof bytemap_cases[0]; bytemap_case++)
+        expect_broken(bytemap_broken, "ld_bytemap_check", bytemap_cases[bytemap_case].why);
+    expect_broken(bytemap_checked_as_hashmap, "ld_hashmap_check", "an entry's length is not its key's");
+}
+
+/* ========================================================================
  * ld_list_check
  * ======================================================================== */
 
@@ -1177,6 +1322,77 @@ static void test_paranoid_hashmap(void) {
     }
 }
 
+/* --- The byte map: the count of its keys' bytes one more than their sum;
+ * clear and destroy, which set it to 0, as the hash map's above --- */
+
+static bool give_no_bytes(const void *key, size_t length, void *value, void *user_data) {
+    (void)key, (void)length, (void)value, (void)user_data;
+    return false;
+}
+
+static void bytemap_call_overwrite(void) { (void)ld_bytemap_set(&broken_bytemap, bytemap_key_text[1], 9, NULL); }
+static void bytemap_call_set(void)       { (void)ld_bytemap_set(&broken_bytemap, "n\0w", 3, NULL); }
+static void bytemap_call_insert(void) {
+    bool added;
+    (void)ld_bytemap_insert(&broken_bytemap, bytemap_key_text[1], 9, &added);
+}
+static void bytemap_call_remove(void)    { (void)ld_bytemap_remove(&broken_bytemap, bytemap_key_text[1], 9, NULL); }
+static void bytemap_call_reserve(void)   { (void)ld_bytemap_reserve(&broken_bytemap, 1000); }
+static void bytemap_call_iterate(void)   { ld_bytemap_iterate(&broken_bytemap, give_no_bytes, NULL); }
+static void bytemap_call_remove_if(void) { (void)ld_bytemap_remove_if(&broken_bytemap, give_no_bytes, NULL); }
+static void bytemap_call_clear(void)     { ld_bytemap_clear(&broken_bytemap, NULL); }
+static void bytemap_call_destroy(void)   { ld_bytemap_destroy(&broken_bytemap); }
+static void bytemap_call_shrink(void)    { (void)ld_bytemap_shrink(&broken_bytemap); }
+static void bytemap_call_set_limits(void) { (void)ld_bytemap_set_limits(&broken_bytemap, LD_LIMITS_NONE); }
+static void bytemap_call_next(void) {
+    ld_bytemap_cursor cursor = {};
+    const void *key;
+    size_t length;
+    (void)ld_bytemap_next(&broken_bytemap, &cursor, &key, &length, NULL);
+}
+static void bytemap_call_stop(void) {
+    ld_bytemap_cursor cursor = {};
+    ld_bytemap_stop(&broken_bytemap, &cursor);
+}
+static void bytemap_unkeyed(ld_bytemap *map) { map->keyed = false; }
+
+static const struct {
+    void (*call)(void);
+    const char *name;
+    void (*breaks)(ld_bytemap *map);
+    const char *why;
+} bytemap_calls[] = {
+    { bytemap_call_overwrite,  "ld_bytemap_set",        bytemap_key_bytes, MAP_KEY_BYTES_WHY },
+    { bytemap_call_set,        "ld_bytemap_set",        bytemap_key_bytes, MAP_KEY_BYTES_WHY },
+    { bytemap_call_insert,     "ld_bytemap_insert",     bytemap_key_bytes, MAP_KEY_BYTES_WHY },
+    { bytemap_call_remove,     "ld_bytemap_remove",     bytemap_key_bytes, MAP_KEY_BYTES_WHY },
+    { bytemap_call_reserve,    "ld_bytemap_reserve",    bytemap_key_bytes, MAP_KEY_BYTES_WHY },
+    { bytemap_call_iterate,    "ld_bytemap_iterate",    bytemap_key_bytes, MAP_KEY_BYTES_WHY },
+    { bytemap_call_remove_if,  "ld_bytemap_remove_if",  bytemap_key_bytes, MAP_KEY_BYTES_WHY },
+    { bytemap_call_clear,      "ld_bytemap_clear",      bytemap_unkeyed,   "a table, but no key" },
+    { bytemap_call_destroy,    "ld_bytemap_destroy",    bytemap_clearing,  "ld_bytemap_clear's pass marked, with no pass going on" },
+    { bytemap_call_shrink,     "ld_bytemap_shrink",     bytemap_key_bytes, MAP_KEY_BYTES_WHY },
+    { bytemap_call_next,       "ld_bytemap_next",       bytemap_key_bytes, MAP_KEY_BYTES_WHY },
+    { bytemap_call_stop,       "ld_bytemap_stop",       bytemap_key_bytes, MAP_KEY_BYTES_WHY },
+    { bytemap_call_set_limits, "ld_bytemap_set_limits", bytemap_key_bytes, MAP_KEY_BYTES_WHY },
+};
+static size_t bytemap_call;
+
+static int32_t bytemap_call_on_broken(void) {
+    broken_bytemap = ld_bytemap_create_keyed(reference_key, 0);
+    if (!bytemap_fill(&broken_bytemap)) return MISUSE_STEP_SETUP;
+    bytemap_calls[bytemap_call].breaks(&broken_bytemap);
+    bytemap_calls[bytemap_call].call();
+    return MISUSE_WENT_ON;
+}
+
+static void test_paranoid_bytemap(void) {
+    for (bytemap_call = 0; bytemap_call < sizeof bytemap_calls / sizeof bytemap_calls[0]; bytemap_call++) {
+        if (PARANOID) expect_broken(bytemap_call_on_broken, "ld_bytemap_check", bytemap_calls[bytemap_call].why);
+        else expect_went_on(bytemap_call_on_broken, bytemap_calls[bytemap_call].name);
+    }
+}
+
 /* --- The list: a count one above its nodes --- */
 
 static ld_list_node paranoid_node;
@@ -1325,6 +1541,8 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_hashmap_check_returns_through_its_life);
     TEST_RUN(test_hashmap_check_cases_find_their_slots);
     TEST_RUN(test_hashmap_check_traps_on_each_invariant_broken);
+    TEST_RUN(test_bytemap_check_returns_through_its_life);
+    TEST_RUN(test_bytemap_check_traps_on_each_invariant_broken);
 
     TEST_RUN(test_list_check_returns_through_its_life);
     TEST_RUN(test_list_check_traps_on_each_invariant_broken);
@@ -1339,6 +1557,7 @@ int main(int argc, char **argv, char **envp) {
 
     TEST_RUN(test_paranoid_array);
     TEST_RUN(test_paranoid_hashmap);
+    TEST_RUN(test_paranoid_bytemap);
     TEST_RUN(test_paranoid_list);
     TEST_RUN(test_paranoid_ringbuf);
     TEST_RUN(test_paranoid_bytes);

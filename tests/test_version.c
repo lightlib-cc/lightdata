@@ -9,8 +9,9 @@
  * numbers. Each feature macro of 0.1.0 is defined, as 0.1.0's number,
  * 10099, and what it covers is there, with the type it has here: the names and
  * types are checked as this file compiles, the values as it runs. A macro
- * keeps its value once its release is out; LD_HAS_LIMITS and LD_HAS_BYTES,
- * of the next release, are checked to be a release's number until then.
+ * keeps its value once its release is out; LD_HAS_LIMITS, LD_HAS_BYTES and
+ * LD_HAS_BYTEMAP, of the next release, are checked to be a release's
+ * number until then.
  *
  * tests/version.sh, which ninja test runs too, checks the files: that each
  * LD_HAS_ macro names a header that exists, that each header has its
@@ -22,6 +23,7 @@
 #include <lightdata/version.h>
 #include <lightdata/array.h>
 #include <lightdata/bytes.h>
+#include <lightdata/bytemap.h>
 #include <lightdata/hashmap.h>
 #include <lightdata/limits.h>
 #include <lightdata/list.h>
@@ -44,6 +46,9 @@ _Static_assert(LD_VERSION_MINOR < 100 && LD_VERSION_PATCH < 100,
 #ifndef LD_HAS_BYTES
 #error "<lightdata/version.h> lacks LD_HAS_BYTES, which <lightdata/bytes.h> has"
 #endif
+#ifndef LD_HAS_BYTEMAP
+#error "<lightdata/version.h> lacks LD_HAS_BYTEMAP, which <lightdata/bytemap.h> has"
+#endif
 
 /* What each covers, by its type. */
 _Static_assert(sizeof(ld_array) > 0, "LD_HAS_ARRAY covers ld_array");
@@ -52,6 +57,9 @@ _Static_assert(sizeof(ld_list) > 0 && sizeof(ld_list_node) > 0, "LD_HAS_LIST cov
 _Static_assert(sizeof(ld_ringbuf) > 0, "LD_HAS_RINGBUF covers ld_ringbuf");
 _Static_assert(sizeof(ld_limits) == 2 * sizeof(size_t), "LD_HAS_LIMITS covers ld_limits, of max_count and max_bytes");
 _Static_assert(sizeof(ld_bytes) > 0, "LD_HAS_BYTES covers ld_bytes");
+_Static_assert(sizeof(ld_bytemap) > 0 && LD_KEYS_BORROWED != LD_KEYS_COPIED,
+               "LD_HAS_BYTEMAP covers ld_bytemap and its flags");
+_Static_assert(__builtin_types_compatible_p(ld_hashmap, ld_bytemap), "ld_hashmap is the byte map");
 _Static_assert(__builtin_types_compatible_p(typeof(&ld_sort),
                                             void (*)(void *, size_t, size_t, ld_sort_compare, void *)),
                "LD_HAS_SORT covers ld_sort");
@@ -122,6 +130,8 @@ static void test_each_feature_macro_is_its_releases_number(void) {
     TEST_ASSERT_EQ(LD_HAS_LIMITS, 20099);
     TEST_ASSERT(is_release_number(LD_HAS_BYTES));
     TEST_ASSERT_EQ(LD_HAS_BYTES, 20099);
+    TEST_ASSERT(is_release_number(LD_HAS_BYTEMAP));
+    TEST_ASSERT_EQ(LD_HAS_BYTEMAP, 20099);
 }
 
 /* #if takes each macro, as a program may test it. */
@@ -148,10 +158,13 @@ static void test_if_takes_each_feature_macro(void) {
 #if LD_HAS_BYTES
     found++;
 #endif
+#if LD_HAS_BYTEMAP
+    found++;
+#endif
 #if LD_VERSION_MAJOR * 10000 + LD_VERSION_MINOR * 100 + LD_VERSION_PATCH >= 1
     found++;
 #endif
-    TEST_ASSERT_EQ(found, 8);
+    TEST_ASSERT_EQ(found, 9);
 }
 
 int main(int argc, char **argv, char **envp) {

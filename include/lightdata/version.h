@@ -125,5 +125,7 @@ __asm__(".pushsection .lightc_abi,\"\",%progbits\n\t"
 #define LD_HAS_LIMITS   20099
 /* <lightdata/bytes.h>: ld_bytes */
 #define LD_HAS_BYTES    20099
+/* <lightdata/bytemap.h>: ld_bytemap, the map ld_hashmap is */
+#define LD_HAS_BYTEMAP  20099
 
 #endif /* LIGHTDATA_VERSION_H */

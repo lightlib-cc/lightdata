@@ -366,6 +366,207 @@ seed hashmap limit-growth
     b 11 0                             # SHRINK: nothing
 } >> "$file"
 
+# --- model_bytemap: operations (see model_bytemap.c) ---
+#
+# Kinds: 0 SET (a key, a value byte), 1 INSERT (a key, a value byte, the
+# value written through the place it gives), 2 FIND, 3 CONTAINS, 4 TEXT
+# (ld_hashmap_find of the key's bytes without its NULs), 5 REMOVE (a key
+# each), 6 ITERATE (a byte, where to stop), 7 ITERATE_REMOVE (8 bytes),
+# 8 FILL (a base and a count: keys "f", a NUL and two bytes), 9 DESTROY (a
+# byte: bit 0 for a map of the caller's key, with the 16 bytes after it,
+# bit 1 for borrowed keys), 10 REMOVE_IF (8 bytes), 11 CLEAR (a byte),
+# 12 NEXT (a byte and 8 bytes), 13 SHRINK (a byte), 14 LIMITS (limits),
+# 15 CREATE_WITH (DESTROY's bytes, then limits), 16 RESERVE (a u16, whose
+# low 12 bits are how many more, then a byte, from 0xC0 up for the heap to
+# refuse the table). Limits and value bytes are model_hashmap's. A key is
+# a byte, whose low 2 bits pick its form: 0 for (byte >> 2) % 17 bytes of
+# the input, NULs and all; 1 for "k" and the next byte; 2 for a long key
+# of 64 + 8 * (byte >> 2) bytes, all 'L' but its last, the next byte; 3
+# for (byte >> 2) % 4 NULs, at a NULL pointer when there are none and bit
+# 4 is set, as 19 gives. The first map copies its keys, under the
+# caller's key 00 01 .. 0f.
+
+# raw TEXT...: the key spec of the bytes given, then them.
+raw() { b $(($# << 2)); b "$@"; }
+
+# The key of no bytes at a NULL pointer (spec 19) and at one that is not
+# (spec 3): one key, in a map of copied keys and then one of borrowed.
+seed bytemap null-empty
+{
+    for kind in 0 2; do
+        b 9 $kind          # DESTROY, then copied keys (0) or borrowed (2)
+        b 0 19 1           # SET (NULL, 0) to 1
+        b 2 3              # FIND ("", 0): there
+        b 1 3 2            # INSERT ("", 0): found
+        b 0 3 3            # SET ("", 0): the same key
+        b 0 1 7 4          # SET "k" 7
+        b 12 0; u64 0 0    # NEXT over both
+        b 5 19             # REMOVE (NULL, 0)
+        b 3 19             # CONTAINS (NULL, 0): no
+        b 1 19 5           # INSERT (NULL, 0): added
+        b 6 0              # ITERATE
+        b 11 0             # CLEAR
+    done
+} >> "$file"
+
+seed bytemap basics
+{
+    b 0 1 1 1              # SET "k" 1
+    b 0 1 0 2              # SET "k" NUL
+    b 0; raw 97 0 98; b 3  # SET "a" NUL "b"
+    b 0; raw 97 0 99; b 4  # SET "a" NUL "c"
+    b 0; raw 97; b 5       # SET "a"
+    b 0; raw 97 0; b 6     # SET "a" NUL
+    b 0 3 8                # SET the key of no bytes, to NULL
+    b 0 7 9                # SET one NUL
+    b 0 11 10              # SET two NULs
+    b 0 15 11              # SET three NULs
+    b 0 2 65 12            # SET a long key of 64 bytes ending in "A"
+    b 0 2 66 13            # SET one ending in "B": equal up to the last byte
+    b 0 254 66 14          # SET one of 568 bytes ending in "B"
+    b 2 1 0                # FIND "k" NUL
+    b 2; raw 97 0 98       # FIND "a" NUL "b"
+    b 2; raw 97 0 100      # FIND "a" NUL "d": not there
+    b 2 3                  # FIND the key of no bytes: NULL, but there
+    b 3 15                 # CONTAINS three NULs
+    b 3 19                 # CONTAINS (19 >> 2) % 4 = 0 NULs, at NULL: the key of no bytes again
+    b 3 2 67               # CONTAINS a long key ending in "C": no
+    b 4; raw 97 0 98       # TEXT "ab": no
+    b 4; raw 97 0          # TEXT "a"
+    b 4 1 0                # TEXT "k"
+    b 1 1 1 17             # INSERT "k" 1: found
+    b 1 1 2 18             # INSERT "k" 2: added
+    b 1 3 19               # INSERT the key of no bytes: found
+    b 0 1 1 20             # SET "k" 1 again
+    b 5; raw 97 0          # REMOVE "a" NUL
+    b 5; raw 97 0          # REMOVE it again
+    b 5 2 65               # REMOVE the long key ending in "A"
+    b 0 2 65 21            # SET it again
+    b 6 0                  # ITERATE
+    b 6 3                  # ITERATE, stopping after 3
+    b 7; u64 0x55555555 0  # ITERATE_REMOVE every other one
+    b 12 0; u64 0x00000009 0   # NEXT, removing the first and the fourth
+    b 10; u64 0x00000003 0     # REMOVE_IF the first two
+    b 13 0                 # SHRINK
+    b 11 1                 # CLEAR with a value_free
+    b 0 1 1 22             # SET "k" 1 into the table kept
+    b 13 0                 # SHRINK
+} >> "$file"
+
+seed bytemap borrowed
+{
+    b 9 2                  # DESTROY, to a map of borrowed keys of ld_bytemap_create
+    b 0 1 1 1              # SET "k" 1
+    b 0 1 1 2              # SET "k" 1 again: the same bytes at another address
+    b 1 1 1 3              # INSERT "k" 1: found, the pointer kept
+    b 0; raw 0 0 7; b 4    # SET NUL NUL 7
+    b 0 2 9 5              # SET a long key
+    b 8 0 40               # FILL 40, by set and by insert
+    b 5 1 1                # REMOVE "k" 1: its block let go
+    b 2 1 1                # FIND "k" 1: gone
+    b 0 1 1 6              # SET "k" 1 again
+    b 7; u64 0x0f0f0f0f 0  # ITERATE_REMOVE some, new values and pointers for the rest
+    b 12 0; u64 0x30303030 0   # NEXT, removing some
+    b 10; u64 0x11111111 0     # REMOVE_IF some
+    b 11 1                 # CLEAR with a value_free
+    b 8 100 30             # FILL 30
+    b 16; u16 500; b 0     # RESERVE 500 more
+    b 8 200 200            # FILL 200: no growth
+    b 13 0                 # SHRINK
+    b 9 3; t borrowedkeys0123  # DESTROY, to a map of borrowed keys of the caller's key
+    b 0 1 1 1
+    b 1 1 2 2
+    b 4 1 1                # TEXT "k" 1, borrowed
+    b 9 0                  # DESTROY, to a map of copied keys of ld_bytemap_create
+    b 0 1 1 1
+} >> "$file"
+
+seed bytemap reserve
+{
+    b 16; u16 0; b 0       # RESERVE none: nothing
+    b 16; u16 12; b 0      # RESERVE 12: 16 slots
+    b 8 0 12               # FILL 12: no growth
+    b 16; u16 1; b 0xC0    # RESERVE 1 more, its table refused
+    b 16; u16 1; b 0       # RESERVE 1 more: 32 slots
+    b 8 12 12              # FILL 12 more
+    b 16; u16 1000; b 0    # RESERVE 1000 more: 2,048 slots
+    b 8 24 255             # FILL 255
+    b 16; u16 4095; b 0    # RESERVE 4,095 more
+    b 13 0                 # SHRINK
+    b 15 0; b $((3 | 3 << 3)); u32 $((300 << 8 | 100))   # CREATE_WITH 100 entries, 300 + bytes held
+    b 16; u16 101; b 0     # RESERVE past max_count: NOSPC
+    b 16; u16 50; b 0      # RESERVE 50: 128 slots, past max_bytes: NOSPC
+    b 16; u16 8; b 0       # RESERVE 8: 16 slots, within
+    b 15 2; b 0; u32 0     # CREATE_WITH, borrowed, limits of 0
+    b 16; u16 1; b 0       # RESERVE: INVAL
+    b 16; u16 0; b 0       # RESERVE none: nothing
+} >> "$file"
+
+seed bytemap refusals
+{
+    b 0 1 1 248            # SET "k" 1, its copy refused
+    b 0 1 1 250            # SET "k" 1, its table refused
+    b 0 1 1 1              # SET "k" 1
+    b 0 1 1 248            # SET "k" 1 again: allocates nothing
+    b 1 1 2 249            # INSERT "k" 2, its copy refused
+    b 1 1 2 251            # INSERT "k" 2, its second allocation, none, refused
+    b 9 2                  # DESTROY, to borrowed keys
+    b 0 1 1 248            # SET "k" 1, its table refused
+    b 0 1 1 1
+    b 1 1 2 248            # INSERT "k" 2: no allocation to refuse
+    b 13 192               # SHRINK, its table refused
+} >> "$file"
+
+seed bytemap limits
+{
+    b 14 $((7 | 4 << 3)); u32 $((1 << 8))   # LIMITS 2 KiB
+    b 0 1 1 1
+    b 8 0 60               # FILL up to what 2 KiB holds
+    b 14 $((1 | 7 << 3)); u32 3   # LIMITS 4 entries: NOSPC
+    b 15 2; b $((7 | 2 << 3)); u32 0   # CREATE_WITH, borrowed, max_bytes about what is held
+    b 0 1 1 1
+    b 0 2 9 2              # a long key: no bytes counted
+} >> "$file"
+
+seed bytemap pile
+{
+    # Under weak_bytemap's hash, in the first map, keys of even length pile
+    # up in slot 0: "k" and a byte, and the FILL keys; past the probe bound
+    # of 128 slots at the 80th, which the caller's key counts skipped.
+    i=0
+    while [ $i -lt 120 ]; do
+        b 0 1 $i 1
+        i=$((i + 1))
+    done
+    b 5 1 7                # REMOVE one
+    b 6 0                  # ITERATE
+    b 9 0                  # DESTROY, to ld_bytemap_create
+    b 16; u16 1000; b 0    # RESERVE 1000: one table, and its key
+    i=0
+    while [ $i -lt 200 ]; do
+        b 1 1 $i 1         # INSERT: a rekey, where the key piles them, and no other table
+        i=$((i + 1))
+    done
+    b 13 0                 # SHRINK
+} >> "$file"
+
+seed bytemap shift-run
+{
+    # 1,200 keys "r" and two bytes of home slots 0 to 1,199 under
+    # weak_bytemap's hash, then one more of home slot 0, past the shift
+    # bound; in a map reserved for them.
+    b 9 1; b 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15   # DESTROY, to copied keys of key 00 01 .. 0f
+    b 16; u16 1300; b 0
+    i=0
+    while [ $i -lt 1200 ]; do
+        b 0 12; run $i; b 1
+        i=$((i + 1))
+    done
+    b 0 20; run 0; t zz; b 1   # another key of home slot 0
+    b 5 20; run 0; t zz
+    b 6 0
+} >> "$file"
+
 # --- diff_siphash: a key, an offset and a message (see diff_siphash.c) ---
 #
 # 16 bytes of key, a byte whose low 3 bits are the offset of the key and

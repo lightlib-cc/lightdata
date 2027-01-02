@@ -16,7 +16,10 @@
  * caller's key, that a rekey that cannot have its table or its key is
  * skipped without failing the set, that the key it replaces is wiped, and
  * that the map stays whole and finds every key through all of it; and
- * that a rekey is not refused by a limit the map holds just at.
+ * that a rekey is not refused by a limit the map holds just at; and that
+ * a byte map's table made by ld_bytemap_reserve rekeys as any other, the
+ * one table a set after the reserve may allocate, as
+ * <lightdata/bytemap.h> says ("Reserve").
  *
  * The weak hash, and the rest. This program, and no other, is linked with
  * the linker's --wrap for five functions the map calls, which configure
@@ -37,6 +40,7 @@
 #include <lightc/heap.h>
 #include <lightc/random.h>
 #include <lightc/string.h>
+#include <lightdata/bytemap.h>
 #include <lightdata/hashmap.h>
 
 /* ========================================================================
@@ -352,7 +356,7 @@ static void test_the_shift_bound_is_the_same_at_every_capacity(void) {
  * table's own after the fill, and no less than it after the churn; none
  * comes within 32 slots of the probe bound, nor has a stretch of half the
  * shift bound, after the fill or the churn; and none rekeys, or skips a
- * rekey. src/containers.c gives longer runs: 724 million sets in 2.8
+ * rekey. src/bytemap.c gives longer runs: 724 million sets in 2.8
  * million maps of up to 2^22 slots, none further than 49 slots past its
  * home, where the bound was 104; and 644 million in 3.7 million, none of
  * which left a stretch of more than 410 entries. */
@@ -1032,6 +1036,82 @@ static void test_a_shrink_whose_rekey_cannot_have_its_key_succeeds(void) {
     ld_hashmap_destroy(&map);
 }
 
+/* ========================================================================
+ * The reserve
+ * ======================================================================== */
+
+/* A byte map of ld_bytemap_create, reserved for 1,000 keys, has a table of
+ * 2,048 slots, and its key from the kernel, here one known. Keys that pile
+ * up under it, "x" and four bytes, NULs among them, take the longest
+ * distance past the bound of 2,048 slots, 86, at the 88th: that set
+ * rekeys, in a new table of the same 2,048 slots, the one table any set
+ * after the reserve allocates, and frees the reserve's. The other 912
+ * keys allocate no table, as the table's rekey is spent and they fit. */
+static void test_a_reserved_table_rekeys_once_and_grows_no_more(void) {
+    know_keys();
+    hash_kind = HASH_KNOWN_KEYS;
+    known_draws = 1;
+    ld_bytemap map = ld_bytemap_create(LD_KEYS_BORROWED);
+    TEST_REQUIRE_OK(ld_bytemap_reserve(&map, 1000));
+    TEST_REQUIRE_EQ(map.capacity, (size_t)2048);
+    TEST_REQUIRE(same_key(map.hash_key, known_keys[0]));
+    TEST_ASSERT_EQ(ld_hashmap_probe_bound(2048), (size_t)86);
+    static uint8_t keys[1000][5];
+    size_t made = tables_made;
+    const ld_bytemap_entry *reserved = map.entries;
+    for (uint32_t n = 0; n < 1000; n++) {
+        keys[n][0] = 'x';
+        for (int b = 0; b < 4; b++) keys[n][1 + b] = (uint8_t)(n >> (8 * b));
+        bool added = false;
+        TEST_REQUIRE_PTR_OK(ld_bytemap_insert(&map, keys[n], 5, &added));
+        TEST_REQUIRE(added);
+        if (n == 86) {
+            TEST_ASSERT_EQ(rekeys_of(&map), (size_t)0);
+            TEST_ASSERT(map.entries == reserved);
+            TEST_ASSERT_EQ(map.longest, (size_t)86);
+        }
+        if (n == 87) {
+            TEST_ASSERT_EQ(rekeys_of(&map), (size_t)1);
+            TEST_ASSERT(map.entries != reserved);
+            TEST_ASSERT(!same_key(map.hash_key, known_keys[0]));
+        }
+    }
+    TEST_ASSERT_EQ(map.capacity, (size_t)2048);
+    TEST_ASSERT_EQ(tables_made, made + 1);   /* the rekey's, and no other */
+    TEST_ASSERT_EQ(tables_live(), (size_t)1);
+    TEST_ASSERT_EQ(rekeys_of(&map), (size_t)1);
+    TEST_ASSERT(map.longest < 40);
+    for (uint32_t n = 0; n < 1000; n++) TEST_ASSERT(ld_bytemap_contains(&map, keys[n], 5));
+    ld_bytemap_check(&map);
+    ld_bytemap_destroy(&map);
+}
+
+/* The same in a map of the caller's key, of copied keys: the rekey is
+ * skipped, once, as the caller's key is never replaced, so the reserve's
+ * table is the only one, and the keys stay piled up in it. */
+static void test_a_reserved_table_of_the_callers_key_allocates_nothing_more(void) {
+    know_keys();
+    hash_kind = HASH_KNOWN_KEYS;
+    ld_bytemap map = ld_bytemap_create_keyed(known_keys[0], 0);
+    TEST_REQUIRE_OK(ld_bytemap_reserve(&map, 200));
+    TEST_REQUIRE_EQ(map.capacity, (size_t)512);
+    size_t made = tables_made;
+    const ld_bytemap_entry *reserved = map.entries;
+    uint8_t key[5] = { 'x', 0, 0, 0, 0 };
+    for (uint32_t n = 0; n < 200; n++) {
+        key[1] = (uint8_t)n;
+        key[2] = (uint8_t)(n >> 8);
+        TEST_REQUIRE_OK(ld_bytemap_set(&map, key, sizeof key, NULL));
+    }
+    TEST_ASSERT(map.entries == reserved);
+    TEST_ASSERT_EQ(tables_made, made);
+    TEST_ASSERT_EQ(skipped_of(&map), (size_t)1);
+    TEST_ASSERT_EQ(map.longest, (size_t)199);
+    TEST_ASSERT_EQ(draws, (size_t)0);
+    ld_bytemap_check(&map);
+    ld_bytemap_destroy(&map);
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     test_init(argc, argv);
@@ -1058,6 +1138,9 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_a_shrink_past_the_bound_with_the_callers_key_is_skipped);
     TEST_RUN(test_a_shrink_past_the_shift_bound_rekeys);
     TEST_RUN(test_a_shrink_whose_rekey_cannot_have_its_key_succeeds);
+
+    TEST_RUN(test_a_reserved_table_rekeys_once_and_grows_no_more);
+    TEST_RUN(test_a_reserved_table_of_the_callers_key_allocates_nothing_more);
 
     return test_main();
 }

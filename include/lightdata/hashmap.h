@@ -3,6 +3,7 @@
 
 #include <lightc/allocator.h>
 #include <lightc/types.h>
+#include <lightdata/bytemap.h>
 #include <lightdata/limits.h>
 #include <lightdata/version.h>
 
@@ -10,6 +11,20 @@
  * Hash map — open addressing with Robin Hood hashing.
  * Cache-friendly: entries stored in a flat array (no pointer chasing).
  * Keys are strings (null-terminated). Values are void* (user-managed).
+ *
+ * One table. An ld_hashmap is an ld_bytemap (<lightdata/bytemap.h>), the
+ * byte-keyed map, whose keys are the bytes of C strings, without their
+ * NUL: the type is the same, and each function here is that map's, given
+ * the key's length as lc_string_length gives it. So a C string key is the
+ * byte map's key of its bytes, and the two names share one table, one
+ * probe and one checker. What this header says of the map holds of a map
+ * made by either header's functions; a map whose keys are not all C
+ * strings, as one given a key with a NUL in it through ld_bytemap_set, is
+ * used through <lightdata/bytemap.h> alone, as ld_hashmap_check takes each
+ * copied key for a C string's bytes. A key longer than LD_BYTEMAP_KEY_MAX,
+ * 2^32 - 1 bytes, which only a string in a block of 4 GiB or more is,
+ * cannot be held: ld_hashmap_set refuses it with LC_ERR_INVAL, and the
+ * lookups do not find it.
  *
  *   ld_hashmap map = ld_hashmap_create();
  *   if (lc_is_err(ld_hashmap_set(&map, "name", "lightc"))) { ... }
@@ -122,7 +137,7 @@
  * slots past its home slot. The shift bound: no stretch of more than
  * 1,152 entries, a stretch being entries in consecutive slots, each past
  * its home slot. When a set of a new key passes either, which keys placed
- * at random do with a chance below 2^-50 a set (src/containers.c gives
+ * at random do with a chance below 2^-50 a set (src/bytemap.c gives
  * the reasons), the map takes its key as known: a map of
  * ld_hashmap_create takes a new one from the kernel's random pool, wipes
  * the old, and places every entry anew in a table of c slots; one of
@@ -231,21 +246,23 @@
  * program until it ends: end with ld_hashmap_stop every cursor whose loop
  * is left early.
  *
- * The fields of both structs are the map's own: a program reads and
- * writes none of them but through these functions, and ld_hashmap_check
- * finds what a stray write into them breaks, as far as it can tell. An
- * entry is 32 bytes
- * on x86_64 and aarch64, as each field is 8: its key's copy and the
- * caller's value, two pointers, then the key's hash and its length, which
- * a probe compares, in that order, before it compares any of the key's
- * bytes. How far an entry lies past its home slot, which Robin Hood
- * hashing compares, is not kept, as its slot and its hash give it. The
- * map is 120 bytes on both: seven fields of 8, its 16-byte key, then four
- * flags and two counts of a byte each in the 8 bytes after it: whether it
- * holds its key, whether ld_hashmap_clear's pass is going on, whether its
- * key is the caller's, whether its table's rekey is spent, and the rekeys
- * it made and skipped; then its allocator, of 16 bytes, its two limits
- * and the bytes of its keys' copies, of 8 each.
+ * The fields of the structs, ld_bytemap's, are the map's own: a program
+ * reads and writes none of them but through these functions, and
+ * ld_hashmap_check finds what a stray write into them breaks, as far as
+ * it can tell. An entry is 32 bytes on x86_64 and aarch64, as each field
+ * is 8: its key's copy and the caller's value, two pointers, then the
+ * key's hash and its length, which a probe compares, in that order,
+ * before it compares any of the key's bytes. How far an entry lies past
+ * its home slot, which Robin Hood hashing compares, is not kept, as its
+ * slot and its hash give it. The map is 120 bytes on both, its fields at
+ * the places they had before it became a byte map: seven fields of 8, its
+ * 16-byte key, then five flags and two counts of a byte each in the 8
+ * bytes after it: whether it holds its key, whether ld_hashmap_clear's
+ * pass is going on, whether its key is the caller's, whether its table's
+ * rekey is spent, the rekeys it made and skipped, and whether it borrows
+ * its keys, which a map of these make functions never does; then its
+ * allocator, of 16 bytes, its two limits and the bytes of its keys'
+ * copies, of 8 each.
  *
  * Misuse, and the answer each function gives it, the same in every build
  * but for what LD_PARANOID adds; README.md's "Misuse" gives the rule. An
@@ -256,6 +273,8 @@
  *   predicate, find's value,     value to set, remove's value,
  *   or a NULL key for            user_data, context and value_free may
  *   create_keyed                 be NULL.
+ *   A key longer than            set: LC_ERR_INVAL, the map as it was.
+ *   LD_BYTEMAP_KEY_MAX           find, contains and remove: false.
  *   A size that does not fit     set of a key the map does not hold:
  *                                LC_ERR_NOMEM, when a larger table's size
  *                                in bytes would not fit in a size_t, past
@@ -418,62 +437,22 @@
  * interrupts a call on the same map makes a call that overlaps it.
  */
 
-typedef struct {
-    char    *key;       /* the map's copy of the key, with its NUL, or NULL: an empty slot */
-    void    *value;     /* the caller's pointer */
-    uint64_t hash;      /* the key's SipHash-1-3 under the map's key: its low bits pick its home slot */
-    size_t   length;    /* the key's length in bytes, its NUL not counted */
-} ld_hashmap_entry;
+/* An entry of the map's table: ld_bytemap's (<lightdata/bytemap.h>). Its
+ * key is the map's copy of the string, with its NUL. */
+typedef ld_bytemap_entry ld_hashmap_entry;
 
-typedef struct {
-    ld_hashmap_entry *entries;      /* flat array of entries, or NULL */
-    size_t            capacity;     /* total slots: 0, or a power of two of at least 16 */
-    size_t            count;        /* occupied slots */
-    uint64_t          generation;   /* moves on with each entry added or removed, but the
-                                       removal a pass allows, and with each shrink; a new
-                                       value does not move it */
-    size_t            passes;       /* the passes going on over the map, one inside another */
-    size_t            pass_slot;    /* the slot of the entry the one pass of ld_hashmap_iterate
-                                       gave its function, or of a cursor gave last, or
-                                       SIZE_MAX: none, or it was removed */
-    size_t            longest;      /* no entry lies more slots past its home slot: the most any
-                                       did since the table was filled, by a growth, a shrink
-                                       or a rekey, or emptied, by ld_hashmap_clear; 0 with no
-                                       table */
-    uint8_t           hash_key[16]; /* the SipHash key when keyed, else zeros */
-    bool              keyed;        /* hash_key is the map's key; always so with entries */
-    bool              clearing;     /* ld_hashmap_clear's pass is going on: no change at all */
-    bool              callers_key;  /* hash_key is the caller's, of ld_hashmap_create_keyed,
-                                       which the map never replaces */
-    bool              rekey_spent;  /* the table passed the probe bound or the shift bound, and
-                                       had its one rekey, made or skipped */
-    uint8_t           rekeys;       /* rekeys made since the map was made, destroyed or shrunk */
-    uint8_t           rekeys_skipped; /* rekeys the bounds called for and the map did not make,
-                                       since it was made, destroyed or shrunk: their table or
-                                       key could not be had, or the key is the caller's */
-    lc_allocator      allocator;    /* where the table and the keys' copies come from: the one
-                                       the map was made with */
-    size_t            max_count;    /* the limit on the entries, or LD_NO_LIMIT */
-    size_t            max_bytes;    /* the limit on the table's bytes and the keys' copies', or
-                                       LD_NO_LIMIT */
-    size_t            key_bytes;    /* the bytes of the keys' copies: each key's length and its
-                                       NUL */
-} ld_hashmap;
+/* The map: an ld_bytemap, the same type, whose keys are C strings
+ * (<lightdata/bytemap.h> describes its fields). */
+typedef ld_bytemap ld_hashmap;
 
-/* A pass of ld_hashmap_next over a map, which the caller's loop runs. A
- * cursor all zero, as `ld_hashmap_cursor cursor = {};` makes it, has begun
- * none. Its fields are the map's to write, as the map's own are: a
- * program writes them only by zeroing the cursor before its first
- * ld_hashmap_next. It is 40 bytes on x86_64 and aarch64, and holds no
- * memory: it needs no destroy, only ld_hashmap_stop when its loop ends
- * before ld_hashmap_next says false. */
-typedef struct {
-    const ld_hashmap *map;        /* the map of its pass, from the ld_hashmap_next that began it */
-    size_t            start;      /* the empty slot the pass began after, and ends at */
-    size_t            slot;       /* the slot of the entry ld_hashmap_next gave last */
-    uint64_t          generation; /* the map's when the pass began, which it checks at each call */
-    uint32_t          phase;      /* none begun, going on alone or inside another pass, or over */
-} ld_hashmap_cursor;
+/* A pass of ld_hashmap_next over a map, which the caller's loop runs: an
+ * ld_bytemap_cursor. A cursor all zero, as `ld_hashmap_cursor cursor = {};`
+ * makes it, has begun none. Its fields are the map's to write, as the
+ * map's own are: a program writes them only by zeroing the cursor before
+ * its first ld_hashmap_next. It is 40 bytes on x86_64 and aarch64, and
+ * holds no memory: it needs no destroy, only ld_hashmap_stop when its loop
+ * ends before ld_hashmap_next says false. */
+typedef ld_bytemap_cursor ld_hashmap_cursor;
 
 /*
  * An empty map, which takes its key from the kernel's random pool, with
@@ -594,7 +573,8 @@ void ld_hashmap_destroy(ld_hashmap *map);
  * Returns error 0, or:
  *
  *   LC_ERR_INVAL  a limit of the map is 0, as a make function of _with
- *                 may leave it
+ *                 may leave it; or the key is longer than
+ *                 LD_BYTEMAP_KEY_MAX, 2^32 - 1 bytes
  *   LC_ERR_NOSPC  the map would hold more entries than max_count, or more
  *                 bytes, its table and its keys' copies, than max_bytes
  *   LC_ERR_NOMEM  the map's allocator could not give the key's copy or the
